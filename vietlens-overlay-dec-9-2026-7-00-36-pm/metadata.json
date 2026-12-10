@@ -1,6 +1,0 @@
-{
-  "name": "VietLens Overlay",
-  "description": "Công cụ dịch màn hình, game và truyện tranh theo thời gian thực với kỹ thuật che nền theo viền, tự co giãn cỡ chữ và bộ kiến trúc mã nguồn C#/Rust/Android.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
