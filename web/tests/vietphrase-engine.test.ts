@@ -19,8 +19,9 @@ function loadRealEngine() {
   const vpTsv = zlib.gunzipSync(fs.readFileSync(path.join(dictDir, "vietphrase.tsv.gz"))).toString("utf8");
   const lnTsv = zlib.gunzipSync(fs.readFileSync(path.join(dictDir, "luatnhan.tsv.gz"))).toString("utf8");
   const hvTsv = zlib.gunzipSync(fs.readFileSync(path.join(dictDir, "hanviet.tsv.gz"))).toString("utf8");
+  const namesTsv = zlib.gunzipSync(fs.readFileSync(path.join(dictDir, "names.tsv.gz"))).toString("utf8");
   const engine = new VietPhraseEngine();
-  engine.loadFromTexts(vpTsv, lnTsv, hvTsv);
+  engine.loadFromTexts(vpTsv, lnTsv, hvTsv, namesTsv);
   return engine;
 }
 
@@ -30,9 +31,10 @@ test("VietPhraseEngine loads compressed full dictionaries cleanly and rapidly", 
   const elapsed = performance.now() - t0;
 
   assert.equal(engine.stats.loaded, true);
-  assert.ok(engine.stats.vietPhraseCount > 600_000, "Expected 600k+ VietPhrase entries");
+  assert.ok(engine.stats.namesCount > 100_000, "Expected 100k+ Names entries");
+  assert.ok(engine.stats.vietPhraseCount > 1_000_000, "Expected 1M+ VietPhrase entries");
   assert.ok(engine.stats.hanVietCount > 10_000, "Expected 10k+ Han-Viet entries");
-  assert.ok(elapsed < 3000, `Dictionary load took too long: ${elapsed}ms`);
+  assert.ok(elapsed < 4000, `Dictionary load took too long: ${elapsed}ms`);
 });
 
 test("VietPhraseEngine translates Chinese web & novel text offline with Glossary & LuatNhan", () => {
@@ -64,4 +66,19 @@ test("isChineseText distinguishes Chinese Hanzi from Japanese Kana and Korean Ha
   assert.equal(isChineseText("異世界の冒険"), false);
   assert.equal(isChineseText("안녕하세요"), false);
   assert.equal(isChineseText("Hello world"), false);
+});
+
+test("VietPhraseEngine handles natural pronouns, particle skipping, chapters, and dates", () => {
+  const engine = loadRealEngine();
+
+  // Natural pronouns and no raw "đích" / "liễu"
+  const sentence = engine.translate("他拿着我的剑走了", []);
+  assert.doesNotMatch(sentence, /\bđích\b/i);
+  assert.doesNotMatch(sentence, /\bliễu\b/i);
+  assert.match(sentence, /hắn/i);
+  assert.match(sentence, /của ta/i);
+
+  // Chapter headers & Chinese numbers & dates
+  assert.match(engine.translate("第十二章", []), /Chương 12/i);
+  assert.match(engine.translate("2026年5月1日", []), /1 tháng 5 năm 2026/i);
 });

@@ -12,9 +12,9 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function () {
   "use strict";
 
-  const DEFAULT_TILE_TRIGGER_HEIGHT = 1600;
-  const DEFAULT_TILE_HEIGHT = 1320;
-  const DEFAULT_TILE_OVERLAP = 140;
+  const DEFAULT_TILE_TRIGGER_HEIGHT = 2000;
+  const DEFAULT_TILE_HEIGHT = 1560;
+  const DEFAULT_TILE_OVERLAP = 150;
 
   /**
    * Computes vertical tile slices for tall webtoon/manhua strips so AI models
@@ -80,10 +80,52 @@
    * normalized coordinates (0..1000).
    */
   function remapTileBboxToFull(tileBbox, tile, fullHeight) {
-    const y1 = Math.max(0, Math.min(1000, Number(tileBbox[0]) || 0));
-    const x1 = Math.max(0, Math.min(1000, Number(tileBbox[1]) || 0));
-    const y2 = Math.max(y1 + 4, Math.min(1000, Number(tileBbox[2]) || y1 + 30));
-    const x2 = Math.max(x1 + 4, Math.min(1000, Number(tileBbox[3]) || x1 + 60));
+    let rawY1 = tileBbox[0] == null ? NaN : Number(tileBbox[0]);
+    let rawX1 = tileBbox[1] == null ? NaN : Number(tileBbox[1]);
+    let rawY2 = tileBbox[2] == null ? NaN : Number(tileBbox[2]);
+    let rawX2 = tileBbox[3] == null ? NaN : Number(tileBbox[3]);
+
+    if (!Number.isFinite(rawY1)) rawY1 = 0;
+    if (!Number.isFinite(rawX1)) rawX1 = 0;
+    if (!Number.isFinite(rawY2)) rawY2 = rawY1 + 30;
+    if (!Number.isFinite(rawX2)) rawX2 = rawX1 + 60;
+
+    // Rescue [0..1] normalized float coordinates returned by some vision models
+    const maxAbs = Math.max(Math.abs(rawY1), Math.abs(rawX1), Math.abs(rawY2), Math.abs(rawX2));
+    if (maxAbs > 0 && maxAbs <= 1.05) {
+      rawY1 *= 1000;
+      rawX1 *= 1000;
+      rawY2 *= 1000;
+      rawX2 *= 1000;
+    } else if (
+      (rawY1 > 1005 || rawX1 > 1005 || rawY2 > 1005 || rawX2 > 1005) &&
+      tile &&
+      Number(tile.width) > 0 &&
+      Number(tile.height) > 0
+    ) {
+      // Rescue raw pixel coordinates into 0..1000 tile-local normalized grid
+      rawY1 = (rawY1 / tile.height) * 1000;
+      rawY2 = (rawY2 / tile.height) * 1000;
+      rawX1 = (rawX1 / tile.width) * 1000;
+      rawX2 = (rawX2 / tile.width) * 1000;
+    }
+
+    // Rescue swapped min/max bounds
+    if (rawY2 < rawY1) {
+      const tmpY = rawY1;
+      rawY1 = rawY2;
+      rawY2 = tmpY;
+    }
+    if (rawX2 < rawX1) {
+      const tmpX = rawX1;
+      rawX1 = rawX2;
+      rawX2 = tmpX;
+    }
+
+    const y1 = Math.max(0, Math.min(1000, rawY1));
+    const x1 = Math.max(0, Math.min(1000, rawX1));
+    const y2 = Math.max(y1 + 4, Math.min(1000, rawY2));
+    const x2 = Math.max(x1 + 4, Math.min(1000, rawX2));
 
     const safeFullH = Math.max(1, Number(fullHeight) || tile.height || 1);
     const fullY1Px = tile.y + (y1 / 1000) * tile.height;

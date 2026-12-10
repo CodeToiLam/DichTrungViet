@@ -460,7 +460,7 @@
     overlayPortal = document.createElement("div");
     overlayPortal.id = "vl-ext-overlay-portal";
     overlayPortal.setAttribute("data-vl-skip", "1");
-    document.body.appendChild(overlayPortal);
+    (document.documentElement || document.body).appendChild(overlayPortal);
     return overlayPortal;
   }
 
@@ -503,12 +503,15 @@
     var hi = maxFont;
     var best = minFont;
 
-    // Binary search for largest font size that fits cleanly inside clientWidth/clientHeight
+    // Binary search for largest font size that fits cleanly inside inner padded area
+    // (.vl-ext-img-bubble has padding: 4px 6px with border-box sizing => 8px V, 12px H)
     for (var step = 0; step < 8; step++) {
       var mid = (lo + hi) / 2;
       div.style.fontSize = mid.toFixed(1) + "px";
-      var fitsH = innerSpan.scrollHeight <= div.clientHeight - 4;
-      var fitsW = innerSpan.scrollWidth <= div.clientWidth - 4;
+      var availH = Math.max(8, div.clientHeight - 8);
+      var availW = Math.max(12, div.clientWidth - 12);
+      var fitsH = innerSpan.scrollHeight <= availH;
+      var fitsW = innerSpan.scrollWidth <= availW;
       if (fitsH && fitsW) {
         best = mid;
         lo = mid;
@@ -520,9 +523,9 @@
     div.style.fontSize = best.toFixed(1) + "px";
 
     // If text is still taller than the box at minimum readable size, gently expand height
-    // (centered vertically) up to +18% so zero words are ever truncated
-    if (innerSpan.scrollHeight > div.clientHeight - 2 && boxH > 0) {
-      var neededH = Math.min(boxH * 1.24, innerSpan.scrollHeight + 10);
+    // (centered vertically) up to +30% so zero words are ever truncated
+    if (innerSpan.scrollHeight > Math.max(8, div.clientHeight - 8) && boxH > 0) {
+      var neededH = Math.min(boxH * 1.3, innerSpan.scrollHeight + 12);
       var deltaH = neededH - boxH;
       if (deltaH > 1) {
         var curTopPx = parseFloat(div.style.top) || 0;
@@ -742,6 +745,34 @@
     });
   }
 
+  /**
+   * Captures the already-loaded <img> pixels to a clean JPEG base64 string via <canvas>.
+   * Defeats hotlink Referer blocks, handles blob: URLs, and normalizes WebP/AVIF.
+   * Returns null silently if canvas is tainted by cross-origin CORS restrictions.
+   */
+  function captureImageAsJpegBase64(img) {
+    try {
+      if (!img || !img.complete || !img.naturalWidth || !img.naturalHeight) return null;
+      var totalPixels = img.naturalWidth * img.naturalHeight;
+      if (totalPixels > 16000000) return null;
+      var maxSendWidth = 1280;
+      var scale = img.naturalWidth > maxSendWidth ? maxSendWidth / img.naturalWidth : 1;
+      var w = Math.max(1, Math.round(img.naturalWidth * scale));
+      var h = Math.max(1, Math.round(img.naturalHeight * scale));
+      var canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      var ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(img, 0, 0, w, h);
+      var dataUrl = canvas.toDataURL("image/jpeg", 0.9);
+      if (!dataUrl || dataUrl.length > 14000000) return null;
+      return dataUrl;
+    } catch {
+      return null;
+    }
+  }
+
   function translateSingleImage(img, forceRefresh, onDone) {
     var state = trackImage(img);
     if (!state || state.loading) {
@@ -762,6 +793,8 @@
       return;
     }
 
+    var capturedBase64 = captureImageAsJpegBase64(img);
+
     state.loading = true;
     syncImageLayerPosition(img, state);
     updateImageToolbar(state);
@@ -770,6 +803,8 @@
       {
         type: "vl:translate-image",
         imgUrl: imgUrl,
+        imageBase64: capturedBase64 || undefined,
+        mimeType: capturedBase64 ? "image/jpeg" : undefined,
         pageUrl: window.location.href,
         styleProfile: settings.styleProfile,
         sourceLang: settings.sourceLang,
@@ -804,19 +839,22 @@
     var imgs = document.querySelectorAll("img");
     for (var i = 0; i < imgs.length; i++) {
       var img = imgs[i];
+      if (!img.dataset.vlImgHooked) {
+        img.dataset.vlImgHooked = "1";
+        img.addEventListener("load", function () {
+          trackImage(this);
+        });
+      }
       if (img.complete) {
         trackImage(img);
-      } else if (!img.dataset.vlImgHooked) {
-        img.dataset.vlImgHooked = "1";
-        img.addEventListener(
-          "load",
-          function () {
-            trackImage(this);
-          },
-          { once: true }
-        );
       }
     }
+  }
+
+  function syncAllLayerBoxes() {
+    trackedImages.forEach(function (state, img) {
+      syncImageLayerPosition(img, state);
+    });
   }
 
   function syncAllImagePositions() {
@@ -852,11 +890,68 @@
 
     window.addEventListener("resize", syncAllImagePositions, { passive: true });
 
+    var scrollSyncPending = false;
+    window.addEventListener(
+      "scroll",
+      function () {
+        if (scrollSyncPending) return;
+        scrollSyncPending = true;
+        window.requestAnimationFrame(function () {
+          scrollSyncPending = false;
+          syncAllLayerBoxes();
+        });
+      },
+      { passive: true, capture: true }
+    );
+
+    // Fallback hover hit-test so manga sites placing transparent click overlays above <img> still trigger toolbar
+    var lastHoverCheckAt = 0;
+    document.addEventListener(
+      "mousemove",
+      function (ev) {
+        var now = Date.now();
+        if (now - lastHoverCheckAt < 90) return;
+        lastHoverCheckAt = now;
+        var cx = ev.clientX;
+        var cy = ev.clientY;
+        trackedImages.forEach(function (state, img) {
+          if (!img.isConnected) return;
+          var rect = img.getBoundingClientRect();
+          var inside =
+            rect.width >= 180 &&
+            rect.height >= 180 &&
+            cx >= rect.left &&
+            cx <= rect.right &&
+            cy >= rect.top &&
+            cy <= rect.bottom;
+          if (inside) {
+            if (!settings.showImageHoverButton && !state.translated && !state.loading) return;
+            if (!state.hovering) {
+              state.hovering = true;
+              syncImageLayerPosition(img, state);
+              state.toolbar.classList.add("vl-visible");
+            }
+          } else if (state.hovering && !state.layer.contains(ev.target)) {
+            state.hovering = false;
+            if (!state.loading) {
+              state.toolbar.classList.remove("vl-visible");
+            }
+          }
+        });
+      },
+      { passive: true }
+    );
+
     if (document.body) {
       mutationObserver = new MutationObserver(function (mutations) {
         var foundImages = false;
         for (var i = 0; i < mutations.length; i++) {
-          var added = mutations[i].addedNodes;
+          var m = mutations[i];
+          if (m.type === "attributes" && m.target && m.target.tagName === "IMG") {
+            foundImages = true;
+            continue;
+          }
+          var added = m.addedNodes;
           for (var j = 0; j < added.length; j++) {
             var n = added[j];
             if (n.nodeType === 3) {
@@ -873,7 +968,12 @@
           imgScanTimer = setTimeout(scanImages, 200);
         }
       });
-      mutationObserver.observe(document.body, { childList: true, subtree: true });
+      mutationObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["src", "srcset", "data-src"]
+      });
     }
   }
 

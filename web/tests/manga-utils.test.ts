@@ -171,3 +171,19 @@ test("updateChapterContext preserves rolling context across pages and resets on 
   assert.equal(ctxNextChap.recentLines.length, 1);
   assert.equal(ctxNextChap.characters.length, 0);
 });
+
+test("remapTileBboxToFull rescues [0..1] floats, >1000 pixels, and swapped bounds", () => {
+  const tile = { index: 0, x: 0, y: 0, width: 800, height: 1200 };
+
+  // [0..1] normalized floats
+  const norm = utils.remapTileBboxToFull([0.1, 0.2, 0.3, 0.5], tile, 1200);
+  assert.deepEqual(norm.bbox, [100, 200, 300, 500]);
+
+  // Raw pixels > 1000 (e.g. y2 = 1080 on a 800x1200 tile)
+  const px = utils.remapTileBboxToFull([600, 400, 1080, 720], tile, 1200);
+  assert.deepEqual(px.bbox, [500, 500, 900, 900]);
+
+  // Swapped min/max bounds
+  const swapped = utils.remapTileBboxToFull([400, 600, 200, 300], tile, 1200);
+  assert.deepEqual(swapped.bbox, [200, 300, 400, 600]);
+});

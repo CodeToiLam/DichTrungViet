@@ -731,7 +731,7 @@ const MANGA_RESPONSE_SCHEMA = {
           x2: { type: "NUMBER" },
           lc: { type: "NUMBER" }
         },
-        required: ["s", "t", "y1", "x1", "y2", "x2"]
+        required: ["order", "type", "boxType", "s", "t", "y1", "x1", "y2", "x2", "lc"]
       }
     }
   },
@@ -806,9 +806,9 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     fullWidth = bitmap.width;
     fullHeight = bitmap.height;
     tiles = MangaUtils.computeVerticalTiles(fullWidth, fullHeight, {
-      triggerHeight: 1600,
-      maxTileHeight: 1320,
-      overlap: 140
+      triggerHeight: 2000,
+      maxTileHeight: 1560,
+      overlap: 150
     });
   } else {
     tiles = [{ index: 0, x: 0, y: 0, width: fullWidth, height: fullHeight, rawFallback: true }];
@@ -1178,7 +1178,8 @@ async function handleTranslateImage(payload, sender) {
     return { ok: false, error: "Không tìm thấy đường dẫn ảnh." };
   }
 
-  const cacheKey = `${settings.aiProvider}|${settings.aiQuality}|${styleProfile}|${sourceLang}|sfx:${includeSfx}|${imgUrl}`;
+  const glossSig = glossary.map((g) => `${g.source}=${g.target}`).join(";");
+  const cacheKey = `${settings.aiProvider}|${settings.aiQuality}|${styleProfile}|${sourceLang}|sfx:${includeSfx}|${glossSig}|${imgUrl}`;
   if (!forceRefresh && imgUrl && IMAGE_CACHE.has(cacheKey)) {
     return { ok: true, blocks: IMAGE_CACHE.get(cacheKey), fromCache: true };
   }
@@ -1199,7 +1200,10 @@ async function handleTranslateImage(payload, sender) {
     blob = base64ToBlob(fallbackBase64, mimeType);
   } else {
     try {
-      const imgResp = await fetch(imgUrl, { credentials: "include" });
+      let imgResp = await fetch(imgUrl, { credentials: "include" });
+      if (!imgResp.ok && (imgResp.status === 401 || imgResp.status === 403)) {
+        imgResp = await fetch(imgUrl, { credentials: "omit" });
+      }
       if (!imgResp.ok) {
         return { ok: false, error: `Không tải được ảnh gốc (HTTP ${imgResp.status}).` };
       }

@@ -1,6 +1,6 @@
 /* VietLens 2.0 — Offline Chinese -> Vietnamese VietPhrase Engine
- * Ports VietPhraseEngine.cs (CoreOverrides + Glossary + LuatNhan + 679k VietPhrase + 10k Han-Viet)
- * to Chrome Service Worker (DecompressionStream gzip) and Node.js tests.
+ * Combines: Glossary + Names (139k) + Pronouns + Chinese Numbers/Chapters +
+ * LuatNhan (7k) + VietPhrase (1.15M) with QuickTranslator lookahead + Han-Viet (13.8k).
  */
 (function (root, factory) {
   const exportsObj = factory();
@@ -39,14 +39,58 @@
     ["—", " - "]
   ]);
 
+  // High-priority Pronouns, Natural Particles & Web/Novel Core Overrides
   const CORE_WORD_OVERRIDES = [
+    // Pronouns & Possessives
+    ["我", "ta"],
+    ["咱", "ta"],
+    ["你", "ngươi"],
+    ["您", "ngài"],
+    ["他", "hắn"],
+    ["她", "nàng"],
+    ["它", "nó"],
     ["我们", "chúng ta"],
     ["咱们", "chúng ta"],
     ["你们", "các ngươi"],
-    ["他们", "bọn họ"],
+    ["您们", "các ngài"],
+    ["他们", "bọn hắn"],
     ["她们", "các nàng"],
     ["它们", "chúng"],
     ["大家", "mọi người"],
+    ["大伙儿", "mọi người"],
+    ["自己", "chính mình"],
+    ["我自己", "chính ta"],
+    ["你自己", "chính ngươi"],
+    ["他自己", "chính hắn"],
+    ["她自己", "chính nàng"],
+    ["别人", "người khác"],
+    ["人家", "người ta"],
+    ["旁人", "người ngoài"],
+    ["诸位", "chư vị"],
+    ["各位", "các vị"],
+    ["我的", "của ta"],
+    ["你的", "của ngươi"],
+    ["您的", "của ngài"],
+    ["他的", "của hắn"],
+    ["她的", "của nàng"],
+    ["我们的", "của chúng ta"],
+    ["你们的", "của các ngươi"],
+    ["他们的", "của bọn hắn"],
+    ["她们的", "của các nàng"],
+    // Structural particles -> suppress noisy Han-Viet ("đích", "liễu", "trứ")
+    ["的", ""],
+    ["了", ""],
+    ["着", ""],
+    ["嘛", ""],
+    ["啦", ""],
+    ["呗", ""],
+    ["呢", "đây"],
+    ["吗", "sao"],
+    ["吧", "đi"],
+    ["啊", "a"],
+    ["呀", "nha"],
+    ["哦", "ồ"],
+    // High-frequency grammar & novel vocabulary
     ["什么", "cái gì"],
     ["为什么", "tại sao"],
     ["怎么", "sao"],
@@ -54,6 +98,10 @@
     ["哪里", "nơi nào"],
     ["这里", "nơi này"],
     ["那里", "nơi kia"],
+    ["这个", "cái này"],
+    ["那个", "cái kia"],
+    ["这些", "những thứ này"],
+    ["那些", "những thứ kia"],
     ["现在", "hiện tại"],
     ["已经", "đã"],
     ["正在", "đang"],
@@ -77,6 +125,7 @@
     ["十分", "vô cùng"],
     ["一点", "một chút"],
     ["一下", "một chút"],
+    // Web UI / Reader controls
     ["确定", "xác nhận"],
     ["取消", "hủy"],
     ["设置", "cài đặt"],
@@ -130,6 +179,124 @@
   ];
 
   const KANA_OR_HANGUL_RE = /[\u3040-\u30ff\uac00-\ud7af]/;
+  const CN_DIGITS = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "兩": 2,
+    "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9
+  };
+  const CN_UNITS = { "十": 10, "百": 100, "千": 1000, "万": 10000, "萬": 10000, "亿": 100000000, "億": 100000000 };
+
+  function parseChineseNumber(raw) {
+    const str = String(raw || "").trim();
+    if (!str) return null;
+    if (/^\d+$/.test(str)) return str;
+
+    // Pure positional digits (e.g. year 二零二六 -> 2026)
+    let hasUnit = false;
+    for (let i = 0; i < str.length; i++) {
+      if (CN_UNITS[str[i]]) {
+        hasUnit = true;
+        break;
+      }
+    }
+    if (!hasUnit) {
+      let digits = "";
+      for (let i = 0; i < str.length; i++) {
+        if (CN_DIGITS[str[i]] !== undefined) digits += String(CN_DIGITS[str[i]]);
+        else return null;
+      }
+      return digits;
+    }
+
+    let total = 0;
+    let section = 0;
+    let current = 0;
+    let hasCurrent = false;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (CN_DIGITS[ch] !== undefined) {
+        current = CN_DIGITS[ch];
+        hasCurrent = true;
+      } else if (ch >= "0" && ch <= "9") {
+        let numStr = "";
+        while (i < str.length && str[i] >= "0" && str[i] <= "9") {
+          numStr += str[i++];
+        }
+        i--;
+        current = Number(numStr);
+        hasCurrent = true;
+      } else if (CN_UNITS[ch]) {
+        const unit = CN_UNITS[ch];
+        if (unit >= 10000) {
+          section = (section + (hasCurrent ? current : 0)) * unit;
+          total += section;
+          section = 0;
+          current = 0;
+          hasCurrent = false;
+        } else {
+          const val = hasCurrent ? current : unit === 10 ? 1 : 0;
+          section += val * unit;
+          current = 0;
+          hasCurrent = false;
+        }
+      } else {
+        return null;
+      }
+    }
+    return String(total + section + (hasCurrent ? current : 0));
+  }
+
+  const CHAPTER_UNIT_RE =
+    /第([零〇一二两兩三四五六七八九十百千万萬亿億0-9]{1,10})(章|节|節|回|卷|话|話|集|层|層|重|阶|階|级|級|次|名)/g;
+  const DATE_YMD_RE =
+    /([零〇一二三四五六七八九0-9]{3,4})年([零一二两三四五六七八九十0-9]{1,3})月([零一二两三四五六七八九十0-9]{1,3})[日号號]/g;
+  const AGE_RE = /([零一二两三四五六七八九十百0-9]{1,4})(多?)[岁歲]/g;
+
+  const CHAPTER_LABEL_MAP = {
+    "章": "Chương",
+    "节": "Tiết",
+    "節": "Tiết",
+    "回": "Hồi",
+    "卷": "Quyển",
+    "话": "Chap",
+    "話": "Chap",
+    "集": "Tập",
+    "层": "tầng",
+    "層": "tầng",
+    "重": "tầng",
+    "阶": "bậc",
+    "階": "bậc",
+    "级": "cấp",
+    "級": "cấp",
+    "次": "lần thứ",
+    "名": "hạng"
+  };
+
+  function preprocessNumbersAndChapters(line) {
+    if (!line || line.length < 2) return line;
+    let out = line.replace(DATE_YMD_RE, (_m, y, mo, d) => {
+      const yn = parseChineseNumber(y);
+      const mn = parseChineseNumber(mo);
+      const dn = parseChineseNumber(d);
+      if (!yn || !mn || !dn) return _m;
+      return `\u0001ngày ${dn} tháng ${mn} năm ${yn}\u0002`;
+    });
+
+    out = out.replace(CHAPTER_UNIT_RE, (_m, numRaw, unit) => {
+      const num = parseChineseNumber(numRaw);
+      const label = CHAPTER_LABEL_MAP[unit];
+      if (!num || !label) return _m;
+      const sep = unit === "章" || unit === "回" || unit === "卷" || unit === "话" || unit === "話" ? ":" : "";
+      return `\u0001${label} ${num}${sep}\u0002`;
+    });
+
+    out = out.replace(AGE_RE, (_m, numRaw, more) => {
+      const num = parseChineseNumber(numRaw);
+      if (!num) return _m;
+      return `\u0001${more ? "hơn " : ""}${num} tuổi\u0002`;
+    });
+
+    return out;
+  }
 
   function isHanziCode(code) {
     return (
@@ -170,6 +337,8 @@
 
   class VietPhraseEngine {
     constructor() {
+      this._names = new Map();
+      this._namesMaxLenByFirstChar = new Map();
       this._vietPhrase = new Map();
       this._maxLenByFirstChar = new Map();
       this._hanViet = new Map();
@@ -182,21 +351,24 @@
     get stats() {
       return {
         loaded: this._loaded,
+        namesCount: this._names.size,
         vietPhraseCount: this._vietPhrase.size,
         hanVietCount: this._hanViet.size
       };
     }
 
-    _registerFirstCharLen(key) {
+    _registerLen(lenMap, key) {
       if (!key) return;
       const c = key.charCodeAt(0);
-      const prev = this._maxLenByFirstChar.get(c) || 0;
+      const prev = lenMap.get(c) || 0;
       if (key.length > prev) {
-        this._maxLenByFirstChar.set(c, key.length);
+        lenMap.set(c, key.length);
       }
     }
 
-    loadFromTexts(vpTsv, lnTsv, hvTsv) {
+    loadFromTexts(vpTsv, lnTsv, hvTsv, namesTsv) {
+      this._names.clear();
+      this._namesMaxLenByFirstChar.clear();
       this._vietPhrase.clear();
       this._maxLenByFirstChar.clear();
       this._hanViet.clear();
@@ -206,7 +378,27 @@
       for (let i = 0; i < CORE_WORD_OVERRIDES.length; i++) {
         const [k, v] = CORE_WORD_OVERRIDES[i];
         this._vietPhrase.set(k, v);
-        this._registerFirstCharLen(k);
+        this._registerLen(this._maxLenByFirstChar, k);
+      }
+
+      if (namesTsv) {
+        let pos = 0;
+        while (pos < namesTsv.length) {
+          let nl = namesTsv.indexOf("\n", pos);
+          if (nl === -1) nl = namesTsv.length;
+          const tab = namesTsv.indexOf("\t", pos);
+          if (tab > pos && tab < nl) {
+            const k = namesTsv.slice(pos, tab);
+            if (!this._names.has(k)) {
+              const v = namesTsv.slice(tab + 1, nl);
+              if (v) {
+                this._names.set(k, v);
+                this._registerLen(this._namesMaxLenByFirstChar, k);
+              }
+            }
+          }
+          pos = nl + 1;
+        }
       }
 
       if (vpTsv) {
@@ -220,7 +412,7 @@
             if (!this._vietPhrase.has(k)) {
               const v = vpTsv.slice(tab + 1, nl);
               this._vietPhrase.set(k, v);
-              this._registerFirstCharLen(k);
+              this._registerLen(this._maxLenByFirstChar, k);
             }
           }
           pos = nl + 1;
@@ -287,10 +479,11 @@
         this._loadPromise = Promise.all([
           readGzipText("dict/vietphrase.tsv.gz"),
           readGzipText("dict/luatnhan.tsv.gz"),
-          readGzipText("dict/hanviet.tsv.gz")
+          readGzipText("dict/hanviet.tsv.gz"),
+          readGzipText("dict/names.tsv.gz").catch(() => "")
         ])
-          .then(([vp, ln, hv]) => {
-            this.loadFromTexts(vp, ln, hv);
+          .then(([vp, ln, hv, names]) => {
+            this.loadFromTexts(vp, ln, hv, names);
           })
           .catch((err) => {
             this._loadPromise = null;
@@ -313,11 +506,63 @@
         const dst = String(g.target).trim();
         if (!src || !dst) continue;
         map.set(src, dst);
-        const c = src.charCodeAt(0);
-        const prev = maxByChar.get(c) || 0;
-        if (src.length > prev) maxByChar.set(c, src.length);
+        this._registerLen(maxByChar, src);
       }
       return { map: map.size > 0 ? map : null, maxByChar };
+    }
+
+    /**
+     * QuickTranslator-style lookahead: if matching `len` at `startIndex` would slice through
+     * a strictly longer phrase starting at `startIndex + 1 .. startIndex + len - 1`, yield.
+     */
+    _isLongestAtPosition(str, startIndex, phraseLen) {
+      if (phraseLen < 2) return true;
+      const threshold = Math.max(phraseLen, 2);
+      const end = startIndex + phraseLen - 1;
+      for (let pos = startIndex + 1; pos <= end; pos++) {
+        const c = str.charCodeAt(pos);
+        if (c === 1 || c === 2) break;
+        const maxAtPos = Math.min(
+          Math.max(this._maxLenByFirstChar.get(c) || 0, this._namesMaxLenByFirstChar.get(c) || 0),
+          str.length - pos
+        );
+        for (let probeLen = maxAtPos; probeLen > threshold; probeLen--) {
+          const sub = str.slice(pos, pos + probeLen);
+          if (sub.includes("\u0001")) continue;
+          if (this._names.has(sub) || this._vietPhrase.has(sub)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+
+    _matchBestAt(str, i, glossMap, glossMaxByChar) {
+      const code = str.charCodeAt(i);
+      const maxGl = glossMaxByChar ? glossMaxByChar.get(code) || 0 : 0;
+      const maxNm = this._namesMaxLenByFirstChar.get(code) || 0;
+      const maxVp = this._maxLenByFirstChar.get(code) || 1;
+      const maxPossible = Math.min(Math.max(maxGl, maxNm, maxVp), str.length - i);
+
+      for (let len = maxPossible; len >= 1; len--) {
+        const sub = str.slice(i, i + len);
+        if (sub.includes("\u0001")) continue;
+
+        if (glossMap && glossMap.has(sub)) {
+          return { val: glossMap.get(sub), len };
+        }
+        if (this._names.has(sub)) {
+          if (len >= 2 || !this._vietPhrase.has(sub)) {
+            return { val: this._names.get(sub), len };
+          }
+        }
+        if (this._vietPhrase.has(sub)) {
+          if (len === 1 || this._isLongestAtPosition(str, i, len)) {
+            return { val: this._vietPhrase.get(sub), len };
+          }
+        }
+      }
+      return null;
     }
 
     _translateTokensOnly(segment, glossMap, glossMaxByChar) {
@@ -333,29 +578,12 @@
           continue;
         }
 
-        let matched = null;
-        let matchedLen = 0;
-        const maxVp = this._maxLenByFirstChar.get(code) || 1;
-        const maxGl = glossMaxByChar ? glossMaxByChar.get(code) || 0 : 0;
-        const maxPossible = Math.min(Math.max(maxVp, maxGl), segment.length - i);
-
-        for (let len = maxPossible; len >= 1; len--) {
-          const sub = segment.slice(i, i + len);
-          if (glossMap && glossMap.has(sub)) {
-            matched = glossMap.get(sub);
-            matchedLen = len;
-            break;
+        const hit = this._matchBestAt(segment, i, glossMap, glossMaxByChar);
+        if (hit !== null) {
+          if (hit.val && hit.val !== "()" && hit.val !== "[]") {
+            out.push(hit.val);
           }
-          if (this._vietPhrase.has(sub)) {
-            matched = this._vietPhrase.get(sub);
-            matchedLen = len;
-            break;
-          }
-        }
-
-        if (matched !== null) {
-          if (matched !== "()" && matched !== "[]") out.push(matched);
-          i += matchedLen;
+          i += hit.len;
         } else if (this._hanViet.has(ch)) {
           out.push(this._hanViet.get(ch));
           i++;
@@ -432,7 +660,8 @@
     }
 
     _translateSingleLine(line, glossMap, glossMaxByChar) {
-      const preprocessed = this._applyLuatNhan(line, glossMap, glossMaxByChar);
+      const withNumbers = preprocessNumbersAndChapters(line);
+      const preprocessed = this._applyLuatNhan(withNumbers, glossMap, glossMaxByChar);
       const out = [];
       let i = 0;
       let needSpace = false;
@@ -509,30 +738,10 @@
           continue;
         }
 
-        let matched = null;
-        let matchedLen = 0;
-        const maxVp = this._maxLenByFirstChar.get(code) || 1;
-        const maxGl = glossMaxByChar ? glossMaxByChar.get(code) || 0 : 0;
-        const maxPossible = Math.min(Math.max(maxVp, maxGl), preprocessed.length - i);
-
-        for (let len = maxPossible; len >= 1; len--) {
-          const sub = preprocessed.slice(i, i + len);
-          if (sub.includes("\u0001")) continue;
-          if (glossMap && glossMap.has(sub)) {
-            matched = glossMap.get(sub);
-            matchedLen = len;
-            break;
-          }
-          if (this._vietPhrase.has(sub)) {
-            matched = this._vietPhrase.get(sub);
-            matchedLen = len;
-            break;
-          }
-        }
-
-        if (matched !== null) {
-          appendWord(matched);
-          i += matchedLen;
+        const hit = this._matchBestAt(preprocessed, i, glossMap, glossMaxByChar);
+        if (hit !== null) {
+          appendWord(hit.val);
+          i += hit.len;
         } else if (this._hanViet.has(ch)) {
           appendWord(this._hanViet.get(ch));
           i++;
@@ -597,6 +806,7 @@
     VietPhraseEngine,
     containsHanzi,
     isChineseText,
-    isHanziCode
+    isHanziCode,
+    parseChineseNumber
   };
 });
