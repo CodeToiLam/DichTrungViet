@@ -1,0 +1,54 @@
+{
+  "manifest_version": 3,
+  "name": "VietLens — Dịch Web & Truyện Tranh (VietPhrase / AI)",
+  "short_name": "VietLens",
+  "version": "1.0.0",
+  "description": "Thay thế Google Dịch tự động cho trang web (tiêu đề truyện, danh sách, giao diện) theo văn phong VietPhrase/tự nhiên và dịch trực tiếp chữ trong ảnh truyện tranh.",
+  "permissions": [
+    "storage",
+    "activeTab",
+    "contextMenus"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "VietLens — Dịch trang web & ảnh truyện",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "commands": {
+    "toggle-page-translate": {
+      "suggested_key": {
+        "default": "Alt+T"
+      },
+      "description": "Bật/tắt dịch trang web hiện tại"
+    },
+    "toggle-manga-mode": {
+      "suggested_key": {
+        "default": "Alt+M"
+      },
+      "description": "Bật/tắt chế độ tự dịch ảnh truyện tranh"
+    }
+  }
+}

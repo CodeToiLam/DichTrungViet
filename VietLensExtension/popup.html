@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VietLens</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="header">
+      <div>
+        <div class="brand">VietLens</div>
+        <div id="hostname-label" class="host">Đang đọc trang...</div>
+      </div>
+      <div id="server-status" class="status-text">Đang kiểm tra...</div>
+    </header>
+
+    <main class="main">
+      <!-- Primary action -->
+      <div class="action-row">
+        <button id="btn-toggle-page" type="button" class="btn-primary">
+          Dịch trang này
+        </button>
+        <button id="btn-retranslate" type="button" class="btn-secondary" title="Xóa nhớ tạm và dịch lại">
+          Dịch lại
+        </button>
+      </div>
+
+      <label class="checkbox-row">
+        <input id="chk-auto-domain" type="checkbox" />
+        <span>Tự động dịch trang web này mỗi lần mở</span>
+      </label>
+
+      <div class="divider"></div>
+
+      <!-- Display Mode -->
+      <div class="field">
+        <div class="field-label">Hiển thị chữ trên web</div>
+        <div class="segmented" id="mode-group">
+          <button type="button" data-mode="replace" class="seg-btn active">Thay chữ gốc</button>
+          <button type="button" data-mode="bilingual" class="seg-btn">Song ngữ</button>
+          <button type="button" data-mode="original" class="seg-btn">Xem gốc</button>
+        </div>
+      </div>
+
+      <!-- Style & Language -->
+      <div class="two-col">
+        <div class="field">
+          <div class="field-label">Phong cách</div>
+          <select id="select-style" class="select">
+            <option value="vietphrase">VietPhrase (Truyện)</option>
+            <option value="google-smooth">Tự nhiên</option>
+          </select>
+        </div>
+        <div class="field">
+          <div class="field-label">Ngôn ngữ gốc</div>
+          <select id="select-lang" class="select">
+            <option value="auto">Tự nhận diện</option>
+            <option value="zh">Tiếng Trung</option>
+            <option value="ja">Tiếng Nhật</option>
+            <option value="ko">Tiếng Hàn</option>
+            <option value="en">Tiếng Anh</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="divider"></div>
+
+      <!-- Manga Image Translation -->
+      <div class="section-box">
+        <div class="section-head">
+          <span class="field-label">Dịch chữ trong ảnh truyện tranh</span>
+          <span class="hint-shortcut">Alt+M</span>
+        </div>
+        <label class="checkbox-row">
+          <input id="chk-manga-auto" type="checkbox" />
+          <span>Tự động dịch từng trang truyện khi cuộn</span>
+        </label>
+        <label class="checkbox-row">
+          <input id="chk-img-hover" type="checkbox" checked />
+          <span>Hiện nút "Dịch ảnh" khi rê chuột vào ảnh</span>
+        </label>
+        <div class="micro-note">
+          Hoặc nhấp chuột phải vào bất kỳ ảnh nào → <strong>VietLens: Dịch chữ trong ảnh này</strong>.
+        </div>
+      </div>
+
+      <!-- Mini Glossary -->
+      <details class="details-box">
+        <summary>Từ điển riêng (<span id="glossary-count">0</span>)</summary>
+        <div class="glossary-add">
+          <input id="gloss-src" type="text" placeholder="Từ gốc (vd: 宗门)" />
+          <input id="gloss-dst" type="text" placeholder="Nghĩa (vd: Tông môn)" />
+          <button id="btn-add-gloss" type="button" class="btn-small">Thêm</button>
+        </div>
+        <div id="glossary-list" class="glossary-list"></div>
+      </details>
+
+      <!-- Server URL Config -->
+      <details class="details-box">
+        <summary>Máy chủ dịch (mặc định localhost:3000)</summary>
+        <div class="server-row">
+          <input id="input-server-url" type="text" placeholder="http://localhost:3000" />
+          <button id="btn-save-server" type="button" class="btn-small">Lưu</button>
+        </div>
+        <div class="micro-note">
+          Chạy <code>Start-VietLens-Web.bat</code> trên máy để dịch tốc độ cao.
+        </div>
+      </details>
+
+      <div id="stats-bar" class="stats-bar">
+        Phím tắt: Alt+T dịch trang · Alt+M dịch ảnh truyện
+      </div>
+    </main>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

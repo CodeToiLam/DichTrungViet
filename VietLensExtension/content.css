@@ -1,0 +1,135 @@
+/* VietLens Chrome/Edge Extension — Content Styles */
+
+.vl-ext-bilingual-block {
+  display: block;
+  margin-top: 0.24em;
+  padding-left: 0.5em;
+  border-left: 2px solid currentColor;
+  color: inherit;
+  opacity: 0.86;
+  font-size: 0.92em;
+  line-height: 1.45;
+  font-weight: 500;
+}
+
+.vl-ext-bilingual-inline {
+  display: inline;
+  margin-left: 0.35em;
+  color: inherit;
+  opacity: 0.84;
+  font-weight: 500;
+}
+
+.vl-ext-translating {
+  opacity: 0.78 !important;
+  transition: opacity 160ms ease;
+}
+
+#vl-ext-overlay-portal {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  z-index: 2147483000;
+  pointer-events: none;
+}
+
+.vl-ext-img-layer {
+  position: absolute;
+  pointer-events: none;
+  box-sizing: border-box;
+  overflow: visible;
+}
+
+.vl-ext-img-bubble {
+  position: absolute;
+  box-sizing: border-box;
+  background: rgba(255, 255, 255, 0.96);
+  color: #0f172a;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  border-radius: 6px;
+  padding: 2px 5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  font-family: "Be Vietnam Pro", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-weight: 600;
+  line-height: 1.24;
+  word-break: break-word;
+  overflow: hidden;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.14);
+  pointer-events: auto;
+  user-select: text;
+  transition: opacity 140ms ease;
+}
+
+.vl-ext-img-toolbar {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  gap: 5px;
+  pointer-events: auto;
+  z-index: 5;
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+.vl-ext-img-toolbar.vl-visible {
+  opacity: 1;
+}
+
+.vl-ext-img-btn {
+  all: unset;
+  box-sizing: border-box;
+  cursor: pointer;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.88);
+  color: #ffffff;
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+  white-space: nowrap;
+}
+
+.vl-ext-img-btn:hover {
+  background: #1d4ed8;
+}
+
+.vl-ext-img-btn[disabled] {
+  opacity: 0.72;
+  cursor: wait;
+}
+
+#vl-ext-toast {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  max-width: 340px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.94);
+  color: #f8fafc;
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.32);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  z-index: 2147483640;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(8px);
+  transition: opacity 180ms ease, transform 180ms ease;
+}
+
+#vl-ext-toast.vl-show {
+  opacity: 1;
+  transform: translateY(0);
+}
