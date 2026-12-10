@@ -1,8 +1,10 @@
 "use strict";
 
-importScripts("manga-utils.js");
+importScripts("manga-utils.js", "vietphrase-engine.js");
 
 const MangaUtils = globalThis.VietLensMangaUtils;
+const { VietPhraseEngine, isChineseText } = globalThis.VietLensVietPhrase;
+const vietPhraseEngine = new VietPhraseEngine();
 
 // Paste your deployed Cloudflare Worker URL here before publishing (e.g. "https://vietlens-api.workers.dev")
 const DEFAULT_WORKER_URL = "";
@@ -958,12 +960,20 @@ function hasValidProLicense(settings) {
 
 async function handleTranslateTexts(payload) {
   const settings = await getSettings();
-  const useAI = hasConfiguredAI(settings);
-  const engineTag = useAI ? `${settings.aiProvider}:${settings.aiQuality}` : "free";
   const styleProfile = payload.styleProfile || settings.styleProfile;
   const sourceLang = payload.sourceLang || settings.sourceLang;
   const glossary = Array.isArray(payload.glossary) ? payload.glossary : settings.glossary;
   const texts = Array.isArray(payload.texts) ? payload.texts : [];
+
+  const hasAI = hasConfiguredAI(settings);
+  const useLocalVietPhrase =
+    styleProfile === "vietphrase" && (sourceLang === "auto" || sourceLang === "zh");
+  const useAI = hasAI && (styleProfile !== "vietphrase" || (sourceLang !== "auto" && sourceLang !== "zh"));
+  const engineTag = useAI
+    ? `${settings.aiProvider}:${settings.aiQuality}`
+    : useLocalVietPhrase
+    ? "vietphrase-offline"
+    : "free";
 
   if (texts.length === 0) {
     return { ok: true, translations: [], cacheHits: 0, engine: engineTag };
@@ -988,7 +998,7 @@ async function handleTranslateTexts(payload) {
   }
 
   if (uncachedTexts.length > 0) {
-    let translated;
+    let translated = new Array(uncachedTexts.length);
     try {
       if (useAI) {
         try {
@@ -1000,10 +1010,76 @@ async function handleTranslateTexts(payload) {
             settings
           );
         } catch {
-          translated = await translateBatchFree(uncachedTexts, sourceLang, glossary);
+          // If AI call fails temporarily, fall back to offline VietPhrase for Chinese or free translator
+          await vietPhraseEngine.ensureLoaded();
+          const nonChinese = [];
+          const nonChineseIdx = [];
+          for (let j = 0; j < uncachedTexts.length; j++) {
+            if (isChineseText(uncachedTexts[j])) {
+              translated[j] = vietPhraseEngine.translate(uncachedTexts[j], glossary);
+            } else {
+              nonChinese.push(uncachedTexts[j]);
+              nonChineseIdx.push(j);
+            }
+          }
+          if (nonChinese.length > 0) {
+            const fallbackOut = await translateBatchFree(nonChinese, sourceLang, glossary);
+            for (let k = 0; k < nonChineseIdx.length; k++) {
+              translated[nonChineseIdx[k]] = fallbackOut[k];
+            }
+          }
+        }
+      } else if (useLocalVietPhrase) {
+        // Primary Offline VietPhrase Engine for Chinese text (0ms, zero external requests, zero 429)
+        const chineseTexts = [];
+        const chineseIdx = [];
+        const otherTexts = [];
+        const otherIdx = [];
+        for (let j = 0; j < uncachedTexts.length; j++) {
+          if (isChineseText(uncachedTexts[j])) {
+            chineseTexts.push(uncachedTexts[j]);
+            chineseIdx.push(j);
+          } else {
+            otherTexts.push(uncachedTexts[j]);
+            otherIdx.push(j);
+          }
+        }
+
+        if (chineseTexts.length > 0) {
+          await vietPhraseEngine.ensureLoaded();
+          const vpOut = vietPhraseEngine.translateBatch(chineseTexts, glossary);
+          for (let k = 0; k < chineseIdx.length; k++) {
+            translated[chineseIdx[k]] = vpOut[k];
+          }
+        }
+
+        if (otherTexts.length > 0) {
+          try {
+            const otherOut = await translateBatchFree(otherTexts, sourceLang, glossary);
+            for (let k = 0; k < otherIdx.length; k++) {
+              translated[otherIdx[k]] = otherOut[k];
+            }
+          } catch {
+            // Keep original English/numbers/symbols intact rather than failing Chinese page translation!
+            for (let k = 0; k < otherIdx.length; k++) {
+              translated[otherIdx[k]] = otherTexts[k];
+            }
+          }
         }
       } else {
-        translated = await translateBatchFree(uncachedTexts, sourceLang, glossary);
+        try {
+          translated = await translateBatchFree(uncachedTexts, sourceLang, glossary);
+        } catch (freeErr) {
+          // If external free translator is rate-limited (429), still translate Chinese chunks offline!
+          const hasAnyChinese = uncachedTexts.some((t) => isChineseText(t));
+          if (!hasAnyChinese) throw freeErr;
+          await vietPhraseEngine.ensureLoaded();
+          for (let j = 0; j < uncachedTexts.length; j++) {
+            translated[j] = isChineseText(uncachedTexts[j])
+              ? vietPhraseEngine.translate(uncachedTexts[j], glossary)
+              : uncachedTexts[j];
+          }
+        }
       }
     } catch (err) {
       return {

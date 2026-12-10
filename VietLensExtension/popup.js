@@ -153,10 +153,10 @@ function updateEngineBadge() {
   }
 
   if (hasAiKey) {
-    elEngineStatus.textContent = "Web AI (Chưa mở Ảnh 2.0)";
+    elEngineStatus.textContent = "VietPhrase + Web AI";
     return;
   }
-  elEngineStatus.textContent = "Miễn phí (Dịch web)";
+  elEngineStatus.textContent = "VietPhrase Offline";
 }
 
 function updateProviderPanels() {

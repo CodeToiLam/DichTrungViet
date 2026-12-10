@@ -1,0 +1,67 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const loaded = require("./vietphrase-engine.js");
+const vpMod =
+  loaded && typeof loaded.VietPhraseEngine === "function"
+    ? loaded
+    : (globalThis as Record<string, any>).VietLensVietPhrase;
+
+const { VietPhraseEngine, isChineseText } = vpMod;
+
+function loadRealEngine() {
+  const dictDir = path.resolve("VietLensExtension/dict");
+  const vpTsv = zlib.gunzipSync(fs.readFileSync(path.join(dictDir, "vietphrase.tsv.gz"))).toString("utf8");
+  const lnTsv = zlib.gunzipSync(fs.readFileSync(path.join(dictDir, "luatnhan.tsv.gz"))).toString("utf8");
+  const hvTsv = zlib.gunzipSync(fs.readFileSync(path.join(dictDir, "hanviet.tsv.gz"))).toString("utf8");
+  const engine = new VietPhraseEngine();
+  engine.loadFromTexts(vpTsv, lnTsv, hvTsv);
+  return engine;
+}
+
+test("VietPhraseEngine loads compressed full dictionaries cleanly and rapidly", () => {
+  const t0 = performance.now();
+  const engine = loadRealEngine();
+  const elapsed = performance.now() - t0;
+
+  assert.equal(engine.stats.loaded, true);
+  assert.ok(engine.stats.vietPhraseCount > 600_000, "Expected 600k+ VietPhrase entries");
+  assert.ok(engine.stats.hanVietCount > 10_000, "Expected 10k+ Han-Viet entries");
+  assert.ok(elapsed < 3000, `Dictionary load took too long: ${elapsed}ms`);
+});
+
+test("VietPhraseEngine translates Chinese web & novel text offline with Glossary & LuatNhan", () => {
+  const engine = loadRealEngine();
+  const glossary = [
+    { source: "宗门", target: "Tông Môn" },
+    { source: "林风", target: "Lâm Phong" }
+  ];
+
+  const t1 = engine.translate("凡人修仙传", glossary);
+  assert.match(t1, /phàm nhân/i);
+  assert.match(t1, /tu tiên/i);
+
+  const t2 = engine.translate("林风回到宗门，准备开始修炼！", glossary);
+  assert.match(t2, /Lâm Phong/);
+  assert.match(t2, /Tông Môn/);
+  assert.match(t2, /tu luyện/i);
+
+  const batch = engine.translateBatch(["目录", "立即阅读", "Login"], glossary);
+  assert.equal(batch.length, 3);
+  assert.match(batch[0], /Mục lục/i);
+  assert.match(batch[1], /Đọc ngay/i);
+  assert.equal(batch[2], "Login");
+});
+
+test("isChineseText distinguishes Chinese Hanzi from Japanese Kana and Korean Hangul", () => {
+  assert.equal(isChineseText("凡人修仙传"), true);
+  assert.equal(isChineseText("第1章"), true);
+  assert.equal(isChineseText("異世界の冒険"), false);
+  assert.equal(isChineseText("안녕하세요"), false);
+  assert.equal(isChineseText("Hello world"), false);
+});
