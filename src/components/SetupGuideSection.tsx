@@ -5,7 +5,9 @@ const WORKER_DEPLOY_CMD = `cd cloudflare-worker
 npx wrangler d1 create vietlens_db
 # Dán database_id vào cloudflare-worker/wrangler.toml
 npx wrangler d1 execute vietlens_db --remote --file=./schema.sql
-npx wrangler secret put SEPAY_WEBHOOK_SECRET
+npx wrangler secret put PAYOS_CLIENT_ID
+npx wrangler secret put PAYOS_API_KEY
+npx wrangler secret put PAYOS_CHECKSUM_KEY
 npx wrangler deploy`;
 
 export default function SetupGuideSection() {

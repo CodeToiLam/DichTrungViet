@@ -7,6 +7,7 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
 export type PaidPlanCode = "byok_lifetime";
 
 interface CreatedOrder {
+  provider?: string;
   orderCode: string;
   statusToken: string;
   planCode: PaidPlanCode;
@@ -19,6 +20,7 @@ interface CreatedOrder {
   accountName: string;
   transferMemo: string;
   vietQrPayload: string;
+  checkoutUrl?: string;
 }
 
 interface Props {
@@ -128,7 +130,7 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
       }
       setOrder(data.order);
       setIssuedKey(null);
-      setStatusMessage("Đang chờ SePay báo tiền vào — hệ thống tự kiểm tra mỗi 3 giây.");
+      setStatusMessage("Đang chờ xác nhận chuyển khoản — hệ thống tự kiểm tra mỗi 3 giây.");
     } catch {
       setEmailError("Lỗi kết nối máy chủ thanh toán.");
     } finally {
@@ -411,15 +413,27 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
                       <span>{statusMessage}</span>
                     </p>
 
-                    <div className="pt-2">
-                      <button
-                        type="button"
-                        onClick={handleSandboxConfirm}
-                        disabled={confirming}
-                        className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg cursor-pointer"
-                      >
-                        {confirming ? "Đang giả lập SePay..." : "Xác nhận chuyển khoản thử (Sandbox SePay)"}
-                      </button>
+                    <div className="pt-2 flex flex-wrap items-center gap-2.5">
+                      {order.checkoutUrl && (
+                        <a
+                          href={order.checkoutUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg"
+                        >
+                          Mở trang thanh toán PayOS
+                        </a>
+                      )}
+                      {order.provider !== "payos" && (
+                        <button
+                          type="button"
+                          onClick={handleSandboxConfirm}
+                          disabled={confirming}
+                          className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg cursor-pointer"
+                        >
+                          {confirming ? "Đang giả lập..." : "Xác nhận chuyển khoản thử (Sandbox)"}
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>

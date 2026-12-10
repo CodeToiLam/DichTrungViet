@@ -283,6 +283,7 @@ function applyGlossaryPostProcess(text, glossary) {
 async function callGoogleTranslateSingle(text, sl) {
   const params = new URLSearchParams();
   params.set("q", text);
+  let rateLimited = false;
 
   try {
     const resp = await fetch(
@@ -293,6 +294,7 @@ async function callGoogleTranslateSingle(text, sl) {
         body: params.toString()
       }
     );
+    if (resp.status === 429) rateLimited = true;
     if (resp.ok) {
       const data = await resp.json();
       if (Array.isArray(data) && Array.isArray(data[0])) {
@@ -308,6 +310,7 @@ async function callGoogleTranslateSingle(text, sl) {
     const fallbackResp = await fetch(
       `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=${encodeURIComponent(sl)}&tl=vi&q=${encodeURIComponent(text)}`
     );
+    if (fallbackResp.status === 429) rateLimited = true;
     if (fallbackResp.ok) {
       const data = await fallbackResp.json();
       if (Array.isArray(data) && Array.isArray(data[0]) && typeof data[0][0] === "string") {
@@ -321,6 +324,27 @@ async function callGoogleTranslateSingle(text, sl) {
     // Ignore
   }
 
+  try {
+    const gtxResp = await fetch(
+      `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sl)}&tl=vi&dt=t&q=${encodeURIComponent(text)}`
+    );
+    if (gtxResp.status === 429) rateLimited = true;
+    if (gtxResp.ok) {
+      const data = await gtxResp.json();
+      if (Array.isArray(data) && Array.isArray(data[0])) {
+        const joined = data[0].map((seg) => (Array.isArray(seg) ? seg[0] || "" : "")).join("");
+        if (joined.trim()) return joined.trim();
+      }
+    }
+  } catch {
+    // Ignore
+  }
+
+  if (rateLimited) {
+    throw new Error(
+      "Google Translate đang chặn tạm IP (HTTP 429 — thường do bật WARP/VPN hoặc gửi quá nhanh). Hãy tắt WARP/VPN hoặc dán Gemini API Key vào popup để dịch ngay."
+    );
+  }
   throw new Error("Không kết nối được dịch vụ dịch miễn phí (kiểm tra mạng).");
 }
 
@@ -331,14 +355,10 @@ async function translateChunkFree(chunk, sl) {
   }
 
   const joined = cleaned.join("\n");
-  try {
-    const result = await callGoogleTranslateSingle(joined, sl);
-    const lines = result.split(/\r?\n/);
-    if (lines.length === cleaned.length) {
-      return lines.map((line, i) => line.trim() || cleaned[i]);
-    }
-  } catch {
-    // Fallback below
+  const result = await callGoogleTranslateSingle(joined, sl);
+  const lines = result.split(/\r?\n/);
+  if (lines.length === cleaned.length) {
+    return lines.map((line, i) => line.trim() || cleaned[i]);
   }
 
   const out = new Array(cleaned.length);
@@ -349,7 +369,7 @@ async function translateChunkFree(chunk, sl) {
       out[idx] = await callGoogleTranslateSingle(cleaned[idx], sl);
     }
   }
-  await Promise.all([worker(), worker(), worker(), worker()]);
+  await Promise.all([worker(), worker()]);
   return out;
 }
 
@@ -938,7 +958,7 @@ function hasValidProLicense(settings) {
 
 async function handleTranslateTexts(payload) {
   const settings = await getSettings();
-  const useAI = hasConfiguredAI(settings) && hasValidProLicense(settings);
+  const useAI = hasConfiguredAI(settings);
   const engineTag = useAI ? `${settings.aiProvider}:${settings.aiQuality}` : "free";
   const styleProfile = payload.styleProfile || settings.styleProfile;
   const sourceLang = payload.sourceLang || settings.sourceLang;

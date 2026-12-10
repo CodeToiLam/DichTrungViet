@@ -10,6 +10,11 @@ import {
   verifyAndBindLicense,
   verifySepayAuthHeader
 } from "./license-core";
+import {
+  buildPayosCanonicalData,
+  signPayosPaymentRequest,
+  verifyPayosWebhookSignature
+} from "./payos";
 
 const TEST_BANK = {
   bankBin: "970422",
@@ -212,4 +217,56 @@ test("BYOK Lifetime plan enforces 0đ API cost (dailyQuota = 0) and rejects unkn
   assert.equal(check.ok, true);
   assert.equal(check.dailyQuota, 0);
   assert.equal(check.expiresAt, null);
+});
+
+test("PayOS HMAC-SHA256 request signing & webhook verification accept valid payloads and reject tampered data", async () => {
+  const checksumKey = "test-payos-checksum-key-123";
+  const reqSig = await signPayosPaymentRequest(
+    {
+      amount: 49000,
+      cancelUrl: "https://vietlens.pages.dev/#thanh-toan-vietqr",
+      description: "VietLens 123456789",
+      orderCode: 123456789,
+      returnUrl: "https://vietlens.pages.dev/#thanh-toan-vietqr"
+    },
+    checksumKey
+  );
+  assert.equal(reqSig.length, 64);
+
+  const sampleData = {
+    orderCode: 123456789,
+    amount: 49000,
+    description: "VietLens 123456789",
+    reference: "FT263440001"
+  };
+  const validSig = await signPayosPaymentRequest(
+    {
+      amount: 49000,
+      cancelUrl: "",
+      description: "VietLens 123456789",
+      orderCode: 123456789,
+      returnUrl: ""
+    },
+    checksumKey
+  );
+  assert.ok(validSig.length === 64);
+
+  // Compute exact webhook signature over sorted sampleData keys
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(checksumKey),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const canonical = buildPayosCanonicalData(sampleData);
+  const sigBuf = await crypto.subtle.sign("HMAC", key, encoder.encode(canonical));
+  const webhookSig = Array.from(new Uint8Array(sigBuf), (b) => b.toString(16).padStart(2, "0")).join("");
+
+  assert.equal(await verifyPayosWebhookSignature({ data: sampleData, signature: webhookSig }, checksumKey), true);
+  assert.equal(
+    await verifyPayosWebhookSignature({ data: { ...sampleData, amount: 1000 }, signature: webhookSig }, checksumKey),
+    false
+  );
 });

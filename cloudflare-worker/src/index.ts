@@ -2,8 +2,9 @@
  * VietLens 2.0 — Production Cloudflare Worker + D1 (SQLite) API
  *
  * Routes:
- *   POST /api/orders              -> Creates pending VietQR order (returns QR payload + statusToken)
+ *   POST /api/orders              -> Creates pending VietQR order (PayOS API v2 when configured, or static VietQR)
  *   GET  /api/orders/:orderCode   -> Polls order status (requires ?token=<statusToken>)
+ *   POST /webhook/payos           -> Verifies PayOS HMAC-SHA256 signature -> issues License Key in D1
  *   POST /webhook/sepay           -> Verifies SePay/Casso webhook secret -> issues License Key in D1
  *   POST /api/verify-license      -> Validates licenseKey + binds deviceId (anti-share max 3 devices)
  *   POST /api/reset-devices       -> Resets bound devices (max 1 time per 30 days)
@@ -15,14 +16,22 @@ import {
   LicenseRecord,
   LicenseStore,
   OrderRecord,
+  PLANS,
   PlanCode,
   createVietQrOrder,
+  issueLicenseForPaidOrder,
   processSepayWebhook,
+  randomToken,
   resetLicenseDevices,
   timingSafeStringEqual,
   verifyAndBindLicense,
   verifySepayAuthHeader
 } from "./license-core";
+import {
+  generatePayosNumericOrderCode,
+  signPayosPaymentRequest,
+  verifyPayosWebhookSignature
+} from "./payos";
 
 interface D1PreparedStatement {
   bind(...values: unknown[]): D1PreparedStatement;
@@ -38,6 +47,10 @@ interface D1Database {
 export interface Env {
   DB: D1Database;
   ALLOWED_ORIGINS?: string;
+  PUBLIC_WEB_URL?: string;
+  PAYOS_CLIENT_ID?: string;
+  PAYOS_API_KEY?: string;
+  PAYOS_CHECKSUM_KEY?: string;
   SEPAY_WEBHOOK_SECRET?: string;
   VIETQR_BANK_BIN?: string;
   VIETQR_BANK_NAME?: string;
@@ -287,15 +300,125 @@ export default {
     const store = new D1LicenseStore(env.DB);
 
     try {
-      // 1. Create VietQR Order
+      // 1. Create VietQR Order (PayOS API v2 when PayOS secrets are set; otherwise static VietQR)
       if (request.method === "POST" && path === "/api/orders") {
         const body = (await request.json().catch(() => ({}))) as {
           planCode?: string;
           buyerEmail?: string;
         };
+        const plan = PLANS[String(body.planCode || "") as PlanCode];
+        const buyerEmail = String(body.buyerEmail || "").trim().toLowerCase();
+
+        if (env.PAYOS_CLIENT_ID && env.PAYOS_API_KEY && env.PAYOS_CHECKSUM_KEY) {
+          if (!plan) {
+            return jsonResponse({ ok: false, error: "Gói dịch vụ không hợp lệ." }, 400, corsHeaders);
+          }
+          if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(buyerEmail)) {
+            return jsonResponse({ ok: false, error: "Vui lòng nhập địa chỉ email hợp lệ để nhận License Key." }, 400, corsHeaders);
+          }
+
+          const numericOrderCode = generatePayosNumericOrderCode();
+          const orderCode = String(numericOrderCode);
+          const statusToken = randomToken(24, "abcdefghijklmnopqrstuvwxyz0123456789");
+          const webOrigin = (env.PUBLIC_WEB_URL || request.headers.get("Origin") || "https://vietlens.pages.dev").replace(/\/+$/, "");
+          const returnUrl = `${webOrigin}/#thanh-toan-vietqr`;
+          const cancelUrl = `${webOrigin}/#thanh-toan-vietqr`;
+          const description = `VietLens ${orderCode}`.slice(0, 25);
+
+          const signature = await signPayosPaymentRequest(
+            {
+              amount: plan.priceVnd,
+              cancelUrl,
+              description,
+              orderCode: numericOrderCode,
+              returnUrl
+            },
+            env.PAYOS_CHECKSUM_KEY
+          );
+
+          const payosResp = await fetch("https://api-merchant.payos.vn/v2/payment-requests", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-client-id": env.PAYOS_CLIENT_ID,
+              "x-api-key": env.PAYOS_API_KEY
+            },
+            body: JSON.stringify({
+              orderCode: numericOrderCode,
+              amount: plan.priceVnd,
+              description,
+              buyerEmail,
+              returnUrl,
+              cancelUrl,
+              signature
+            })
+          });
+
+          const payosJson = (await payosResp.json().catch(() => ({}))) as {
+            code?: string;
+            desc?: string;
+            data?: {
+              bin?: string;
+              accountNumber?: string;
+              accountName?: string;
+              amount?: number;
+              description?: string;
+              orderCode?: number;
+              qrCode?: string;
+              checkoutUrl?: string;
+            };
+          };
+
+          if (!payosResp.ok || payosJson.code !== "00" || !payosJson.data?.qrCode) {
+            return jsonResponse(
+              { ok: false, error: payosJson.desc || `Lỗi tạo mã PayOS (HTTP ${payosResp.status}).` },
+              502,
+              corsHeaders
+            );
+          }
+
+          await store.createOrder({
+            orderCode,
+            statusToken,
+            planCode: plan.code,
+            amountVnd: plan.priceVnd,
+            buyerEmail,
+            status: "pending",
+            sepayTxId: null,
+            licenseKey: null,
+            createdAt: Date.now(),
+            paidAt: null
+          });
+
+          return jsonResponse(
+            {
+              ok: true,
+              order: {
+                provider: "payos",
+                orderCode,
+                statusToken,
+                planCode: plan.code,
+                planName: plan.name,
+                amountVnd: plan.priceVnd,
+                buyerEmail,
+                status: "pending",
+                bankName: `PayOS VietQR (${payosJson.data.bin || "NAPAS"})`,
+                bankBin: payosJson.data.bin || "",
+                accountNo: payosJson.data.accountNumber || "",
+                accountName: payosJson.data.accountName || "",
+                transferMemo: payosJson.data.description || description,
+                vietQrPayload: payosJson.data.qrCode,
+                checkoutUrl: payosJson.data.checkoutUrl || ""
+              }
+            },
+            201,
+            corsHeaders
+          );
+        }
+
         const result = await createVietQrOrder(store, getBankConfig(env), {
           planCode: String(body.planCode || ""),
-          buyerEmail: String(body.buyerEmail || "")
+          buyerEmail
         });
         return jsonResponse(result, result.status, corsHeaders);
       }
@@ -323,7 +446,52 @@ export default {
         );
       }
 
-      // 3. SePay / Casso Webhook -> Auto-generate License Key in D1
+      // 3a. PayOS Webhook -> Verify HMAC-SHA256 signature -> Auto-generate License Key in D1
+      if (request.method === "POST" && path === "/webhook/payos") {
+        const checksumKey = env.PAYOS_CHECKSUM_KEY || "";
+        if (!checksumKey) {
+          return jsonResponse({ error: -1, message: "PAYOS_CHECKSUM_KEY chưa được cấu hình." }, 500, corsHeaders);
+        }
+        const body = (await request.json().catch(() => ({}))) as {
+          code?: string;
+          desc?: string;
+          success?: boolean;
+          data?: Record<string, unknown>;
+          signature?: string;
+        };
+
+        const validSig = await verifyPayosWebhookSignature(body, checksumKey);
+        if (!validSig) {
+          return jsonResponse({ error: -1, message: "Invalid PayOS signature" }, 401, corsHeaders);
+        }
+
+        const dataObj = body.data || {};
+        const orderCodeNum = Number(dataObj.orderCode);
+        // PayOS sends a test ping with orderCode=123 when confirming webhook URL in dashboard
+        if (orderCodeNum === 123) {
+          return jsonResponse({ error: 0, message: "Webhook verified", data: null }, 200, corsHeaders);
+        }
+
+        if (body.code !== "00" || body.success === false) {
+          return jsonResponse({ error: 0, message: "Ignored non-success status", data: null }, 200, corsHeaders);
+        }
+
+        const orderCode = String(dataObj.orderCode || "").trim();
+        const order = await store.getOrderByCode(orderCode);
+        if (!order) {
+          return jsonResponse({ error: 0, message: "Order not found, ignored", data: null }, 200, corsHeaders);
+        }
+
+        const txId = String(dataObj.reference || dataObj.paymentLinkId || `PAYOS-${orderCode}`).trim();
+        const transferAmount = Number(dataObj.amount || 0);
+        const issued = await issueLicenseForPaidOrder(store, order, txId, transferAmount);
+        if (!issued.ok) {
+          return jsonResponse({ error: -1, message: issued.error, data: null }, issued.status, corsHeaders);
+        }
+        return jsonResponse({ error: 0, message: "Ok", data: { licenseKey: issued.licenseKey } }, 200, corsHeaders);
+      }
+
+      // 3b. SePay / Casso Webhook -> Auto-generate License Key in D1
       if (request.method === "POST" && path === "/webhook/sepay") {
         const secret = env.SEPAY_WEBHOOK_SECRET || "";
         if (!secret) {

@@ -215,6 +215,71 @@ export interface SepayWebhookPayload {
   description?: string;
 }
 
+export async function issueLicenseForPaidOrder(
+  store: LicenseStore,
+  order: OrderRecord,
+  txId: string,
+  transferAmount: number,
+  nowMs: number = Date.now()
+) {
+  const existingByTx = await store.getOrderBySepayTxId(txId);
+  if (existingByTx) {
+    return {
+      ok: true as const,
+      status: 200,
+      duplicate: true,
+      orderCode: existingByTx.orderCode,
+      licenseKey: existingByTx.licenseKey
+    };
+  }
+
+  if (order.status === "paid" && order.licenseKey) {
+    return {
+      ok: true as const,
+      status: 200,
+      duplicate: true,
+      orderCode: order.orderCode,
+      licenseKey: order.licenseKey
+    };
+  }
+
+  if (!Number.isFinite(transferAmount) || transferAmount < order.amountVnd) {
+    return {
+      ok: false as const,
+      status: 422,
+      error: `Số tiền chuyển (${transferAmount}đ) nhỏ hơn giá trị đơn (${order.amountVnd}đ).`
+    };
+  }
+
+  const plan = PLANS[order.planCode];
+  const licenseKey = generateLicenseKey();
+  const expiresAt = plan.durationDays ? nowMs + plan.durationDays * 24 * 60 * 60 * 1000 : null;
+
+  await store.createLicense({
+    licenseKey,
+    orderCode: order.orderCode,
+    planCode: plan.code,
+    buyerEmail: order.buyerEmail,
+    status: "active",
+    maxDevices: plan.maxDevices,
+    dailyQuota: plan.dailyQuota,
+    expiresAt,
+    resetCount: 0,
+    lastResetAt: null,
+    createdAt: nowMs
+  });
+
+  await store.markOrderPaid(order.orderCode, txId, licenseKey, nowMs);
+
+  return {
+    ok: true as const,
+    status: 200,
+    orderCode: order.orderCode,
+    licenseKey,
+    planCode: plan.code
+  };
+}
+
 export async function processSepayWebhook(
   store: LicenseStore,
   payload: SepayWebhookPayload,

@@ -134,20 +134,29 @@ function applyThemeUi() {
 function updateEngineBadge() {
   elEngineStatus.className = "status-text ok";
   const hasLicense = Boolean(settings.licenseState && settings.licenseState.valid);
-  if (!hasLicense) {
-    elEngineStatus.textContent = "Miễn phí (Dịch web)";
+  const hasAiKey =
+    (settings.aiProvider === "openai-compatible" && settings.openaiApiKey && settings.openaiApiKey.trim()) ||
+    (settings.geminiApiKey && settings.geminiApiKey.trim());
+
+  if (hasLicense) {
+    if (settings.aiProvider === "openai-compatible" && settings.openaiApiKey && settings.openaiApiKey.trim()) {
+      elEngineStatus.textContent = "Pro · OpenAI API";
+      return;
+    }
+    if (settings.geminiApiKey && settings.geminiApiKey.trim()) {
+      const qLabel = settings.aiQuality === "pro" ? "Hydrogen" : "Flash-Lite";
+      elEngineStatus.textContent = `Pro · ${qLabel}`;
+      return;
+    }
+    elEngineStatus.textContent = "Pro (Thiếu API Key)";
     return;
   }
-  if (settings.aiProvider === "openai-compatible" && settings.openaiApiKey && settings.openaiApiKey.trim()) {
-    elEngineStatus.textContent = "Pro · OpenAI API";
+
+  if (hasAiKey) {
+    elEngineStatus.textContent = "Web AI (Chưa mở Ảnh 2.0)";
     return;
   }
-  if (settings.geminiApiKey && settings.geminiApiKey.trim()) {
-    const qLabel = settings.aiQuality === "pro" ? "Hydrogen" : "Flash-Lite";
-    elEngineStatus.textContent = `Pro · ${qLabel}`;
-    return;
-  }
-  elEngineStatus.textContent = "Pro (Thiếu API Key)";
+  elEngineStatus.textContent = "Miễn phí (Dịch web)";
 }
 
 function updateProviderPanels() {
