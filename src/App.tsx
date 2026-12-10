@@ -121,9 +121,9 @@ export default function App() {
                 </div>
               </div>
               <div>
-                <div className="font-display text-2xl font-bold tracking-tight text-slate-900 tabular-nums">3 nguồn AI</div>
+                <div className="font-display text-2xl font-bold tracking-tight text-slate-900 tabular-nums">0đ API</div>
                 <div className="mt-1 text-xs text-slate-600">
-                  Gemini BYOK · OpenRouter / Groq / DeepSeek · VietLens Pro Proxy ẩn key
+                  Mô hình Pro BYOK 49k · Khách tự dùng Gemini / OpenRouter / Groq Key
                 </div>
               </div>
             </div>

@@ -4,9 +4,12 @@ importScripts("manga-utils.js");
 
 const MangaUtils = globalThis.VietLensMangaUtils;
 
+// Paste your deployed Cloudflare Worker URL here before publishing (e.g. "https://vietlens-api.workers.dev")
+const DEFAULT_WORKER_URL = "";
+
 const DEFAULT_SETTINGS = {
-  // AI Engine & Multi-Provider BYOK / Pro Proxy
-  aiProvider: "gemini", // "gemini" | "openai-compatible" | "vietlens-pro"
+  // AI Engine & Multi-Provider BYOK (Zero server AI cost)
+  aiProvider: "gemini", // "gemini" | "openai-compatible"
   aiQuality: "balanced", // "balanced" (gemini-3.5-flash-lite) | "pro" (gemini-4-hydrogen)
   geminiApiKey: "",
   openaiPreset: "openrouter", // "openrouter" | "groq" | "deepseek" | "custom"
@@ -14,9 +17,9 @@ const DEFAULT_SETTINGS = {
   openaiApiKey: "",
   openaiModel: "google/gemini-2.5-flash",
   // License & Anti-Share Device Binding (Cloudflare Worker + D1)
-  workerBaseUrl: "",
+  workerBaseUrl: DEFAULT_WORKER_URL,
   licenseKey: "",
-  licenseState: null, // { valid, plan, devicesUsed, maxDevices, dailyQuota, remainingToday, expiresAt, resetAvailable }
+  licenseState: null, // { valid, plan, devicesUsed, maxDevices, expiresAt, resetAvailable }
   // Page & Manga Translation Preferences
   themeMode: "dark",
   displayMode: "replace", // "replace" | "bilingual" | "original"
@@ -184,11 +187,12 @@ chrome.commands.onCommand.addListener(async (command) => {
 // ============================================================================
 
 function normalizeWorkerUrl(url) {
-  return String(url || "").trim().replace(/\/+$/, "");
+  return String(url || DEFAULT_WORKER_URL || "").trim().replace(/\/+$/, "");
 }
 
 async function verifyLicenseWithWorker(workerBaseUrl, licenseKey) {
-  const base = normalizeWorkerUrl(workerBaseUrl);
+  const settings = await getSettings();
+  const base = normalizeWorkerUrl(workerBaseUrl || settings.workerBaseUrl);
   const key = String(licenseKey || "").trim();
   if (!base || !/^https?:\/\//i.test(base)) {
     throw new Error("Vui lòng nhập địa chỉ Cloudflare Worker hợp lệ (https://...).");
@@ -212,7 +216,6 @@ async function verifyLicenseWithWorker(workerBaseUrl, licenseKey) {
     throw new Error(data.error || `Không xác thực được License (HTTP ${resp.status}).`);
   }
 
-  const settings = await getSettings();
   const updated = Object.assign({}, settings, {
     workerBaseUrl: base,
     licenseKey: key,
@@ -221,8 +224,6 @@ async function verifyLicenseWithWorker(workerBaseUrl, licenseKey) {
       plan: data.plan,
       devicesUsed: data.devicesUsed,
       maxDevices: data.maxDevices,
-      dailyQuota: data.dailyQuota,
-      remainingToday: data.remainingToday,
       expiresAt: data.expiresAt || null,
       resetAvailable: Boolean(data.resetAvailable),
       verifiedAt: Date.now()
@@ -233,7 +234,8 @@ async function verifyLicenseWithWorker(workerBaseUrl, licenseKey) {
 }
 
 async function resetDevicesWithWorker(workerBaseUrl, licenseKey) {
-  const base = normalizeWorkerUrl(workerBaseUrl);
+  const settings = await getSettings();
+  const base = normalizeWorkerUrl(workerBaseUrl || settings.workerBaseUrl);
   const key = String(licenseKey || "").trim();
   if (!base || !key) {
     throw new Error("Thiếu Worker URL hoặc License Key để reset thiết bị.");
@@ -399,7 +401,7 @@ async function translateBatchFree(texts, sourceLang, glossary) {
 }
 
 // ============================================================================
-// MULTI-PROVIDER AI ADAPTERS (Gemini / OpenAI-Compatible / VietLens Pro Proxy)
+// MULTI-PROVIDER BYOK AI ADAPTERS (Gemini / OpenAI-Compatible)
 // ============================================================================
 
 function getGeminiModelOrder(aiQuality) {
@@ -505,42 +507,6 @@ async function callOpenAICompatibleJson(settings, systemPrompt, userContent) {
   return { data: parseJsonSafe(content), model };
 }
 
-async function callProWorkerProxy(settings, proxyPayload) {
-  const base = normalizeWorkerUrl(settings.workerBaseUrl);
-  const licenseKey = String(settings.licenseKey || "").trim();
-  if (!base || !licenseKey) {
-    throw new Error("Gói VietLens Pro cần nhập Worker URL và License Key trong mục Bản quyền.");
-  }
-  const deviceId = await getOrCreateDeviceId();
-  const resp = await fetch(`${base}/api/proxy/translate`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(
-      Object.assign({}, proxyPayload, {
-        licenseKey,
-        deviceId,
-        deviceLabel: getDeviceLabel()
-      })
-    )
-  });
-
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok || !data.ok) {
-    throw new Error(data.error || `Lỗi VietLens Pro Proxy (HTTP ${resp.status}).`);
-  }
-
-  // Keep cached remaining quota fresh in popup
-  if (data.remainingToday !== undefined && settings.licenseState) {
-    const nextSettings = Object.assign({}, settings, {
-      licenseState: Object.assign({}, settings.licenseState, {
-        remainingToday: data.remainingToday
-      })
-    });
-    chrome.storage.local.set({ vietlensSettings: nextSettings });
-  }
-  return { data: data.result, model: data.model || "vietlens-pro" };
-}
-
 // ============================================================================
 // TEXT BATCH TRANSLATION (AI or Free)
 // ============================================================================
@@ -578,15 +544,7 @@ async function translateBatchWithAI(texts, styleProfile, sourceLang, glossary, s
   const userPrompt = `Dịch đúng ${texts.length} đoạn sau sang tiếng Việt theo đúng thứ tự mảng:\n${JSON.stringify(texts)}`;
 
   let parsed;
-  if (settings.aiProvider === "vietlens-pro") {
-    const res = await callProWorkerProxy(settings, {
-      task: "text",
-      systemInstruction,
-      userPrompt,
-      aiQuality: settings.aiQuality
-    });
-    parsed = res.data;
-  } else if (settings.aiProvider === "openai-compatible") {
+  if (settings.aiProvider === "openai-compatible") {
     const res = await callOpenAICompatibleJson(settings, systemInstruction, userPrompt);
     parsed = res.data;
   } else {
@@ -716,17 +674,6 @@ const MANGA_RESPONSE_SCHEMA = {
 };
 
 async function callVisionProviderForTile(cleanedBase64, mimeType, prompts, settings) {
-  if (settings.aiProvider === "vietlens-pro") {
-    return callProWorkerProxy(settings, {
-      task: "manga-image",
-      systemInstruction: prompts.systemInstruction,
-      userPrompt: prompts.userPrompt,
-      imageBase64: cleanedBase64,
-      mimeType,
-      aiQuality: settings.aiQuality
-    });
-  }
-
   if (settings.aiProvider === "openai-compatible") {
     return callOpenAICompatibleJson(settings, prompts.systemInstruction, [
       { type: "text", text: prompts.userPrompt },
@@ -967,14 +914,6 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
 // ============================================================================
 
 function hasConfiguredAI(settings) {
-  if (settings.aiProvider === "vietlens-pro") {
-    return Boolean(
-      settings.workerBaseUrl &&
-        settings.workerBaseUrl.trim() &&
-        settings.licenseKey &&
-        settings.licenseKey.trim()
-    );
-  }
   if (settings.aiProvider === "openai-compatible") {
     return Boolean(
       settings.openaiBaseUrl &&
@@ -988,9 +927,18 @@ function hasConfiguredAI(settings) {
   return Boolean(settings.geminiApiKey && settings.geminiApiKey.trim());
 }
 
+function hasValidProLicense(settings) {
+  return Boolean(
+    settings.licenseKey &&
+      String(settings.licenseKey).trim() &&
+      settings.licenseState &&
+      settings.licenseState.valid === true
+  );
+}
+
 async function handleTranslateTexts(payload) {
   const settings = await getSettings();
-  const useAI = hasConfiguredAI(settings);
+  const useAI = hasConfiguredAI(settings) && hasValidProLicense(settings);
   const engineTag = useAI ? `${settings.aiProvider}:${settings.aiQuality}` : "free";
   const styleProfile = payload.styleProfile || settings.styleProfile;
   const sourceLang = payload.sourceLang || settings.sourceLang;
@@ -1060,11 +1008,18 @@ async function handleTranslateTexts(payload) {
 
 async function handleTranslateImage(payload, sender) {
   const settings = await getSettings();
+  if (!hasValidProLicense(settings)) {
+    return {
+      ok: false,
+      error:
+        "Dịch ảnh truyện 2.0 thuộc gói Pro BYOK (49k trọn đời). Mở popup VietLens → Bản quyền để kích hoạt License Key (test local với http://localhost:3000 và mã VL-DEMO-2026-BYOK-FREE)."
+    };
+  }
   if (!hasConfiguredAI(settings)) {
     return {
       ok: false,
       error:
-        "Dịch ảnh truyện cần Gemini Key, OpenRouter/Groq Key hoặc gói VietLens Pro. Mở popup VietLens → Nhà cung cấp AI để cấu hình."
+        "Bạn chưa dán API Key. Mở popup VietLens → API Key của bạn để dán Gemini Key hoặc OpenRouter/Groq Key."
     };
   }
 

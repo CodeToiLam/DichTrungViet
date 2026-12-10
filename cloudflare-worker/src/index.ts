@@ -7,7 +7,6 @@
  *   POST /webhook/sepay           -> Verifies SePay/Casso webhook secret -> issues License Key in D1
  *   POST /api/verify-license      -> Validates licenseKey + binds deviceId (anti-share max 3 devices)
  *   POST /api/reset-devices       -> Resets bound devices (max 1 time per 30 days)
- *   POST /api/proxy/translate     -> Pro Plan proxy: hides Worker GEMINI_API_KEY + enforces daily quota
  */
 
 import {
@@ -17,7 +16,6 @@ import {
   LicenseStore,
   OrderRecord,
   PlanCode,
-  checkAndConsumeProQuota,
   createVietQrOrder,
   processSepayWebhook,
   resetLicenseDevices,
@@ -41,7 +39,6 @@ export interface Env {
   DB: D1Database;
   ALLOWED_ORIGINS?: string;
   SEPAY_WEBHOOK_SECRET?: string;
-  GEMINI_API_KEY?: string;
   VIETQR_BANK_BIN?: string;
   VIETQR_BANK_NAME?: string;
   VIETQR_ACCOUNT_NO?: string;
@@ -277,13 +274,6 @@ function getBankConfig(env: Env): BankConfig {
   };
 }
 
-function pickGeminiModels(aiQuality?: string): string[] {
-  if (aiQuality === "pro") {
-    return ["gemini-4-hydrogen", "gemini-3.5-flash-lite"];
-  }
-  return ["gemini-3.5-flash-lite", "gemini-4-hydrogen"];
-}
-
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const corsHeaders = getCorsHeaders(request, env);
@@ -376,112 +366,6 @@ export default {
           deviceLabel: body.deviceLabel
         });
         return jsonResponse(result, result.status, corsHeaders);
-      }
-
-      // 6. Pro Plan Translation Proxy (Hides GEMINI_API_KEY on Worker + Daily Quota)
-      if (request.method === "POST" && path === "/api/proxy/translate") {
-        if (!env.GEMINI_API_KEY) {
-          return jsonResponse({ ok: false, error: "Pro Proxy chưa cấu hình GEMINI_API_KEY." }, 503, corsHeaders);
-        }
-        const body = (await request.json().catch(() => ({}))) as {
-          licenseKey?: string;
-          deviceId?: string;
-          deviceLabel?: string;
-          task?: "text" | "manga-image";
-          systemInstruction?: string;
-          userPrompt?: string;
-          imageBase64?: string;
-          mimeType?: string;
-          aiQuality?: string;
-        };
-
-        if (body.imageBase64 && body.imageBase64.length > 5_500_000) {
-          return jsonResponse({ ok: false, error: "Ảnh vượt quá giới hạn 4MB cho mỗi mảnh cắt." }, 413, corsHeaders);
-        }
-
-        const quotaCheck = await checkAndConsumeProQuota(store, {
-          licenseKey: String(body.licenseKey || ""),
-          deviceId: String(body.deviceId || ""),
-          deviceLabel: body.deviceLabel
-        });
-        if (!quotaCheck.ok) {
-          return jsonResponse(quotaCheck, quotaCheck.status, corsHeaders);
-        }
-
-        const models = pickGeminiModels(body.aiQuality);
-        const parts: Array<Record<string, unknown>> = [];
-        if (body.task === "manga-image" && body.imageBase64) {
-          parts.push({
-            inlineData: {
-              mimeType: body.mimeType || "image/jpeg",
-              data: body.imageBase64
-            }
-          });
-        }
-        parts.push({ text: String(body.userPrompt || "") });
-
-        let usedModel = models[0];
-        let parsedResult: unknown = null;
-        let lastErrorMsg = "Upstream Gemini error";
-
-        for (const model of models) {
-          usedModel = model;
-          const geminiResp = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                systemInstruction: body.systemInstruction
-                  ? { parts: [{ text: body.systemInstruction }] }
-                  : undefined,
-                contents: [{ role: "user", parts }],
-                generationConfig: { responseMimeType: "application/json" }
-              })
-            }
-          );
-
-          const geminiData = (await geminiResp.json().catch(() => ({}))) as {
-            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-            error?: { message?: string };
-          };
-
-          if (!geminiResp.ok) {
-            lastErrorMsg = geminiData.error?.message || `Upstream Gemini error ${geminiResp.status}`;
-            continue;
-          }
-
-          const rawText = (geminiData.candidates?.[0]?.content?.parts || [])
-            .map((p) => p.text || "")
-            .join("")
-            .trim()
-            .replace(/^```(?:json)?\s*/i, "")
-            .replace(/```\s*$/i, "")
-            .trim();
-
-          try {
-            parsedResult = JSON.parse(rawText || "{}");
-            break;
-          } catch {
-            lastErrorMsg = "AI trả về dữ liệu JSON không hợp lệ.";
-          }
-        }
-
-        if (parsedResult === null) {
-          return jsonResponse({ ok: false, error: lastErrorMsg }, 502, corsHeaders);
-        }
-
-        return jsonResponse(
-          {
-            ok: true,
-            model: usedModel,
-            result: parsedResult,
-            remainingToday: quotaCheck.remainingToday,
-            dailyQuota: quotaCheck.dailyQuota
-          },
-          200,
-          corsHeaders
-        );
       }
 
       return jsonResponse({ ok: false, error: "Not found" }, 404, corsHeaders);

@@ -124,12 +124,11 @@
 
       <!-- Multi-Provider AI Config -->
       <details class="details-box" id="details-ai">
-        <summary>Nhà cung cấp AI (Gemini / OpenRouter / Pro)</summary>
+        <summary>API Key của bạn (BYOK — Gemini / OpenRouter)</summary>
         <div class="stack">
           <select id="select-provider" class="select">
-            <option value="gemini">Google Gemini (BYOK)</option>
+            <option value="gemini">Google Gemini (Khuyên dùng — Có gói miễn phí)</option>
             <option value="openai-compatible">OpenRouter / Groq / DeepSeek (OpenAI API)</option>
-            <option value="vietlens-pro">VietLens Pro Trọn Gói (Không cần tự tạo Key)</option>
           </select>
 
           <div id="panel-gemini" class="stack">
@@ -137,6 +136,9 @@
               <input id="input-gemini-key" type="password" placeholder="Dán Gemini API Key (AIza...)" />
               <button id="btn-save-key" type="button" class="btn-small">Lưu</button>
               <button id="btn-clear-key" type="button" class="btn-small btn-muted">Xóa</button>
+            </div>
+            <div class="micro-note">
+              Lấy miễn phí tại Google AI Studio. Dùng cho Dịch ảnh truyện 2.0 &amp; văn phong AI.
             </div>
           </div>
 
@@ -154,25 +156,19 @@
               <button id="btn-save-openai" type="button" class="btn-small">Lưu</button>
             </div>
           </div>
-
-          <div id="panel-pro" class="stack hidden">
-            <div class="micro-note">
-              Gói Pro dùng Cloudflare Worker Proxy ẩn key, giới hạn lượt/ngày theo License Key bên dưới — không cần tự tạo Gemini Key.
-            </div>
-          </div>
         </div>
       </details>
 
       <!-- License Key & Anti-Share Device Binding -->
       <details class="details-box" id="details-license">
-        <summary>Bản quyền &amp; Thiết bị (Cloudflare License)</summary>
+        <summary>Bản quyền Pro BYOK (49k trọn đời · 3 thiết bị)</summary>
         <div class="stack">
-          <input id="input-worker-url" class="text-input" type="url" placeholder="Worker API URL (vd: https://api.vietlens.vn)" />
+          <input id="input-worker-url" class="text-input" type="url" placeholder="Worker URL (vd: http://localhost:3000 hoặc workers.dev)" />
           <div class="server-row">
             <input id="input-license-key" type="text" placeholder="VL-XXXX-XXXX-XXXX-XXXX" />
             <button id="btn-verify-license" type="button" class="btn-small">Kích hoạt</button>
           </div>
-          <div id="license-info" class="micro-note">Chưa kích hoạt License Key.</div>
+          <div id="license-info" class="micro-note">Chưa kích hoạt License Key (đang dùng bản Miễn phí dịch web).</div>
           <div class="context-row">
             <span id="device-id-label" class="micro-note mono">ID: ...</span>
             <button id="btn-reset-devices" type="button" class="btn-small btn-muted">Reset thiết bị (1 lần/tháng)</button>

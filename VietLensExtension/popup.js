@@ -1,5 +1,7 @@
 "use strict";
 
+const DEFAULT_WORKER_URL = "";
+
 const DEFAULT_SETTINGS = {
   aiProvider: "gemini",
   aiQuality: "balanced",
@@ -8,7 +10,7 @@ const DEFAULT_SETTINGS = {
   openaiBaseUrl: "https://openrouter.ai/api/v1",
   openaiApiKey: "",
   openaiModel: "google/gemini-2.5-flash",
-  workerBaseUrl: "",
+  workerBaseUrl: DEFAULT_WORKER_URL,
   licenseKey: "",
   licenseState: null,
   themeMode: "dark",
@@ -69,7 +71,6 @@ const btnClearContext = document.getElementById("btn-clear-context");
 const selectProvider = document.getElementById("select-provider");
 const panelGemini = document.getElementById("panel-gemini");
 const panelOpenai = document.getElementById("panel-openai");
-const panelPro = document.getElementById("panel-pro");
 
 const inputGeminiKey = document.getElementById("input-gemini-key");
 const btnSaveKey = document.getElementById("btn-save-key");
@@ -132,40 +133,39 @@ function applyThemeUi() {
 
 function updateEngineBadge() {
   elEngineStatus.className = "status-text ok";
-  if (settings.aiProvider === "vietlens-pro" && settings.licenseState && settings.licenseState.valid) {
-    elEngineStatus.textContent = "VietLens Pro";
+  const hasLicense = Boolean(settings.licenseState && settings.licenseState.valid);
+  if (!hasLicense) {
+    elEngineStatus.textContent = "Miễn phí (Dịch web)";
     return;
   }
   if (settings.aiProvider === "openai-compatible" && settings.openaiApiKey && settings.openaiApiKey.trim()) {
-    elEngineStatus.textContent = "OpenAI-API sẵn sàng";
+    elEngineStatus.textContent = "Pro · OpenAI API";
     return;
   }
   if (settings.geminiApiKey && settings.geminiApiKey.trim()) {
     const qLabel = settings.aiQuality === "pro" ? "Hydrogen" : "Flash-Lite";
-    elEngineStatus.textContent = `Gemini ${qLabel}`;
+    elEngineStatus.textContent = `Pro · ${qLabel}`;
     return;
   }
-  elEngineStatus.textContent = "Dịch nhanh (Miễn phí)";
+  elEngineStatus.textContent = "Pro (Thiếu API Key)";
 }
 
 function updateProviderPanels() {
-  const p = settings.aiProvider || "gemini";
+  const p = settings.aiProvider === "openai-compatible" ? "openai-compatible" : "gemini";
   panelGemini.classList.toggle("hidden", p !== "gemini");
   panelOpenai.classList.toggle("hidden", p !== "openai-compatible");
-  panelPro.classList.toggle("hidden", p !== "vietlens-pro");
+  if (DEFAULT_WORKER_URL) {
+    inputWorkerUrl.classList.add("hidden");
+  }
 }
 
 function renderLicenseUi() {
   const st = settings.licenseState;
   if (!st || !st.valid) {
-    elLicenseInfo.textContent = "Chưa kích hoạt License Key.";
+    elLicenseInfo.textContent = "Chưa kích hoạt License Key (Miễn phí dịch web; cần License 49k để mở Dịch ảnh 2.0).";
     return;
   }
-  const quotaText =
-    st.dailyQuota > 0 && st.remainingToday != null
-      ? ` · Còn ${st.remainingToday}/${st.dailyQuota} lượt hôm nay`
-      : " · BYOK không giới hạn lượt";
-  elLicenseInfo.textContent = `Gói ${st.plan} · ${st.devicesUsed}/${st.maxDevices} thiết bị${quotaText}`;
+  elLicenseInfo.textContent = `Đã kích hoạt ${st.plan} · ${st.devicesUsed}/${st.maxDevices} thiết bị`;
 }
 
 function updateToggleUi() {
@@ -210,13 +210,14 @@ function renderSettingsUi() {
   chkAdaptiveColors.checked = settings.adaptiveBubbleColors !== false;
   chkIncludeSfx.checked = Boolean(settings.includeSfx);
 
-  selectProvider.value = settings.aiProvider || "gemini";
+  selectProvider.value =
+    settings.aiProvider === "openai-compatible" ? "openai-compatible" : "gemini";
   inputGeminiKey.value = settings.geminiApiKey || "";
   selectOpenaiPreset.value = settings.openaiPreset || "openrouter";
   inputOpenaiUrl.value = settings.openaiBaseUrl || "";
   inputOpenaiModel.value = settings.openaiModel || "";
   inputOpenaiKey.value = settings.openaiApiKey || "";
-  inputWorkerUrl.value = settings.workerBaseUrl || "";
+  inputWorkerUrl.value = settings.workerBaseUrl || DEFAULT_WORKER_URL || "";
   inputLicenseKey.value = settings.licenseKey || "";
 
   chkAutoDomain.checked = Boolean(

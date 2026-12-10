@@ -6,7 +6,6 @@ npx wrangler d1 create vietlens_db
 # Dán database_id vào cloudflare-worker/wrangler.toml
 npx wrangler d1 execute vietlens_db --remote --file=./schema.sql
 npx wrangler secret put SEPAY_WEBHOOK_SECRET
-npx wrangler secret put GEMINI_API_KEY
 npx wrangler deploy`;
 
 export default function SetupGuideSection() {
@@ -37,7 +36,7 @@ export default function SetupGuideSection() {
               01. Triển khai API &amp; CSDL SQLite (Cloudflare Workers + D1)
             </h3>
             <p className="text-sm text-slate-600 leading-relaxed">
-              Thư mục <code className="font-mono text-slate-800">cloudflare-worker/</code> đã cấu hình sẵn schema D1, xác thực webhook SePay, giới hạn 3 thiết bị và proxy Pro ẩn <code className="font-mono text-slate-800">GEMINI_API_KEY</code>. Gói free Cloudflare đạt 100.000 request/ngày và không bị cold start.
+              Thư mục <code className="font-mono text-slate-800">cloudflare-worker/</code> đã cấu hình sẵn schema D1, xác thực webhook SePay và khóa tối đa 3 thiết bị. Bạn chỉ tốn 0đ tiền server và 0đ tiền API AI; gói free Cloudflare đạt 100.000 request/ngày và không bị cold start.
             </p>
 
             <div className="relative rounded-xl bg-slate-900 text-slate-100 p-4 overflow-x-auto">
@@ -66,7 +65,7 @@ export default function SetupGuideSection() {
                 Bấm <strong>Load unpacked</strong> và chọn thư mục <code className="font-mono text-slate-800">VietLensExtension/</code> trong repo.
               </li>
               <li>
-                Mở popup VietLens → chọn <strong>Chất lượng AI</strong> (khuyên dùng <em>Hydrogen</em>), dán Key Gemini / OpenRouter / Groq / DeepSeek hoặc kích hoạt <strong>License Key Pro</strong>.
+                Mở popup VietLens → kích hoạt <strong>License Key Pro BYOK</strong>, chọn chất lượng AI (<em>Flash-Lite</em> hoặc <em>Hydrogen</em>) và dán API Key Gemini / OpenRouter / Groq của bạn.
               </li>
               <li>
                 Nhấn <code className="font-mono text-slate-800">Alt + M</code> trên trang truyện tranh để tự dịch lần lượt từng trang với bộ nhớ ngữ cảnh chap.

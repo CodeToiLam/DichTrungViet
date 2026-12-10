@@ -4,41 +4,25 @@
  */
 import { buildVietQrPayload } from "./vietqr";
 
-export type PlanCode = "byok_lifetime" | "pro_monthly" | "pro_yearly";
+export type PlanCode = "byok_lifetime";
 
 export interface PlanDefinition {
   code: PlanCode;
   name: string;
   priceVnd: number;
   maxDevices: number;
-  dailyQuota: number; // 0 = BYOK (user's own key), >0 = Pro proxy daily limit
+  dailyQuota: number; // 0 = BYOK (user's own key, unlimited)
   durationDays: number | null; // null = lifetime
 }
 
 export const PLANS: Record<PlanCode, PlanDefinition> = {
   byok_lifetime: {
     code: "byok_lifetime",
-    name: "VietLens BYOK Vĩnh Viễn",
+    name: "VietLens Pro BYOK (Vĩnh viễn)",
     priceVnd: 49000,
     maxDevices: 3,
     dailyQuota: 0,
     durationDays: null
-  },
-  pro_monthly: {
-    code: "pro_monthly",
-    name: "VietLens Pro Trọn Gói (1 tháng)",
-    priceVnd: 99000,
-    maxDevices: 3,
-    dailyQuota: 200,
-    durationDays: 30
-  },
-  pro_yearly: {
-    code: "pro_yearly",
-    name: "VietLens Pro Trọn Gói (1 năm)",
-    priceVnd: 890000,
-    maxDevices: 3,
-    dailyQuota: 300,
-    durationDays: 365
   }
 };
 
@@ -386,8 +370,6 @@ export async function verifyAndBindLicense(
   }
 
   const updatedDevices = await store.getDevices(key);
-  const dateKey = getVietnamDateKey(nowMs);
-  const usedToday = lic.dailyQuota > 0 ? await store.getDailyUsage(key, dateKey) : 0;
   const resetAvailable = !lic.lastResetAt || nowMs - lic.lastResetAt >= RESET_COOLDOWN_MS;
 
   return {
@@ -402,8 +384,8 @@ export async function verifyAndBindLicense(
       deviceLabel: d.deviceLabel,
       lastSeenAt: d.lastSeenAt
     })),
-    dailyQuota: lic.dailyQuota,
-    remainingToday: lic.dailyQuota > 0 ? Math.max(0, lic.dailyQuota - usedToday) : null,
+    dailyQuota: 0,
+    remainingToday: null,
     expiresAt: lic.expiresAt,
     resetAvailable
   };

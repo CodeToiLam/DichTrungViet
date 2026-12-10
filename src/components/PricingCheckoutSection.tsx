@@ -4,7 +4,7 @@ import { Check, Copy, RefreshCw, ShieldCheck } from "lucide-react";
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
 
-export type PaidPlanCode = "byok_lifetime" | "pro_monthly" | "pro_yearly";
+export type PaidPlanCode = "byok_lifetime";
 
 interface CreatedOrder {
   orderCode: string;
@@ -31,7 +31,7 @@ const PLAN_CARDS = [
     name: "Miễn phí",
     priceLabel: "0đ",
     cadence: "Mãi mãi",
-    summary: "Dịch trang web, đọc truyện chữ và dùng từ điển cá nhân không cần API Key.",
+    summary: "Dịch chữ trang web, đọc truyện chữ và dùng từ điển cá nhân không cần License hay API Key.",
     features: [
       "Dịch trang web không giới hạn (Thay chữ / Song ngữ)",
       "Từ điển riêng giữ tên nhân vật, tông môn",
@@ -40,28 +40,15 @@ const PLAN_CARDS = [
   },
   {
     code: "byok_lifetime" as const,
-    name: "BYOK Vĩnh viễn",
+    name: "Pro BYOK Vĩnh viễn",
     priceLabel: "49.000đ",
     cadence: "Thanh toán 1 lần",
-    summary: "Mở khóa trọn bộ dịch ảnh truyện 2.0 dùng API Key đa nhà cung cấp (Gemini, OpenRouter, Groq, DeepSeek).",
+    summary: "Mở khóa trọn bộ Dịch ảnh truyện 2.0 & văn phong AI VietPhrase bằng API Key miễn phí/tự chọn của bạn.",
     features: [
       "Cắt lát ảnh dài >1600px + tự khớp màu bóng thoại",
       "Lọc SFX mặc định + Bộ nhớ ngữ cảnh liên trang",
-      "Đa nhà cung cấp BYOK: Gemini, OpenRouter, Groq, DeepSeek",
+      "Dùng Gemini (Flash-Lite / Hydrogen), OpenRouter, Groq, DeepSeek",
       "Chống share key: tối đa 3 thiết bị (reset 1 lần/tháng)"
-    ]
-  },
-  {
-    code: "pro_monthly" as const,
-    name: "Pro Trọn gói",
-    priceLabel: "99.000đ",
-    cadence: "Mỗi tháng · hoặc 890k/năm",
-    summary: "Không cần tự tạo API Key. Chạy qua Cloudflare Worker Proxy ổn định, không lo Google đổi model hay hết quota.",
-    features: [
-      "Toàn bộ tính năng dịch ảnh truyện tranh 2.0",
-      "Không cần tự lấy Gemini Key — dùng ngay sau 10 giây",
-      "200 trang truyện/ngày (chọn Nhanh hoặc Chuẩn mạch truyện)",
-      "Tối đa 3 thiết bị, tự reset 1 lần mỗi 30 ngày"
     ]
   }
 ];
@@ -198,8 +185,8 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
           </p>
         </div>
 
-        {/* 3-Column Pricing Grid */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-14">
+        {/* 2-Column Pricing Grid */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-4xl mx-auto mb-14">
           {PLAN_CARDS.map((card) => {
             const isSelected = card.code !== "free" && selectedPlan === card.code;
             return (
@@ -237,21 +224,15 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
                       Tải Extension miễn phí
                     </a>
                   ) : (
-                    <button
-                      type="button"
+                    <a
+                      href="#thanh-toan-vietqr"
                       onClick={() => {
                         setSelectedPlan(card.code);
-                        setOrder(null);
-                        setIssuedKey(null);
                       }}
-                      className={`w-full px-4 py-2.5 text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                        isSelected
-                          ? "bg-blue-700 text-white hover:bg-blue-800"
-                          : "bg-slate-900 text-white hover:bg-slate-800"
-                      }`}
+                      className="block w-full text-center px-4 py-2.5 text-sm font-semibold rounded-lg transition-colors whitespace-nowrap bg-blue-700 text-white hover:bg-blue-800"
                     >
-                      {isSelected ? `Đang chọn ${card.name}` : `Chọn gói ${card.name}`}
-                    </button>
+                      Mua {card.name} — {card.priceLabel}
+                    </a>
                   )}
                 </div>
               </div>
@@ -271,23 +252,13 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
 
               <form onSubmit={handleCreateOrder} noValidate className="mt-6 space-y-4">
                 <div>
-                  <label htmlFor="checkout-plan" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  <div className="text-xs font-semibold text-slate-700 mb-1.5">
                     Gói License Key
-                  </label>
-                  <select
-                    id="checkout-plan"
-                    value={selectedPlan}
-                    onChange={(e) => {
-                      setSelectedPlan(e.target.value as PaidPlanCode);
-                      setOrder(null);
-                      setIssuedKey(null);
-                    }}
-                    className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700"
-                  >
-                    <option value="byok_lifetime">BYOK Vĩnh viễn — 49.000đ (trả 1 lần)</option>
-                    <option value="pro_monthly">Pro Trọn gói 1 tháng — 99.000đ (200 trang/ngày)</option>
-                    <option value="pro_yearly">Pro Trọn gói 1 năm — 890.000đ (300 trang/ngày)</option>
-                  </select>
+                  </div>
+                  <div className="px-3.5 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 font-medium flex items-center justify-between">
+                    <span>Pro BYOK Vĩnh viễn (3 thiết bị)</span>
+                    <span className="font-bold text-blue-700 tabular-nums">49.000đ</span>
+                  </div>
                 </div>
 
                 <div>

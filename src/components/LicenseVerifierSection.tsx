@@ -227,9 +227,7 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
                 )}
 
                 <div className="text-xs text-slate-600 pt-1">
-                  {result.dailyQuota && result.dailyQuota > 0
-                    ? `Hạn mức Pro Proxy hôm nay: còn ${result.remainingToday}/${result.dailyQuota} lượt.`
-                    : "Gói BYOK: không giới hạn lượt khi dùng API Key riêng (Gemini / OpenRouter / Groq / DeepSeek)."}
+                  Gói Pro BYOK Vĩnh viễn: không giới hạn lượt khi dùng API Key riêng (Gemini / OpenRouter / Groq / DeepSeek).
                 </div>
               </div>
             ) : (

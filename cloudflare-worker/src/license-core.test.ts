@@ -4,7 +4,6 @@ import { buildVietQrPayload, crc16CcittFalse } from "./vietqr";
 import {
   InMemoryLicenseStore,
   RESET_COOLDOWN_MS,
-  checkAndConsumeProQuota,
   createVietQrOrder,
   processSepayWebhook,
   resetLicenseDevices,
@@ -177,34 +176,18 @@ test("Anti-share device binding blocks 4th device and enforces 30-day reset cool
   assert.equal(reset3.ok, true);
 });
 
-test("Pro plan enforces daily proxy quota and rejects BYOK keys on proxy", async () => {
+test("BYOK Lifetime plan enforces 0đ API cost (dailyQuota = 0) and rejects unknown plan codes", async () => {
   const store = new InMemoryLicenseStore();
   const now = 1_760_000_000_000;
 
-  // Create Pro Monthly order (200 calls/day)
-  const proOrder = await createVietQrOrder(
+  const badPlan = await createVietQrOrder(
     store,
     TEST_BANK,
-    { planCode: "pro_monthly", buyerEmail: "pro@vietlens.vn" },
+    { planCode: "pro_yearly", buyerEmail: "reader@vietlens.vn" },
     now
   );
-  assert.equal(proOrder.ok, true);
-  const proPaid = await processSepayWebhook(
-    store,
-    { id: "tx-pro-1", transferType: "in", transferAmount: 99000, content: proOrder.order.orderCode },
-    now
-  );
-  assert.equal(proPaid.ok, true);
+  assert.equal(badPlan.ok, false);
 
-  const call1 = await checkAndConsumeProQuota(
-    store,
-    { licenseKey: proPaid.licenseKey!, deviceId: "vl-dev-pro-01" },
-    now
-  );
-  assert.equal(call1.ok, true);
-  assert.equal(call1.remainingToday, 199);
-
-  // BYOK key rejected on Pro proxy
   const byokOrder = await createVietQrOrder(
     store,
     TEST_BANK,
@@ -212,6 +195,8 @@ test("Pro plan enforces daily proxy quota and rejects BYOK keys on proxy", async
     now
   );
   assert.equal(byokOrder.ok, true);
+  assert.equal(byokOrder.order.amountVnd, 49000);
+
   const byokPaid = await processSepayWebhook(
     store,
     { id: "tx-byok-1", transferType: "in", transferAmount: 49000, content: byokOrder.order.orderCode },
@@ -219,11 +204,12 @@ test("Pro plan enforces daily proxy quota and rejects BYOK keys on proxy", async
   );
   assert.equal(byokPaid.ok, true);
 
-  const byokProxy = await checkAndConsumeProQuota(
+  const check = await verifyAndBindLicense(
     store,
     { licenseKey: byokPaid.licenseKey!, deviceId: "vl-dev-byok-01" },
     now
   );
-  assert.equal(byokProxy.ok, false);
-  assert.equal(byokProxy.code, "PLAN_NOT_PRO");
+  assert.equal(check.ok, true);
+  assert.equal(check.dailyQuota, 0);
+  assert.equal(check.expiresAt, null);
 });

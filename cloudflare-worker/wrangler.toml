@@ -20,6 +20,5 @@ VIETQR_BANK_NAME = "MB Bank"
 VIETQR_ACCOUNT_NO = "0988888888"
 VIETQR_ACCOUNT_NAME = "VIETLENS STUDIO"
 
-# Store private secrets via Wrangler CLI (never commit secrets in wrangler.toml):
+# Store private secret via Wrangler CLI (never commit secrets in wrangler.toml):
 #   npx wrangler secret put SEPAY_WEBHOOK_SECRET
-#   npx wrangler secret put GEMINI_API_KEY

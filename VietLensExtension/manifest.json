@@ -3,7 +3,7 @@
   "name": "VietLens — Dịch Web & Truyện Tranh",
   "short_name": "VietLens",
   "version": "2.0.0",
-  "description": "Tiện ích trình duyệt dịch trang web & ảnh truyện tranh 2.0: cắt lát webtoon dài, lọc SFX, tự khớp màu bóng thoại, nhớ ngữ cảnh chap, đa nhà cung cấp AI và License chống share thiết bị.",
+  "description": "Tiện ích trình duyệt dịch trang web miễn phí & dịch ảnh truyện tranh 2.0 (Pro BYOK 49k trọn đời): cắt lát webtoon dài, lọc SFX, tự khớp màu bóng thoại, nhớ ngữ cảnh chap, chống share 3 thiết bị.",
   "permissions": [
     "storage",
     "activeTab",
