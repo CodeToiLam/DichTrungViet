@@ -7,7 +7,6 @@ using System.Windows.Interop;
 using System.Windows.Threading;
 using VietLensDesktop.Engine;
 using WpfClipboard = System.Windows.Clipboard;
-using WpfBrushes = System.Windows.Media.Brushes;
 using WpfColor = System.Windows.Media.Color;
 using WpfSolidColorBrush = System.Windows.Media.SolidColorBrush;
 
@@ -15,18 +14,28 @@ namespace VietLensDesktop;
 
 public partial class MainWindow : Window
 {
+    private const int ScrollGridW = 48;
+    private const int ScrollGridH = 96;
+
     private readonly AppSettings _settings;
     private readonly VietPhraseEngine _vpEngine = new();
     private readonly OcrService _ocrService = new();
     private readonly GeminiTextTranslator _gemini = new();
+    private readonly ScrollTranslationMemory _scrollMemory = new();
     private readonly OverlayWindow _overlay = new();
     private readonly DispatcherTimer _autoTimer = new();
+    private readonly DispatcherTimer _scrollTrackTimer = new();
+    private readonly DispatcherTimer _scrollSettleTimer = new();
+    private Win32Helper.GlobalMouseWheelHook? _wheelHook;
 
     private bool _isReady;
     private bool _isScanning;
+    private bool _isTrackingScroll;
     private bool _autoEnabled;
     private bool _overlayVisible = true;
     private ulong? _lastFrameHash;
+    private byte[]? _lastLumaGrid;
+    private DateTime _lastWheelUtc = DateTime.MinValue;
     private List<OcrBoxResult> _currentBlocks = new();
     private CancellationTokenSource? _aiCts;
 
@@ -38,8 +47,21 @@ public partial class MainWindow : Window
         _settings = AppSettings.Load();
         ApplyDefaultRegionIfUnset();
 
-        _autoTimer.Interval = TimeSpan.FromMilliseconds(Math.Clamp(_settings.AutoScanIntervalMs, 200, 2000));
+        _autoTimer.Interval = TimeSpan.FromMilliseconds(Math.Clamp(_settings.AutoScanIntervalMs, 160, 1500));
         _autoTimer.Tick += async (_, _) => await RunScanCycleAsync(isAuto: true);
+
+        // Fast 33ms (~30fps) lightweight scroll-shift tracker active while user rolls mouse wheel
+        _scrollTrackTimer.Interval = TimeSpan.FromMilliseconds(33);
+        _scrollTrackTimer.Tick += async (_, _) => await RunFastScrollTrackTickAsync();
+
+        // Once scrolling settles for 170ms, run one clean OCR pass to translate newly revealed text
+        _scrollSettleTimer.Interval = TimeSpan.FromMilliseconds(170);
+        _scrollSettleTimer.Tick += async (_, _) =>
+        {
+            _scrollSettleTimer.Stop();
+            _scrollTrackTimer.Stop();
+            await RunScanCycleAsync(isAuto: true, forceOcrAfterScroll: true);
+        };
 
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
@@ -47,13 +69,16 @@ public partial class MainWindow : Window
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
-        // Position floating bar near top-center of primary work area
         var area = SystemParameters.WorkArea;
         Left = area.Left + Math.Max(20, (area.Width - Width) / 2);
         Top = area.Top + 16;
 
         Win32Helper.ExcludeFromCapture(this);
         RegisterGlobalHotkeys();
+
+        // Passive mouse-wheel observer: glides translated text smoothly along with webpage scrolling
+        _wheelHook = new Win32Helper.GlobalMouseWheelHook(OnGlobalMouseWheel);
+        _wheelHook.Start();
 
         _overlay.Show();
         SyncControlsFromSettings();
@@ -73,11 +98,112 @@ public partial class MainWindow : Window
     private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         _autoTimer.Stop();
+        _scrollTrackTimer.Stop();
+        _scrollSettleTimer.Stop();
+        _wheelHook?.Dispose();
         _aiCts?.Cancel();
         UnregisterGlobalHotkeys();
         _settings.Save();
         _overlay.Close();
         _ocrService.Dispose();
+    }
+
+    private void OnGlobalMouseWheel(int wheelDelta, int screenX, int screenY)
+    {
+        if (!_isReady || !_overlayVisible) return;
+        // Track scrolling whenever AutoScan is active OR we already have translated blocks in the region
+        if (!_autoEnabled && _currentBlocks.Count == 0) return;
+
+        // Only react if mouse cursor is inside or close to the selected capture region
+        const int margin = 120;
+        bool nearRegion =
+            screenX >= _settings.RegionX - margin &&
+            screenX <= _settings.RegionX + _settings.RegionWidth + margin &&
+            screenY >= _settings.RegionY - margin &&
+            screenY <= _settings.RegionY + _settings.RegionHeight + margin;
+        if (!nearRegion) return;
+
+        _lastWheelUtc = DateTime.UtcNow;
+
+        Dispatcher.BeginInvoke(DispatcherPriority.Send, () =>
+        {
+            if (!_scrollTrackTimer.IsEnabled)
+            {
+                _scrollTrackTimer.Start();
+            }
+            // Restart settle debounce: wait until wheel stops before triggering fresh OCR
+            _scrollSettleTimer.Stop();
+            _scrollSettleTimer.Start();
+        });
+    }
+
+    /// <summary>
+    /// Ultra-lightweight (~3-6ms) scroll tracking loop without OCR:
+    /// Measures exact vertical pixel displacement of the webpage, glides active overlays 1:1,
+    /// hides blocks scrolled out of view into short-term memory, and instantly restores
+    /// previously translated blocks when scrolling back up!
+    /// </summary>
+    private async Task RunFastScrollTrackTickAsync()
+    {
+        if (_isTrackingScroll || _isScanning || !_isReady || !_overlayVisible) return;
+        if (_lastLumaGrid == null)
+        {
+            return;
+        }
+
+        // Auto-stop fast loop if wheel has been idle for > 450ms
+        if ((DateTime.UtcNow - _lastWheelUtc).TotalMilliseconds > 450)
+        {
+            _scrollTrackTimer.Stop();
+            return;
+        }
+
+        _isTrackingScroll = true;
+        try
+        {
+            var prevGrid = _lastLumaGrid;
+            int rx = _settings.RegionX;
+            int ry = _settings.RegionY;
+            int rw = _settings.RegionWidth;
+            int rh = _settings.RegionHeight;
+
+            var (currGrid, shift) = await Task.Run(() =>
+            {
+                using var bmp = OcrService.CaptureRegion(rx, ry, rw, rh);
+                var grid = OcrService.ExtractLumaGrid(bmp, ScrollGridW, ScrollGridH);
+                var res = OcrService.EstimateVerticalScrollShift(prevGrid, grid, ScrollGridW, ScrollGridH, rh, maxShiftRows: 38);
+                return (grid, res);
+            });
+
+            if (shift.Matched && shift.DeltaYPx != 0)
+            {
+                _lastLumaGrid = currGrid;
+                _currentBlocks = _scrollMemory.ApplyScrollDelta(
+                    _currentBlocks,
+                    shift.DeltaYPx,
+                    rh,
+                    out int restoredCount);
+
+                RefreshOverlayDisplay();
+
+                if (restoredCount > 0)
+                {
+                    UpdateReadyStatus($"Cuộn mượt · Khôi phục {restoredCount} khối từ bộ nhớ tạm");
+                }
+                else
+                {
+                    UpdateReadyStatus($"Đang cuộn theo chữ gốc ({_currentBlocks.Count} khối)");
+                }
+            }
+        }
+        catch
+        {
+            // Ignore transient desktop capture lock errors during fast scrolling
+        }
+        finally
+        {
+            _isTrackingScroll = false;
+        }
     }
 
     private void RegisterGlobalHotkeys()
@@ -86,7 +212,6 @@ public partial class MainWindow : Window
         var source = HwndSource.FromHwnd(hwnd);
         source?.AddHook(WndProc);
 
-        // F7 = Select region, F8 = Scan now, F9 = Toggle overlay
         Win32Helper.RegisterHotKey(hwnd, Win32Helper.HOTKEY_SELECT_REGION, Win32Helper.MOD_NONE, 0x76); // VK_F7
         Win32Helper.RegisterHotKey(hwnd, Win32Helper.HOTKEY_SCAN, Win32Helper.MOD_NONE, 0x77);          // VK_F8
         Win32Helper.RegisterHotKey(hwnd, Win32Helper.HOTKEY_TOGGLE_OVERLAY, Win32Helper.MOD_NONE, 0x78); // VK_F9
@@ -190,9 +315,15 @@ public partial class MainWindow : Window
             _settings.ShowRegionBorder);
     }
 
-    private async Task RunScanCycleAsync(bool isAuto)
+    private async Task RunScanCycleAsync(bool isAuto, bool forceOcrAfterScroll = false)
     {
         if (!_isReady || _isScanning) return;
+        // While mouse wheel is actively spinning, let the fast 33ms scroll tracker handle smooth motion
+        if (isAuto && !forceOcrAfterScroll && (DateTime.UtcNow - _lastWheelUtc).TotalMilliseconds < 180)
+        {
+            return;
+        }
+
         _isScanning = true;
         if (!isAuto) StatusText.Text = "Đang quét màn hình...";
 
@@ -205,7 +336,9 @@ public partial class MainWindow : Window
                 _settings.RegionHeight);
 
             ulong hash = OcrService.ComputeDHash(bmp);
-            if (isAuto && _lastFrameHash.HasValue)
+            byte[] currLumaGrid = OcrService.ExtractLumaGrid(bmp, ScrollGridW, ScrollGridH);
+
+            if (isAuto && !forceOcrAfterScroll && _lastFrameHash.HasValue)
             {
                 int dist = OcrService.HammingDistance(hash, _lastFrameHash.Value);
                 if (dist <= _settings.HammingThreshold)
@@ -213,7 +346,38 @@ public partial class MainWindow : Window
                     return;
                 }
             }
+
+            // Detect whether frame changed due to vertical scrolling (e.g. scrollbar/arrow keys) or full page change
+            bool wasVerticalScroll = forceOcrAfterScroll;
+            if (_lastLumaGrid != null && _currentBlocks.Count > 0)
+            {
+                var shift = OcrService.EstimateVerticalScrollShift(
+                    _lastLumaGrid,
+                    currLumaGrid,
+                    ScrollGridW,
+                    ScrollGridH,
+                    _settings.RegionHeight,
+                    maxShiftRows: 38);
+
+                if (shift.Matched && shift.DeltaYPx != 0)
+                {
+                    wasVerticalScroll = true;
+                    _currentBlocks = _scrollMemory.ApplyScrollDelta(
+                        _currentBlocks,
+                        shift.DeltaYPx,
+                        _settings.RegionHeight,
+                        out _);
+                    RefreshOverlayDisplay();
+                }
+                else if (!forceOcrAfterScroll && shift.ZeroDiff > 24.0)
+                {
+                    // Major non-scroll scene/page transition -> reset spatial scroll coordinates (keep text cache!)
+                    _scrollMemory.ResetSpatialAnchor();
+                }
+            }
+
             _lastFrameHash = hash;
+            _lastLumaGrid = currLumaGrid;
 
             var sw = Stopwatch.StartNew();
             List<OcrBoxResult> detected = await Task.Run(() => _ocrService.RecognizeBitmap(bmp));
@@ -226,11 +390,14 @@ public partial class MainWindow : Window
                 return;
             }
 
-            // Always fill instant offline VietPhrase first (< 1ms)
-            foreach (var box in detected)
-            {
-                box.TranslatedText = _vpEngine.Translate(box.SourceText);
-            }
+            // Reconcile with short-term memory: instant 0ms hit for previously seen paragraphs,
+            // offline VietPhrase fallback for brand-new text, and track only cache misses for AI upgrade!
+            List<int> needAiIndices = _scrollMemory.ReconcileWithOcr(
+                detected,
+                _settings.ContentProfile,
+                _vpEngine.Translate,
+                out int memoryHits);
+
             sw.Stop();
 
             _currentBlocks = detected;
@@ -238,11 +405,15 @@ public partial class MainWindow : Window
             UpdateHistoryList(detected);
 
             long ms = sw.ElapsedMilliseconds;
-            UpdateReadyStatus($"Đã dịch {detected.Count} khối ({ms}ms)");
+            string memNote = memoryHits > 0 ? $" · {memoryHits} từ bộ nhớ tạm" : "";
+            UpdateReadyStatus(
+                wasVerticalScroll
+                    ? $"Đã cập nhật {detected.Count} khối{memNote} ({ms}ms)"
+                    : $"Đã dịch {detected.Count} khối{memNote} ({ms}ms)");
 
-            // Upgrade with Gemini text-only if selected & API key is set
+            // Upgrade ONLY cache-missed new blocks with Gemini AI (never re-translating scrolled-back text!)
             bool wantAi = _settings.EngineMode is TranslationEngineMode.GeminiSmoothText or TranslationEngineMode.HybridInstantPlusAi;
-            if (wantAi)
+            if (wantAi && needAiIndices.Count > 0)
             {
                 if (string.IsNullOrWhiteSpace(_settings.GeminiApiKey))
                 {
@@ -253,7 +424,8 @@ public partial class MainWindow : Window
                     _aiCts?.Cancel();
                     _aiCts = new CancellationTokenSource();
                     var token = _aiCts.Token;
-                    var sourceLines = detected.Select(b => b.SourceText).ToList();
+
+                    var sourceLines = needAiIndices.Select(idx => detected[idx].SourceText).ToList();
                     var aiLines = await _gemini.TranslateLinesAsync(
                         sourceLines,
                         _settings.GeminiApiKey,
@@ -262,17 +434,22 @@ public partial class MainWindow : Window
 
                     if (aiLines != null && !token.IsCancellationRequested && ReferenceEquals(_currentBlocks, detected))
                     {
-                        for (int i = 0; i < detected.Count; i++)
+                        for (int k = 0; k < needAiIndices.Count; k++)
                         {
-                            if (!string.IsNullOrWhiteSpace(aiLines[i]))
+                            int targetIdx = needAiIndices[k];
+                            if (!string.IsNullOrWhiteSpace(aiLines[k]))
                             {
-                                detected[i].TranslatedText = aiLines[i];
-                                detected[i].IsAiUpgraded = true;
+                                detected[targetIdx].TranslatedText = aiLines[k];
+                                detected[targetIdx].IsAiUpgraded = true;
+                                _scrollMemory.StoreAiTranslation(
+                                    detected[targetIdx].SourceText,
+                                    aiLines[k],
+                                    _settings.ContentProfile);
                             }
                         }
                         RefreshOverlayDisplay();
                         UpdateHistoryList(detected);
-                        UpdateReadyStatus($"Đã làm mượt AI ({detected.Count} khối)");
+                        UpdateReadyStatus($"Đã làm mượt AI ({needAiIndices.Count} mới · {memoryHits} bộ nhớ tạm)");
                     }
                 }
             }
@@ -296,7 +473,7 @@ public partial class MainWindow : Window
         HistoryList.Items.Clear();
         foreach (var b in blocks.Take(12))
         {
-            string tag = b.IsAiUpgraded ? "[AI]" : "[VP]";
+            string tag = b.FromMemory ? "[Nhớ]" : b.IsAiUpgraded ? "[AI]" : "[VP]";
             HistoryList.Items.Add($"{tag} {b.SourceText}  →  {b.TranslatedText}");
         }
     }
@@ -314,6 +491,8 @@ public partial class MainWindow : Window
     {
         bool wasAuto = _autoEnabled;
         if (wasAuto) _autoTimer.Stop();
+        _scrollTrackTimer.Stop();
+        _scrollSettleTimer.Stop();
 
         _overlay.Hide();
         var selector = new RegionSelectorWindow();
@@ -326,6 +505,8 @@ public partial class MainWindow : Window
             _settings.RegionHeight = selector.SelectedPxHeight;
             _settings.Save();
             _lastFrameHash = null;
+            _lastLumaGrid = null;
+            _scrollMemory.ResetSpatialAnchor();
             _currentBlocks.Clear();
         }
 
@@ -355,6 +536,8 @@ public partial class MainWindow : Window
             AutoScanBtn.Content = "Tự động quét: TẮT";
             AutoScanBtn.ClearValue(BackgroundProperty);
             _autoTimer.Stop();
+            _scrollTrackTimer.Stop();
+            _scrollSettleTimer.Stop();
         }
     }
 
@@ -368,7 +551,10 @@ public partial class MainWindow : Window
     private void ClearOverlay_Click(object sender, RoutedEventArgs e)
     {
         _currentBlocks.Clear();
+        _lastLumaGrid = null;
+        _scrollMemory.ClearAll();
         RefreshOverlayDisplay();
+        UpdateReadyStatus("Đã xóa chữ & bộ nhớ tạm");
     }
 
     private void ToggleSettings_Click(object sender, RoutedEventArgs e)

@@ -27,9 +27,40 @@ export interface TextBlock {
   translatedText: string;
   detectedLang: string;
   bbox: NormalizedBBox;
+  /** Number of original lines merged into this unified paragraph block */
+  lineCount?: number;
+  /** Estimated original single-line font size in canvas pixels so Vietnamese matches source scale */
+  sourceFontPx?: number;
   fromCache?: boolean;
+  /** True when restored in 0ms from short-term scroll memory on scroll-back */
+  fromShortTermMemory?: boolean;
   sampledBg?: RGBColor;
   sampledTextColor?: string;
+}
+
+export interface ArchivedScrollBlock {
+  block: TextBlock;
+  /** Virtual document Y bounds in normalized 0..1000 units (relative to virtualScrollOffset) */
+  virtualYmin: number;
+  virtualYmax: number;
+  archivedAt: number;
+}
+
+export interface ShortTermTextEntry {
+  key: string;
+  normalized: string;
+  sourceText: string;
+  translatedText: string;
+  detectedLang: string;
+  mode: ContentMode;
+  updatedAt: number;
+}
+
+export interface ShortTermScrollMemoryState {
+  virtualScrollOffset: number;
+  visibleBlocks: TextBlock[];
+  archivedBlocks: ArchivedScrollBlock[];
+  textMemory: ShortTermTextEntry[];
 }
 
 export interface RoiRect {
@@ -60,13 +91,41 @@ export interface GlossaryItem {
 
 export interface SceneBubble {
   id: string;
-  style: "jrpg-box" | "jrpg-hud" | "manga-bubble" | "manga-caption" | "app-window" | "app-header";
+  style:
+    | "jrpg-box"
+    | "jrpg-hud"
+    | "manga-bubble"
+    | "manga-caption"
+    | "app-window"
+    | "app-header"
+    | "web-heading"
+    | "web-paragraph"
+    | "web-card";
   bbox: NormalizedBBox;
   sourceText: string;
   translatedText: string;
   detectedLang: string;
+  /** Original font size in canvas pixels for exact source-matched overlay sizing */
+  sourceFontPx?: number;
+  /** Number of source lines in this block */
+  lineCount?: number;
   speaker?: string;
   speakerVi?: string;
+}
+
+export interface ScrollableWebBlock {
+  id: string;
+  kind: "heading" | "subheading" | "paragraph" | "callout";
+  /** Document-space pixel coordinates inside a 1080px-wide virtual webpage */
+  docX: number;
+  docY: number;
+  width: number;
+  height: number;
+  sourceFontPx: number;
+  lineCount: number;
+  sourceText: string;
+  translatedText: string;
+  detectedLang: string;
 }
 
 export interface DemoSceneFrame {
@@ -83,6 +142,13 @@ export interface DemoScene {
   imageUrl: string;
   description: string;
   frames: DemoSceneFrame[];
+  /** When true, renders an interactive mouse-wheel scrollable foreign webpage */
+  scrollableWeb?: {
+    url: string;
+    pageTitle: string;
+    docHeight: number;
+    blocks: ScrollableWebBlock[];
+  };
 }
 
 export interface FrameDiffConfig {

@@ -15,10 +15,10 @@ public sealed class AppSettings
     public TranslationEngineMode EngineMode { get; set; } = TranslationEngineMode.OfflineVietPhrase;
     public string GeminiApiKey { get; set; } = "";
     public string ContentProfile { get; set; } = "game"; // game | manga | app
-    public double OverlayOpacity { get; set; } = 0.92;
+    public double OverlayOpacity { get; set; } = 0.95;
     public double FontScale { get; set; } = 1.0;
-    public int AutoScanIntervalMs { get; set; } = 350;
-    public int HammingThreshold { get; set; } = 6;
+    public int AutoScanIntervalMs { get; set; } = 220;
+    public int HammingThreshold { get; set; } = 5;
     public bool ShowRegionBorder { get; set; } = true;
     public bool KeepTopMost { get; set; } = true;
 

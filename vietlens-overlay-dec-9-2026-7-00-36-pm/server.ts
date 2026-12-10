@@ -74,7 +74,8 @@ function buildFastSystemInstruction(
     modeHint[mode],
     styleHint,
     langHint,
-    "Gom các dòng trong cùng hộp thoại/bóng thoại thành 1 khối. Tọa độ khung chữ chuẩn hóa 0..1000: ymin, xmin, ymax, xmax bám sát vùng chữ gốc.",
+    "QUAN TRỌNG VỀ GOM KHỐI: Bắt buộc gom các dòng chữ liền kề trong cùng một đoạn văn, hộp thoại hoặc bóng thoại thành DUY NHẤT 1 khối thống nhất (KHÔNG tách 3–4 dòng liền nhau của cùng 1 đoạn thành 3–4 ô rời rạc). Chỉ tách riêng khi là tiêu đề khác cỡ chữ, cột riêng biệt hoặc ô giao diện cách xa nhau.",
+    "Tọa độ khung chữ chuẩn hóa 0..1000: ymin, xmin, ymax, xmax bám thật sát vùng chữ gốc (không mở rộng thừa sang vùng trống xung quanh). Trả về thêm `lc` là số dòng chữ gốc nằm trong khối đó.",
     "Bỏ qua ký tự nhiễu hoặc văn bản đã là tiếng Việt.",
     glossaryBlock,
   ]
@@ -129,9 +130,10 @@ const OCR_RESPONSE_SCHEMA = {
       items: {
         type: Type.OBJECT,
         properties: {
-          s: { type: Type.STRING, description: "Nguyên văn gốc" },
-          t: { type: Type.STRING, description: "Bản dịch tiếng Việt mượt" },
+          s: { type: Type.STRING, description: "Nguyên văn gốc của cả đoạn đã gom" },
+          t: { type: Type.STRING, description: "Bản dịch tiếng Việt mượt, gọn" },
           l: { type: Type.STRING, description: "Mã ngôn ngữ: ZH, JA, EN, KO" },
+          lc: { type: Type.INTEGER, description: "Số dòng chữ gốc trong khối này (>= 1)" },
           y1: { type: Type.INTEGER, description: "ymin 0..1000" },
           x1: { type: Type.INTEGER, description: "xmin 0..1000" },
           y2: { type: Type.INTEGER, description: "ymax 0..1000" },
@@ -300,12 +302,14 @@ async function startServer() {
               const xmin = Math.max(0, Math.min(1000, Number(item.x1) || 0));
               const ymax = Math.max(ymin + 8, Math.min(1000, Number(item.y2) || ymin + 40));
               const xmax = Math.max(xmin + 8, Math.min(1000, Number(item.x2) || xmin + 80));
+              const lc = Math.max(1, Math.min(20, Math.round(Number(item.lc) || 1)));
               return {
                 id: `ocr-${Date.now()}-${idx}`,
                 sourceText: String(item.s ?? "").trim(),
                 translatedText: String(item.t ?? "").trim(),
                 detectedLang: String(item.l ?? "AUTO").toUpperCase().slice(0, 6),
                 bbox: [ymin, xmin, ymax, xmax] as [number, number, number, number],
+                lineCount: lc,
                 fromCache: false,
               };
             })
@@ -323,6 +327,7 @@ async function startServer() {
   if (!isProduction) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
+      root: __dirname,
       server: { middlewareMode: true },
       appType: "spa",
     });
