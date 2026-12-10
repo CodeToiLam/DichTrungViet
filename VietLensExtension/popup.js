@@ -2,6 +2,7 @@
 
 const DEFAULT_SETTINGS = {
   geminiApiKey: "",
+  themeMode: "dark", // "dark" | "light" | "system"
   displayMode: "replace",
   styleProfile: "vietphrase",
   sourceLang: "auto",
@@ -23,6 +24,7 @@ let pageActive = false;
 
 const elHost = document.getElementById("hostname-label");
 const elEngineStatus = document.getElementById("engine-status");
+const btnTheme = document.getElementById("btn-theme");
 const btnTogglePage = document.getElementById("btn-toggle-page");
 const btnRetranslate = document.getElementById("btn-retranslate");
 const chkAutoDomain = document.getElementById("chk-auto-domain");
@@ -64,6 +66,15 @@ function saveSettingsAndSync() {
   sendToCurrentTab({ type: "vl:apply-settings", settings }, (resp) => {
     updateStats(resp);
   });
+}
+
+function applyThemeUi() {
+  const mode = settings.themeMode || "dark";
+  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const resolved = mode === "system" ? (prefersDark ? "dark" : "light") : mode;
+  document.documentElement.setAttribute("data-theme", resolved);
+  const labels = { dark: "Tối", light: "Sáng", system: "Auto" };
+  btnTheme.textContent = labels[mode] || "Tối";
 }
 
 function updateEngineBadge() {
@@ -113,6 +124,7 @@ function renderSettingsUi() {
   chkAutoDomain.checked = Boolean(
     currentHost && Array.isArray(settings.autoDomains) && settings.autoDomains.includes(currentHost)
   );
+  updateThemeUi();
   updateEngineBadge();
   renderGlossary();
 }
@@ -249,5 +261,21 @@ btnClearKey.addEventListener("click", () => {
   saveSettingsAndSync();
   statsBar.textContent = "Đã xóa Key — chuyển về dịch nhanh miễn phí.";
 });
+
+btnTheme.addEventListener("click", () => {
+  const order = ["dark", "light", "system"];
+  const cur = order.indexOf(settings.themeMode || "dark");
+  settings.themeMode = order[(cur + 1) % order.length];
+  applyThemeUi();
+  chrome.storage.local.set({ vietlensSettings: settings });
+});
+
+if (window.matchMedia) {
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+    if ((settings.themeMode || "dark") === "system") {
+      applyThemeUi();
+    }
+  });
+}
 
 init();
