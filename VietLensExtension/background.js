@@ -260,7 +260,16 @@ async function translateBatchFree(texts, sourceLang, glossary) {
 // OPTIONAL DIRECT GEMINI AI TRANSLATOR (Uses API Key Saved In Popup)
 // ============================================================================
 
-const GEMINI_MODELS = ["gemini-2.5-flash-lite", "gemini-2.5-flash"];
+const GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-4-hydrogen"];
+
+function parseJsonSafe(raw) {
+  const cleaned = String(raw || "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/```\s*$/i, "")
+    .trim();
+  return JSON.parse(cleaned);
+}
 
 async function callGeminiJson(apiKey, bodyPayload) {
   let lastErr = "Lỗi gọi Gemini API.";
@@ -283,7 +292,12 @@ async function callGeminiJson(apiKey, bodyPayload) {
           ? data.candidates[0].content.parts.map((p) => p.text || "").join("")
           : "";
       if (text.trim()) {
-        return JSON.parse(text.trim());
+        try {
+          return parseJsonSafe(text);
+        } catch {
+          lastErr = "Gemini trả về JSON không hợp lệ.";
+          continue;
+        }
       }
     }
 
@@ -291,7 +305,7 @@ async function callGeminiJson(apiKey, bodyPayload) {
       (data && data.error && data.error.message) ||
       `Gemini trả về mã lỗi ${resp.status}`;
     lastErr = msg;
-    if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+    if (resp.status === 401 || resp.status === 403 || /API[_ ]?KEY[_ ]?INVALID/i.test(msg)) {
       break;
     }
   }
