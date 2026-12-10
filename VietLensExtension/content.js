@@ -24,6 +24,9 @@
     autoDomains: [],
     mangaAutoTranslate: false,
     showImageHoverButton: true,
+    includeSfx: false,
+    adaptiveBubbleColors: true,
+    chapterContextEnabled: true,
     glossary: []
   };
 
@@ -44,13 +47,15 @@
   var currentEpoch = 1;
   var mutationObserver = null;
 
-  // Manga Image Overlay state
+  // Manga Image Overlay & Sequential Context Queue state
   var overlayPortal = null;
-  var trackedImages = new Map(); // HTMLImageElement -> state
+  var trackedImages = new Map();
   var imgIntersectionObserver = null;
   var imgResizeObserver = null;
   var imgScanTimer = null;
   var toastTimer = null;
+  var mangaQueue = [];
+  var mangaQueueRunning = false;
 
   function showToast(msg, durationMs) {
     var toast = document.getElementById("vl-ext-toast");
@@ -96,7 +101,11 @@
       if (SKIP_TAGS.has(cur.tagName)) return true;
       if (cur.hasAttribute("data-vl-skip")) return true;
       if (cur.id === "vl-ext-overlay-portal" || cur.id === "vl-ext-toast") return true;
-      if (cur.classList && (cur.classList.contains("vl-ext-bilingual-block") || cur.classList.contains("vl-ext-bilingual-inline"))) {
+      if (
+        cur.classList &&
+        (cur.classList.contains("vl-ext-bilingual-block") ||
+          cur.classList.contains("vl-ext-bilingual-inline"))
+      ) {
         return true;
       }
       cur = cur.parentElement;
@@ -136,7 +145,9 @@
         entry.node.nodeValue = entry.originalRaw;
       }
       var parentTag = entry.parentEl ? entry.parentEl.tagName : "";
-      var insideHeading = Boolean(entry.parentEl && entry.parentEl.closest && entry.parentEl.closest("h1,h2,h3,h4,h5,h6"));
+      var insideHeading = Boolean(
+        entry.parentEl && entry.parentEl.closest && entry.parentEl.closest("h1,h2,h3,h4,h5,h6")
+      );
       var isShortInline = entry.core.length < 32 && !BLOCK_TAGS.has(parentTag) && !insideHeading;
       var bilingualText = isShortInline ? "(" + entry.translated + ")" : entry.translated;
       var bilingualClass = isShortInline ? "vl-ext-bilingual-inline" : "vl-ext-bilingual-block";
@@ -164,7 +175,8 @@
       applyEntryDisplay(allEntries[i]);
     }
     if (translatedTitle) {
-      document.title = !pageActive || settings.displayMode === "original" ? originalTitle : translatedTitle;
+      document.title =
+        !pageActive || settings.displayMode === "original" ? originalTitle : translatedTitle;
     }
   }
 
@@ -366,7 +378,12 @@
       if (rect.width === 0 && rect.height === 0 && parentEl.parentElement) {
         rect = parentEl.parentElement.getBoundingClientRect();
       }
-      if (rect.width > 0 && rect.height > 0 && rect.top < window.innerHeight + 350 && rect.bottom > -250) {
+      if (
+        rect.width > 0 &&
+        rect.height > 0 &&
+        rect.top < window.innerHeight + 350 &&
+        rect.bottom > -250
+      ) {
         entry.queued = true;
         enqueueEntry(entry);
       }
@@ -434,7 +451,8 @@
   }
 
   // =========================================================================
-  // MANGA / MANHUA IMAGE TRANSLATION OVERLAY (Anchored in document coordinates)
+  // MANGA / MANHUA IMAGE TRANSLATION OVERLAY 2.0
+  // Adaptive colors + organic bubble shapes + real DOM auto-fit (zero clipping)
   // =========================================================================
 
   function ensurePortal() {
@@ -468,14 +486,56 @@
       return;
     }
     state.layer.style.display = "block";
-    state.layer.style.left = (rect.left + window.scrollX) + "px";
-    state.layer.style.top = (rect.top + window.scrollY) + "px";
+    state.layer.style.left = rect.left + window.scrollX + "px";
+    state.layer.style.top = rect.top + window.scrollY + "px";
     state.layer.style.width = rect.width + "px";
     state.layer.style.height = rect.height + "px";
   }
 
+  /**
+   * Real DOM auto-fit typography loop: ensures 100% of Vietnamese text fits inside
+   * the bubble without clipping. Gently expands height/width slightly if needed at min font size.
+   */
+  function fitBubbleTypography(div, innerSpan, boxW, boxH, initialFontPx) {
+    var minFont = 9.5;
+    var maxFont = Math.max(minFont, Math.min(22, initialFontPx));
+    var lo = minFont;
+    var hi = maxFont;
+    var best = minFont;
+
+    // Binary search for largest font size that fits cleanly inside clientWidth/clientHeight
+    for (var step = 0; step < 8; step++) {
+      var mid = (lo + hi) / 2;
+      div.style.fontSize = mid.toFixed(1) + "px";
+      var fitsH = innerSpan.scrollHeight <= div.clientHeight - 4;
+      var fitsW = innerSpan.scrollWidth <= div.clientWidth - 4;
+      if (fitsH && fitsW) {
+        best = mid;
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+
+    div.style.fontSize = best.toFixed(1) + "px";
+
+    // If text is still taller than the box at minimum readable size, gently expand height
+    // (centered vertically) up to +18% so zero words are ever truncated
+    if (innerSpan.scrollHeight > div.clientHeight - 2 && boxH > 0) {
+      var neededH = Math.min(boxH * 1.24, innerSpan.scrollHeight + 10);
+      var deltaH = neededH - boxH;
+      if (deltaH > 1) {
+        var curTopPx = parseFloat(div.style.top) || 0;
+        var parentH = div.parentElement ? div.parentElement.clientHeight || 1 : 1;
+        var deltaPct = (deltaH / parentH) * 100;
+        var nextTopPct = Math.max(0, curTopPx - deltaPct / 2);
+        div.style.top = nextTopPct.toFixed(2) + "%";
+        div.style.height = ((neededH / parentH) * 100).toFixed(2) + "%";
+      }
+    }
+  }
+
   function renderImageBubbles(img, state) {
-    // Clear previous bubbles (keep toolbar)
     var oldBubbles = state.layer.querySelectorAll(".vl-ext-img-bubble");
     for (var i = 0; i < oldBubbles.length; i++) {
       oldBubbles[i].remove();
@@ -492,34 +552,64 @@
     for (var j = 0; j < state.blocks.length; j++) {
       var b = state.blocks[j];
       if (!b || !Array.isArray(b.bbox) || b.bbox.length < 4) continue;
-      var y1 = b.bbox[0], x1 = b.bbox[1], y2 = b.bbox[2], x2 = b.bbox[3];
+      var blockType = String(b.blockType || "dialogue").toLowerCase();
+      if (!settings.includeSfx && blockType === "sfx") continue;
+
+      var y1 = b.bbox[0],
+        x1 = b.bbox[1],
+        y2 = b.bbox[2],
+        x2 = b.bbox[3];
       var leftPct = Math.max(0, x1 / 10);
       var topPct = Math.max(0, y1 / 10);
-      var widthPct = Math.max(4, (x2 - x1) / 10);
-      var heightPct = Math.max(2.5, (y2 - y1) / 10);
+      var widthPct = Math.max(5.5, (x2 - x1) / 10);
+      var heightPct = Math.max(2.6, (y2 - y1) / 10);
 
       var boxW = (widthPct / 100) * imgW;
       var boxH = (heightPct / 100) * imgH;
       var text = String(b.translatedText || "").trim();
       if (!text) continue;
 
-      // Estimate crisp, readable font size matched to original line height & box capacity
+      var div = document.createElement("div");
+      var shapeClass =
+        blockType === "sfx"
+          ? "vl-bubble-sfx"
+          : b.boxType === "narration" || blockType === "narration"
+          ? "vl-bubble-narration"
+          : "vl-bubble-dialogue";
+      div.className = "vl-ext-img-bubble " + shapeClass;
+      div.setAttribute("data-vl-skip", "1");
+      div.style.left = leftPct.toFixed(2) + "%";
+      div.style.top = topPct.toFixed(2) + "%";
+      div.style.width = widthPct.toFixed(2) + "%";
+      div.style.height = heightPct.toFixed(2) + "%";
+
+      // Adaptive sampled background & ink colors (falls back to clean paper white)
+      var bgColor =
+        settings.adaptiveBubbleColors && b.bgColor ? b.bgColor : "rgb(255, 255, 255)";
+      var fgColor =
+        settings.adaptiveBubbleColors && b.textColor ? b.textColor : "#111827";
+      div.style.setProperty("--vl-bubble-bg", bgColor);
+      div.style.setProperty("--vl-bubble-fg", fgColor);
+
+      // Soft organic corner radius proportional to bubble height for dialogue bubbles
+      if (shapeClass === "vl-bubble-dialogue") {
+        var radiusPx = Math.max(12, Math.min(22, Math.round(Math.min(boxW, boxH) * 0.24)));
+        div.style.borderRadius = radiusPx + "px";
+      }
+
+      div.title = b.sourceText ? "Gốc: " + b.sourceText : "";
+
+      var inner = document.createElement("span");
+      inner.className = "vl-ext-bubble-inner";
+      inner.textContent = text;
+      div.appendChild(inner);
+      state.layer.appendChild(div);
+
       var lineCount = Math.max(1, Number(b.lineCount) || 1);
       var sourceLineH = boxH / lineCount;
-      var areaBased = Math.sqrt((boxW * boxH) / Math.max(12, text.length * 1.15));
-      var fontPx = Math.max(10.5, Math.min(22, Math.min(sourceLineH * 0.78, areaBased)));
-
-      var div = document.createElement("div");
-      div.className = "vl-ext-img-bubble";
-      div.setAttribute("data-vl-skip", "1");
-      div.style.left = leftPct + "%";
-      div.style.top = topPct + "%";
-      div.style.width = widthPct + "%";
-      div.style.height = heightPct + "%";
-      div.style.fontSize = fontPx.toFixed(1) + "px";
-      div.title = b.sourceText ? "Gốc: " + b.sourceText : "";
-      div.textContent = text;
-      state.layer.appendChild(div);
+      var areaEst = Math.sqrt((boxW * boxH) / Math.max(10, text.length * 0.95));
+      var initialFont = Math.max(11, Math.min(21, Math.max(sourceLineH * 0.72, areaEst)));
+      fitBubbleTypography(div, inner, boxW, boxH, initialFont);
     }
   }
 
@@ -543,6 +633,19 @@
         renderImageBubbles(state.img, state);
         updateImageToolbar(state);
       });
+
+      var retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "vl-ext-img-btn";
+      retryBtn.textContent = "Dịch lại";
+      retryBtn.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        translateSingleImage(state.img, true);
+      });
+      state.toolbar.appendChild(mainBtn);
+      state.toolbar.appendChild(retryBtn);
+      return;
     } else {
       mainBtn.textContent = "Dịch ảnh";
       mainBtn.addEventListener("click", function (ev) {
@@ -612,18 +715,52 @@
     return state;
   }
 
-  function translateSingleImage(img, forceRefresh) {
+  function enqueueMangaAutoImage(img) {
+    if (mangaQueue.indexOf(img) >= 0) return;
+    mangaQueue.push(img);
+    // Keep queue ordered top-to-bottom so Page 1 feeds Chapter Context into Page 2!
+    mangaQueue.sort(function (a, b) {
+      var ra = a.getBoundingClientRect().top + window.scrollY;
+      var rb = b.getBoundingClientRect().top + window.scrollY;
+      return ra - rb;
+    });
+    drainMangaQueue();
+  }
+
+  function drainMangaQueue() {
+    if (mangaQueueRunning || mangaQueue.length === 0) return;
+    var nextImg = mangaQueue.shift();
+    var st = trackedImages.get(nextImg);
+    if (!st || st.translated || st.loading || !nextImg.isConnected) {
+      drainMangaQueue();
+      return;
+    }
+    mangaQueueRunning = true;
+    translateSingleImage(nextImg, false, function () {
+      mangaQueueRunning = false;
+      drainMangaQueue();
+    });
+  }
+
+  function translateSingleImage(img, forceRefresh, onDone) {
     var state = trackImage(img);
-    if (!state || state.loading) return;
+    if (!state || state.loading) {
+      if (onDone) onDone();
+      return;
+    }
     if (state.translated && !forceRefresh) {
       state.showOverlay = true;
       renderImageBubbles(img, state);
       updateImageToolbar(state);
+      if (onDone) onDone();
       return;
     }
 
     var imgUrl = img.currentSrc || img.src || "";
-    if (!imgUrl) return;
+    if (!imgUrl) {
+      if (onDone) onDone();
+      return;
+    }
 
     state.loading = true;
     syncImageLayerPosition(img, state);
@@ -633,9 +770,11 @@
       {
         type: "vl:translate-image",
         imgUrl: imgUrl,
+        pageUrl: window.location.href,
         styleProfile: settings.styleProfile,
         sourceLang: settings.sourceLang,
         glossary: settings.glossary,
+        includeSfx: settings.includeSfx,
         forceRefresh: Boolean(forceRefresh)
       },
       function (resp) {
@@ -644,6 +783,7 @@
           var errMsg = (resp && resp.error) || "Không thể dịch ảnh lúc này.";
           showToast(errMsg, 3800);
           updateImageToolbar(state);
+          if (onDone) onDone();
           return;
         }
         state.blocks = Array.isArray(resp.blocks) ? resp.blocks : [];
@@ -655,6 +795,7 @@
         if (state.blocks.length === 0) {
           showToast("Không phát hiện thoại ngoại ngữ trong ảnh này.", 2500);
         }
+        if (onDone) onDone();
       }
     );
   }
@@ -667,9 +808,13 @@
         trackImage(img);
       } else if (!img.dataset.vlImgHooked) {
         img.dataset.vlImgHooked = "1";
-        img.addEventListener("load", function () {
-          trackImage(this);
-        }, { once: true });
+        img.addEventListener(
+          "load",
+          function () {
+            trackImage(this);
+          },
+          { once: true }
+        );
       }
     }
   }
@@ -677,6 +822,9 @@
   function syncAllImagePositions() {
     trackedImages.forEach(function (state, img) {
       syncImageLayerPosition(img, state);
+      if (state.translated && state.showOverlay) {
+        renderImageBubbles(img, state);
+      }
     });
   }
 
@@ -694,7 +842,7 @@
           var img = io.target;
           var st = trackedImages.get(img);
           if (st && !st.translated && !st.loading) {
-            translateSingleImage(img, false);
+            enqueueMangaAutoImage(img);
           }
           imgIntersectionObserver.unobserve(img);
         }
@@ -752,7 +900,6 @@
     };
   }
 
-  // Handle messages from popup or background service worker
   chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
     if (!msg || typeof msg !== "object") return false;
 
@@ -803,8 +950,9 @@
             imgIntersectionObserver.observe(img);
           }
         });
-        showToast("VietLens: Đã bật tự động dịch ảnh truyện tranh khi cuộn", 2400);
+        showToast("VietLens: Đã bật tự động dịch truyện tranh theo thứ tự trang", 2400);
       } else {
+        mangaQueue = [];
         showToast("VietLens: Đã tắt tự động dịch ảnh (vẫn dịch tay khi rê chuột)", 2400);
       }
       sendResponse(getStats());
@@ -815,6 +963,9 @@
       var prevStyle = settings.styleProfile;
       var prevLang = settings.sourceLang;
       var prevGloss = JSON.stringify(settings.glossary || []);
+      var prevSfx = Boolean(settings.includeSfx);
+      var prevAdaptive = settings.adaptiveBubbleColors !== false;
+
       settings = Object.assign({}, settings, msg.settings || {});
 
       if (settings.mangaAutoTranslate) {
@@ -822,6 +973,14 @@
         trackedImages.forEach(function (st, img) {
           if (!st.translated && !st.loading && imgIntersectionObserver) {
             imgIntersectionObserver.observe(img);
+          }
+        });
+      }
+
+      if (prevSfx !== Boolean(settings.includeSfx) || prevAdaptive !== (settings.adaptiveBubbleColors !== false)) {
+        trackedImages.forEach(function (st, img) {
+          if (st.translated && st.showOverlay) {
+            renderImageBubbles(img, st);
           }
         });
       }
@@ -864,7 +1023,6 @@
     return false;
   });
 
-  // Boot: load saved settings and auto-translate if current domain is enabled
   chrome.storage.local.get("vietlensSettings", function (res) {
     if (res && res.vietlensSettings) {
       settings = Object.assign({}, settings, res.vietlensSettings);

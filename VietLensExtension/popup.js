@@ -1,19 +1,46 @@
 "use strict";
 
 const DEFAULT_SETTINGS = {
+  aiProvider: "gemini",
+  aiQuality: "balanced",
   geminiApiKey: "",
-  themeMode: "dark", // "dark" | "light" | "system"
+  openaiPreset: "openrouter",
+  openaiBaseUrl: "https://openrouter.ai/api/v1",
+  openaiApiKey: "",
+  openaiModel: "google/gemini-2.5-flash",
+  workerBaseUrl: "",
+  licenseKey: "",
+  licenseState: null,
+  themeMode: "dark",
   displayMode: "replace",
   styleProfile: "vietphrase",
   sourceLang: "auto",
   autoDomains: [],
   mangaAutoTranslate: false,
   showImageHoverButton: true,
+  includeSfx: false,
+  adaptiveBubbleColors: true,
+  chapterContextEnabled: true,
   glossary: [
     { source: "宗门", target: "Tông môn" },
     { source: "筑基", target: "Trúc Cơ" },
     { source: "剑意", target: "Kiếm Ý" }
   ]
+};
+
+const OPENAI_PRESETS = {
+  openrouter: {
+    baseUrl: "https://openrouter.ai/api/v1",
+    model: "google/gemini-2.5-flash"
+  },
+  groq: {
+    baseUrl: "https://api.groq.com/openai/v1",
+    model: "llama-3.2-90b-vision-preview"
+  },
+  deepseek: {
+    baseUrl: "https://api.deepseek.com/v1",
+    model: "deepseek-chat"
+  }
 };
 
 let currentTabId = null;
@@ -31,11 +58,36 @@ const chkAutoDomain = document.getElementById("chk-auto-domain");
 const modeButtons = Array.from(document.querySelectorAll("#mode-group .seg-btn"));
 const selectStyle = document.getElementById("select-style");
 const selectLang = document.getElementById("select-lang");
+const selectQuality = document.getElementById("select-quality");
 const chkMangaAuto = document.getElementById("chk-manga-auto");
 const chkImgHover = document.getElementById("chk-img-hover");
+const chkChapterContext = document.getElementById("chk-chapter-context");
+const chkAdaptiveColors = document.getElementById("chk-adaptive-colors");
+const chkIncludeSfx = document.getElementById("chk-include-sfx");
+const btnClearContext = document.getElementById("btn-clear-context");
+
+const selectProvider = document.getElementById("select-provider");
+const panelGemini = document.getElementById("panel-gemini");
+const panelOpenai = document.getElementById("panel-openai");
+const panelPro = document.getElementById("panel-pro");
+
 const inputGeminiKey = document.getElementById("input-gemini-key");
 const btnSaveKey = document.getElementById("btn-save-key");
 const btnClearKey = document.getElementById("btn-clear-key");
+
+const selectOpenaiPreset = document.getElementById("select-openai-preset");
+const inputOpenaiUrl = document.getElementById("input-openai-url");
+const inputOpenaiModel = document.getElementById("input-openai-model");
+const inputOpenaiKey = document.getElementById("input-openai-key");
+const btnSaveOpenai = document.getElementById("btn-save-openai");
+
+const inputWorkerUrl = document.getElementById("input-worker-url");
+const inputLicenseKey = document.getElementById("input-license-key");
+const btnVerifyLicense = document.getElementById("btn-verify-license");
+const btnResetDevices = document.getElementById("btn-reset-devices");
+const elLicenseInfo = document.getElementById("license-info");
+const elDeviceId = document.getElementById("device-id-label");
+
 const glossCount = document.getElementById("glossary-count");
 const glossSrc = document.getElementById("gloss-src");
 const glossDst = document.getElementById("gloss-dst");
@@ -70,7 +122,8 @@ function saveSettingsAndSync() {
 
 function applyThemeUi() {
   const mode = settings.themeMode || "dark";
-  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const prefersDark =
+    window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
   const resolved = mode === "system" ? (prefersDark ? "dark" : "light") : mode;
   document.documentElement.setAttribute("data-theme", resolved);
   const labels = { dark: "Tối", light: "Sáng", system: "Auto" };
@@ -78,9 +131,41 @@ function applyThemeUi() {
 }
 
 function updateEngineBadge() {
-  const hasKey = Boolean(settings.geminiApiKey && settings.geminiApiKey.trim());
   elEngineStatus.className = "status-text ok";
-  elEngineStatus.textContent = hasKey ? "Gemini AI sẵn sàng" : "Dịch nhanh (Miễn phí)";
+  if (settings.aiProvider === "vietlens-pro" && settings.licenseState && settings.licenseState.valid) {
+    elEngineStatus.textContent = "VietLens Pro";
+    return;
+  }
+  if (settings.aiProvider === "openai-compatible" && settings.openaiApiKey && settings.openaiApiKey.trim()) {
+    elEngineStatus.textContent = "OpenAI-API sẵn sàng";
+    return;
+  }
+  if (settings.geminiApiKey && settings.geminiApiKey.trim()) {
+    const qLabel = settings.aiQuality === "pro" ? "Hydrogen" : "Flash-Lite";
+    elEngineStatus.textContent = `Gemini ${qLabel}`;
+    return;
+  }
+  elEngineStatus.textContent = "Dịch nhanh (Miễn phí)";
+}
+
+function updateProviderPanels() {
+  const p = settings.aiProvider || "gemini";
+  panelGemini.classList.toggle("hidden", p !== "gemini");
+  panelOpenai.classList.toggle("hidden", p !== "openai-compatible");
+  panelPro.classList.toggle("hidden", p !== "vietlens-pro");
+}
+
+function renderLicenseUi() {
+  const st = settings.licenseState;
+  if (!st || !st.valid) {
+    elLicenseInfo.textContent = "Chưa kích hoạt License Key.";
+    return;
+  }
+  const quotaText =
+    st.dailyQuota > 0 && st.remainingToday != null
+      ? ` · Còn ${st.remainingToday}/${st.dailyQuota} lượt hôm nay`
+      : " · BYOK không giới hạn lượt";
+  elLicenseInfo.textContent = `Gói ${st.plan} · ${st.devicesUsed}/${st.maxDevices} thiết bị${quotaText}`;
 }
 
 function updateToggleUi() {
@@ -118,14 +203,31 @@ function renderSettingsUi() {
   });
   selectStyle.value = settings.styleProfile;
   selectLang.value = settings.sourceLang;
+  selectQuality.value = settings.aiQuality === "pro" ? "pro" : "balanced";
   chkMangaAuto.checked = Boolean(settings.mangaAutoTranslate);
   chkImgHover.checked = settings.showImageHoverButton !== false;
+  chkChapterContext.checked = settings.chapterContextEnabled !== false;
+  chkAdaptiveColors.checked = settings.adaptiveBubbleColors !== false;
+  chkIncludeSfx.checked = Boolean(settings.includeSfx);
+
+  selectProvider.value = settings.aiProvider || "gemini";
   inputGeminiKey.value = settings.geminiApiKey || "";
+  selectOpenaiPreset.value = settings.openaiPreset || "openrouter";
+  inputOpenaiUrl.value = settings.openaiBaseUrl || "";
+  inputOpenaiModel.value = settings.openaiModel || "";
+  inputOpenaiKey.value = settings.openaiApiKey || "";
+  inputWorkerUrl.value = settings.workerBaseUrl || "";
+  inputLicenseKey.value = settings.licenseKey || "";
+
   chkAutoDomain.checked = Boolean(
-    currentHost && Array.isArray(settings.autoDomains) && settings.autoDomains.includes(currentHost)
+    currentHost &&
+      Array.isArray(settings.autoDomains) &&
+      settings.autoDomains.includes(currentHost)
   );
-  updateThemeUi();
+  applyThemeUi();
+  updateProviderPanels();
   updateEngineBadge();
+  renderLicenseUi();
   renderGlossary();
 }
 
@@ -141,6 +243,12 @@ function updateStats(status) {
 async function init() {
   const stored = await chrome.storage.local.get("vietlensSettings");
   settings = Object.assign({}, DEFAULT_SETTINGS, stored.vietlensSettings || {});
+
+  chrome.runtime.sendMessage({ type: "vl:get-device-id" }, (res) => {
+    if (res && res.deviceId) {
+      elDeviceId.textContent = `ID: ${res.deviceId}`;
+    }
+  });
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab && tab.id) {
@@ -220,6 +328,13 @@ selectLang.addEventListener("change", () => {
   saveSettingsAndSync();
 });
 
+selectQuality.addEventListener("change", () => {
+  settings.aiQuality = selectQuality.value;
+  chrome.runtime.sendMessage({ type: "vl:clear-cache" });
+  updateEngineBadge();
+  saveSettingsAndSync();
+});
+
 chkMangaAuto.addEventListener("change", () => {
   settings.mangaAutoTranslate = chkMangaAuto.checked;
   saveSettingsAndSync();
@@ -228,6 +343,57 @@ chkMangaAuto.addEventListener("change", () => {
 chkImgHover.addEventListener("change", () => {
   settings.showImageHoverButton = chkImgHover.checked;
   saveSettingsAndSync();
+});
+
+chkChapterContext.addEventListener("change", () => {
+  settings.chapterContextEnabled = chkChapterContext.checked;
+  saveSettingsAndSync();
+});
+
+chkAdaptiveColors.addEventListener("change", () => {
+  settings.adaptiveBubbleColors = chkAdaptiveColors.checked;
+  saveSettingsAndSync();
+});
+
+chkIncludeSfx.addEventListener("change", () => {
+  settings.includeSfx = chkIncludeSfx.checked;
+  chrome.runtime.sendMessage({ type: "vl:clear-cache" });
+  saveSettingsAndSync();
+});
+
+btnClearContext.addEventListener("click", () => {
+  chrome.runtime.sendMessage({ type: "vl:clear-chapter-context", tabId: currentTabId }, () => {
+    statsBar.textContent = "Đã xóa bộ nhớ ngữ cảnh của chap hiện tại.";
+  });
+});
+
+selectProvider.addEventListener("change", () => {
+  settings.aiProvider = selectProvider.value;
+  updateProviderPanels();
+  updateEngineBadge();
+  saveSettingsAndSync();
+});
+
+selectOpenaiPreset.addEventListener("change", () => {
+  const preset = selectOpenaiPreset.value;
+  settings.openaiPreset = preset;
+  if (OPENAI_PRESETS[preset]) {
+    settings.openaiBaseUrl = OPENAI_PRESETS[preset].baseUrl;
+    settings.openaiModel = OPENAI_PRESETS[preset].model;
+    inputOpenaiUrl.value = settings.openaiBaseUrl;
+    inputOpenaiModel.value = settings.openaiModel;
+  }
+  saveSettingsAndSync();
+});
+
+btnSaveOpenai.addEventListener("click", () => {
+  settings.openaiBaseUrl = inputOpenaiUrl.value.trim();
+  settings.openaiModel = inputOpenaiModel.value.trim();
+  settings.openaiApiKey = inputOpenaiKey.value.trim();
+  chrome.runtime.sendMessage({ type: "vl:clear-cache" });
+  updateEngineBadge();
+  saveSettingsAndSync();
+  statsBar.textContent = "Đã lưu cấu hình OpenAI-compatible provider.";
 });
 
 btnAddGloss.addEventListener("click", () => {
@@ -249,7 +415,7 @@ btnSaveKey.addEventListener("click", () => {
   updateEngineBadge();
   saveSettingsAndSync();
   statsBar.textContent = settings.geminiApiKey
-    ? "Đã lưu Gemini Key — sẵn sàng dịch AI & ảnh truyện."
+    ? "Đã lưu Gemini Key — sẵn sàng dịch AI & ảnh truyện 2.0."
     : "Đang dùng chế độ dịch nhanh miễn phí (không cần Key).";
 });
 
@@ -260,6 +426,49 @@ btnClearKey.addEventListener("click", () => {
   updateEngineBadge();
   saveSettingsAndSync();
   statsBar.textContent = "Đã xóa Key — chuyển về dịch nhanh miễn phí.";
+});
+
+btnVerifyLicense.addEventListener("click", () => {
+  const workerBaseUrl = inputWorkerUrl.value.trim();
+  const licenseKey = inputLicenseKey.value.trim();
+  btnVerifyLicense.disabled = true;
+  elLicenseInfo.textContent = "Đang xác thực qua Cloudflare Worker...";
+  chrome.runtime.sendMessage(
+    { type: "vl:verify-license", workerBaseUrl, licenseKey },
+    (res) => {
+      btnVerifyLicense.disabled = false;
+      if (!res || !res.ok) {
+        elLicenseInfo.textContent = (res && res.error) || "Xác thực License thất bại.";
+        return;
+      }
+      settings.workerBaseUrl = workerBaseUrl;
+      settings.licenseKey = licenseKey;
+      settings.licenseState = res.licenseState;
+      renderLicenseUi();
+      updateEngineBadge();
+      statsBar.textContent = "Kích hoạt License Key thành công.";
+    }
+  );
+});
+
+btnResetDevices.addEventListener("click", () => {
+  const workerBaseUrl = inputWorkerUrl.value.trim();
+  const licenseKey = inputLicenseKey.value.trim();
+  btnResetDevices.disabled = true;
+  elLicenseInfo.textContent = "Đang gửi yêu cầu reset thiết bị...";
+  chrome.runtime.sendMessage(
+    { type: "vl:reset-devices", workerBaseUrl, licenseKey },
+    (res) => {
+      btnResetDevices.disabled = false;
+      if (!res || !res.ok) {
+        elLicenseInfo.textContent = (res && res.error) || "Không thể reset thiết bị lúc này.";
+        return;
+      }
+      settings.licenseState = res.licenseState;
+      renderLicenseUi();
+      statsBar.textContent = "Đã reset danh sách thiết bị và gắn thiết bị hiện tại.";
+    }
+  );
 });
 
 btnTheme.addEventListener("click", () => {

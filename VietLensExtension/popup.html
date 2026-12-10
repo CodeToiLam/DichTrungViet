@@ -69,22 +69,45 @@
 
       <div class="divider"></div>
 
-      <!-- Manga Image Translation -->
+      <!-- Manga Image Translation 2.0 -->
       <div class="section-box">
         <div class="section-head">
-          <span class="field-label">Dịch chữ trong ảnh truyện tranh</span>
+          <span class="field-label">Dịch ảnh truyện tranh 2.0</span>
           <span class="hint-shortcut">Alt+M</span>
         </div>
+
+        <div class="field">
+          <div class="field-label">Chất lượng AI dịch truyện</div>
+          <select id="select-quality" class="select">
+            <option value="balanced">Chính / Nhanh (Flash-Lite — Khuyên dùng)</option>
+            <option value="pro">Cao cấp (Hydrogen — Thoại khó)</option>
+          </select>
+        </div>
+
         <label class="checkbox-row">
           <input id="chk-manga-auto" type="checkbox" />
-          <span>Tự động dịch từng trang truyện khi cuộn</span>
+          <span>Tự động dịch theo thứ tự trang khi cuộn</span>
         </label>
         <label class="checkbox-row">
           <input id="chk-img-hover" type="checkbox" checked />
           <span>Hiện nút "Dịch ảnh" khi rê chuột vào ảnh</span>
         </label>
-        <div class="micro-note">
-          Hoặc nhấp chuột phải vào ảnh → <strong>VietLens: Dịch chữ trong ảnh này</strong> (cần nhập Gemini Key bên dưới).
+        <label class="checkbox-row">
+          <input id="chk-chapter-context" type="checkbox" checked />
+          <span>Nhớ ngữ cảnh &amp; xưng hô liên trang trong chap</span>
+        </label>
+        <label class="checkbox-row">
+          <input id="chk-adaptive-colors" type="checkbox" checked />
+          <span>Tự khớp màu nền bóng thoại (trắng/kem/đen)</span>
+        </label>
+        <label class="checkbox-row">
+          <input id="chk-include-sfx" type="checkbox" />
+          <span>Hiện cả tiếng động vẽ tay (SFX)</span>
+        </label>
+
+        <div class="context-row">
+          <span class="micro-note">Tự cắt lát ảnh dài &gt;1600px, tự co chữ không cắt dòng.</span>
+          <button id="btn-clear-context" type="button" class="btn-small btn-muted">Xóa nhớ chap</button>
         </div>
       </div>
 
@@ -99,16 +122,61 @@
         <div id="glossary-list" class="glossary-list"></div>
       </details>
 
-      <!-- Optional Gemini AI Config -->
-      <details class="details-box">
-        <summary>Gemini AI (tùy chọn nâng cao &amp; dịch ảnh)</summary>
-        <div class="server-row">
-          <input id="input-gemini-key" type="password" placeholder="Dán Gemini API Key (AIza...)" />
-          <button id="btn-save-key" type="button" class="btn-small">Lưu</button>
-          <button id="btn-clear-key" type="button" class="btn-small btn-muted">Xóa</button>
+      <!-- Multi-Provider AI Config -->
+      <details class="details-box" id="details-ai">
+        <summary>Nhà cung cấp AI (Gemini / OpenRouter / Pro)</summary>
+        <div class="stack">
+          <select id="select-provider" class="select">
+            <option value="gemini">Google Gemini (BYOK)</option>
+            <option value="openai-compatible">OpenRouter / Groq / DeepSeek (OpenAI API)</option>
+            <option value="vietlens-pro">VietLens Pro Trọn Gói (Không cần tự tạo Key)</option>
+          </select>
+
+          <div id="panel-gemini" class="stack">
+            <div class="server-row">
+              <input id="input-gemini-key" type="password" placeholder="Dán Gemini API Key (AIza...)" />
+              <button id="btn-save-key" type="button" class="btn-small">Lưu</button>
+              <button id="btn-clear-key" type="button" class="btn-small btn-muted">Xóa</button>
+            </div>
+          </div>
+
+          <div id="panel-openai" class="stack hidden">
+            <select id="select-openai-preset" class="select">
+              <option value="openrouter">OpenRouter (google/gemini-2.5-flash)</option>
+              <option value="groq">Groq Vision (llama-3.2-90b-vision)</option>
+              <option value="deepseek">DeepSeek (deepseek-chat)</option>
+              <option value="custom">Tự cấu hình Endpoint</option>
+            </select>
+            <input id="input-openai-url" class="text-input" type="url" placeholder="Base URL (vd: https://openrouter.ai/api/v1)" />
+            <input id="input-openai-model" class="text-input" type="text" placeholder="Model (vd: google/gemini-2.5-flash)" />
+            <div class="server-row">
+              <input id="input-openai-key" type="password" placeholder="API Key (sk-...)" />
+              <button id="btn-save-openai" type="button" class="btn-small">Lưu</button>
+            </div>
+          </div>
+
+          <div id="panel-pro" class="stack hidden">
+            <div class="micro-note">
+              Gói Pro dùng Cloudflare Worker Proxy ẩn key, giới hạn lượt/ngày theo License Key bên dưới — không cần tự tạo Gemini Key.
+            </div>
+          </div>
         </div>
-        <div class="micro-note">
-          Để trống vẫn dịch web miễn phí ngay lập tức. Nhập Key (miễn phí tại AI Studio) nếu muốn dịch văn phong VietPhrase AI và dịch chữ trong ảnh truyện.
+      </details>
+
+      <!-- License Key & Anti-Share Device Binding -->
+      <details class="details-box" id="details-license">
+        <summary>Bản quyền &amp; Thiết bị (Cloudflare License)</summary>
+        <div class="stack">
+          <input id="input-worker-url" class="text-input" type="url" placeholder="Worker API URL (vd: https://api.vietlens.vn)" />
+          <div class="server-row">
+            <input id="input-license-key" type="text" placeholder="VL-XXXX-XXXX-XXXX-XXXX" />
+            <button id="btn-verify-license" type="button" class="btn-small">Kích hoạt</button>
+          </div>
+          <div id="license-info" class="micro-note">Chưa kích hoạt License Key.</div>
+          <div class="context-row">
+            <span id="device-id-label" class="micro-note mono">ID: ...</span>
+            <button id="btn-reset-devices" type="button" class="btn-small btn-muted">Reset thiết bị (1 lần/tháng)</button>
+          </div>
         </div>
       </details>
 

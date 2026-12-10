@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "VietLens — Dịch Web & Truyện Tranh",
   "short_name": "VietLens",
-  "version": "1.1.0",
-  "description": "Tiện ích trình duyệt chạy độc lập: dịch trang web sang tiếng Việt miễn phí không cần server, hỗ trợ từ điển riêng, song ngữ và dịch ảnh truyện tranh (tùy chọn Gemini AI).",
+  "version": "2.0.0",
+  "description": "Tiện ích trình duyệt dịch trang web & ảnh truyện tranh 2.0: cắt lát webtoon dài, lọc SFX, tự khớp màu bóng thoại, nhớ ngữ cảnh chap, đa nhà cung cấp AI và License chống share thiết bị.",
   "permissions": [
     "storage",
     "activeTab",

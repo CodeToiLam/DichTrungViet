@@ -1,0 +1,25 @@
+name = "vietlens-license-api"
+main = "src/index.ts"
+compatibility_date = "2025-10-01"
+
+# Bind your Cloudflare D1 database:
+# 1. npx wrangler d1 create vietlens_db
+# 2. Paste the returned database_id below
+# 3. npx wrangler d1 execute vietlens_db --remote --file=./schema.sql
+[[d1_databases]]
+binding = "DB"
+database_name = "vietlens_db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[vars]
+# Comma-separated Cloudflare Pages origins allowed to call order & verify APIs
+ALLOWED_ORIGINS = "https://vietlens.pages.dev,http://localhost:3000"
+# Bank account metadata for VietQR generation (public transfer info, not secrets)
+VIETQR_BANK_BIN = "970422"
+VIETQR_BANK_NAME = "MB Bank"
+VIETQR_ACCOUNT_NO = "0988888888"
+VIETQR_ACCOUNT_NAME = "VIETLENS STUDIO"
+
+# Store private secrets via Wrangler CLI (never commit secrets in wrangler.toml):
+#   npx wrangler secret put SEPAY_WEBHOOK_SECRET
+#   npx wrangler secret put GEMINI_API_KEY

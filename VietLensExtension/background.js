@@ -1,13 +1,33 @@
 "use strict";
 
+importScripts("manga-utils.js");
+
+const MangaUtils = globalThis.VietLensMangaUtils;
+
 const DEFAULT_SETTINGS = {
+  // AI Engine & Multi-Provider BYOK / Pro Proxy
+  aiProvider: "gemini", // "gemini" | "openai-compatible" | "vietlens-pro"
+  aiQuality: "balanced", // "balanced" (gemini-3.5-flash-lite) | "pro" (gemini-4-hydrogen)
   geminiApiKey: "",
+  openaiPreset: "openrouter", // "openrouter" | "groq" | "deepseek" | "custom"
+  openaiBaseUrl: "https://openrouter.ai/api/v1",
+  openaiApiKey: "",
+  openaiModel: "google/gemini-2.5-flash",
+  // License & Anti-Share Device Binding (Cloudflare Worker + D1)
+  workerBaseUrl: "",
+  licenseKey: "",
+  licenseState: null, // { valid, plan, devicesUsed, maxDevices, dailyQuota, remainingToday, expiresAt, resetAvailable }
+  // Page & Manga Translation Preferences
+  themeMode: "dark",
   displayMode: "replace", // "replace" | "bilingual" | "original"
   styleProfile: "vietphrase", // "vietphrase" | "google-smooth"
   sourceLang: "auto", // "auto" | "zh" | "ja" | "ko" | "en"
   autoDomains: [],
   mangaAutoTranslate: false,
   showImageHoverButton: true,
+  includeSfx: false,
+  adaptiveBubbleColors: true,
+  chapterContextEnabled: true,
   glossary: [
     { source: "宗门", target: "Tông môn" },
     { source: "筑基", target: "Trúc Cơ" },
@@ -15,15 +35,34 @@ const DEFAULT_SETTINGS = {
   ]
 };
 
-// Short-term in-memory caches inside service worker (0ms when revisiting or scrolling back)
+// Short-term in-memory caches inside service worker
 const TEXT_CACHE = new Map();
 const TEXT_CACHE_MAX = 3000;
 const IMAGE_CACHE = new Map();
-const IMAGE_CACHE_MAX = 120;
+const IMAGE_CACHE_MAX = 100;
+const TAB_CHAPTER_CONTEXT = new Map(); // tabId -> ChapterContext
 
 async function getSettings() {
   const stored = await chrome.storage.local.get("vietlensSettings");
   return Object.assign({}, DEFAULT_SETTINGS, stored.vietlensSettings || {});
+}
+
+async function getOrCreateDeviceId() {
+  const stored = await chrome.storage.local.get("vietlensDeviceId");
+  if (stored.vietlensDeviceId && typeof stored.vietlensDeviceId === "string") {
+    return stored.vietlensDeviceId;
+  }
+  const newId = MangaUtils.generateDeviceId();
+  await chrome.storage.local.set({ vietlensDeviceId: newId });
+  return newId;
+}
+
+function getDeviceLabel() {
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+  if (/Edg\//i.test(ua)) return "Edge Browser";
+  if (/CocCoc/i.test(ua)) return "CocCoc Browser";
+  if (/Brave/i.test(ua)) return "Brave Browser";
+  return "Chrome Browser";
 }
 
 function setLru(map, key, value, maxSize) {
@@ -46,6 +85,21 @@ function arrayBufferToBase64(buffer) {
   return btoa(binary);
 }
 
+async function blobToBase64(blob) {
+  const buf = await blob.arrayBuffer();
+  return arrayBufferToBase64(buf);
+}
+
+function base64ToBlob(cleanedBase64, mimeType) {
+  const binary = atob(cleanedBase64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType || "image/jpeg" });
+}
+
 async function ensureTabAndSend(tabId, message) {
   try {
     return await chrome.tabs.sendMessage(tabId, message);
@@ -55,10 +109,9 @@ async function ensureTabAndSend(tabId, message) {
     if (!/^https?:\/\//i.test(url)) {
       throw new Error("Trang hệ thống trình duyệt không hỗ trợ dịch.");
     }
-    await chrome.scripting.insertCSS({
-      target: { tabId },
-      files: ["content.css"]
-    }).catch(() => {});
+    await chrome.scripting
+      .insertCSS({ target: { tabId }, files: ["content.css"] })
+      .catch(() => {});
     await chrome.scripting.executeScript({
       target: { tabId },
       files: ["content.js"]
@@ -72,6 +125,7 @@ chrome.runtime.onInstalled.addListener(async () => {
   if (!existing.vietlensSettings) {
     await chrome.storage.local.set({ vietlensSettings: DEFAULT_SETTINGS });
   }
+  await getOrCreateDeviceId();
 
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
@@ -85,6 +139,20 @@ chrome.runtime.onInstalled.addListener(async () => {
       contexts: ["page"]
     });
   });
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.url) {
+    const existing = TAB_CHAPTER_CONTEXT.get(tabId);
+    const nextKey = MangaUtils.normalizeChapterKey(changeInfo.url);
+    if (existing && existing.chapterKey !== nextKey) {
+      TAB_CHAPTER_CONTEXT.delete(tabId);
+    }
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  TAB_CHAPTER_CONTEXT.delete(tabId);
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
@@ -112,7 +180,83 @@ chrome.commands.onCommand.addListener(async (command) => {
 });
 
 // ============================================================================
-// FREE STANDALONE TRANSLATOR (No Server & No API Key Required)
+// LICENSE VERIFICATION & ANTI-SHARE DEVICE BINDING (Cloudflare Worker + D1)
+// ============================================================================
+
+function normalizeWorkerUrl(url) {
+  return String(url || "").trim().replace(/\/+$/, "");
+}
+
+async function verifyLicenseWithWorker(workerBaseUrl, licenseKey) {
+  const base = normalizeWorkerUrl(workerBaseUrl);
+  const key = String(licenseKey || "").trim();
+  if (!base || !/^https?:\/\//i.test(base)) {
+    throw new Error("Vui lòng nhập địa chỉ Cloudflare Worker hợp lệ (https://...).");
+  }
+  if (!key) {
+    throw new Error("Vui lòng nhập License Key.");
+  }
+
+  const deviceId = await getOrCreateDeviceId();
+  const resp = await fetch(`${base}/api/verify-license`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      licenseKey: key,
+      deviceId,
+      deviceLabel: getDeviceLabel()
+    })
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.ok) {
+    throw new Error(data.error || `Không xác thực được License (HTTP ${resp.status}).`);
+  }
+
+  const settings = await getSettings();
+  const updated = Object.assign({}, settings, {
+    workerBaseUrl: base,
+    licenseKey: key,
+    licenseState: {
+      valid: true,
+      plan: data.plan,
+      devicesUsed: data.devicesUsed,
+      maxDevices: data.maxDevices,
+      dailyQuota: data.dailyQuota,
+      remainingToday: data.remainingToday,
+      expiresAt: data.expiresAt || null,
+      resetAvailable: Boolean(data.resetAvailable),
+      verifiedAt: Date.now()
+    }
+  });
+  await chrome.storage.local.set({ vietlensSettings: updated });
+  return { ok: true, licenseState: updated.licenseState, deviceId };
+}
+
+async function resetDevicesWithWorker(workerBaseUrl, licenseKey) {
+  const base = normalizeWorkerUrl(workerBaseUrl);
+  const key = String(licenseKey || "").trim();
+  if (!base || !key) {
+    throw new Error("Thiếu Worker URL hoặc License Key để reset thiết bị.");
+  }
+  const deviceId = await getOrCreateDeviceId();
+  const resp = await fetch(`${base}/api/reset-devices`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      licenseKey: key,
+      deviceId,
+      deviceLabel: getDeviceLabel()
+    })
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.ok) {
+    throw new Error(data.error || `Không thể reset thiết bị (HTTP ${resp.status}).`);
+  }
+  return verifyLicenseWithWorker(base, key);
+}
+
+// ============================================================================
+// FREE STANDALONE TEXT TRANSLATOR (No Server & No API Key Required)
 // ============================================================================
 
 function mapGoogleSourceLang(sourceLang) {
@@ -155,7 +299,7 @@ async function callGoogleTranslateSingle(text, sl) {
       }
     }
   } catch {
-    // Fall through to secondary endpoint
+    // Fall through
   }
 
   try {
@@ -192,10 +336,9 @@ async function translateChunkFree(chunk, sl) {
       return lines.map((line, i) => line.trim() || cleaned[i]);
     }
   } catch {
-    // Fall through to per-item fallback
+    // Fallback below
   }
 
-  // Safe per-item fallback with bounded concurrency (4)
   const out = new Array(cleaned.length);
   let cursor = 0;
   async function worker() {
@@ -233,7 +376,6 @@ async function translateBatchFree(texts, sourceLang, glossary) {
     }
   }
 
-  // Sub-chunk so each POST body stays compact and reliable
   let offset = 0;
   while (offset < toTranslate.length) {
     const chunk = [];
@@ -257,10 +399,16 @@ async function translateBatchFree(texts, sourceLang, glossary) {
 }
 
 // ============================================================================
-// OPTIONAL DIRECT GEMINI AI TRANSLATOR (Uses API Key Saved In Popup)
+// MULTI-PROVIDER AI ADAPTERS (Gemini / OpenAI-Compatible / VietLens Pro Proxy)
 // ============================================================================
 
-const GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-4-hydrogen"];
+function getGeminiModelOrder(aiQuality) {
+  if (aiQuality === "pro") {
+    return ["gemini-4-hydrogen", "gemini-3.5-flash-lite"];
+  }
+  // Default ("balanced" / "fast"): gemini-3.5-flash-lite is the primary model
+  return ["gemini-3.5-flash-lite", "gemini-4-hydrogen"];
+}
 
 function parseJsonSafe(raw) {
   const cleaned = String(raw || "")
@@ -271,9 +419,10 @@ function parseJsonSafe(raw) {
   return JSON.parse(cleaned);
 }
 
-async function callGeminiJson(apiKey, bodyPayload) {
+async function callGeminiJson(apiKey, bodyPayload, aiQuality) {
+  const models = getGeminiModelOrder(aiQuality);
   let lastErr = "Lỗi gọi Gemini API.";
-  for (const model of GEMINI_MODELS) {
+  for (const model of models) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
     const resp = await fetch(url, {
       method: "POST",
@@ -293,7 +442,7 @@ async function callGeminiJson(apiKey, bodyPayload) {
           : "";
       if (text.trim()) {
         try {
-          return parseJsonSafe(text);
+          return { data: parseJsonSafe(text), model };
         } catch {
           lastErr = "Gemini trả về JSON không hợp lệ.";
           continue;
@@ -312,11 +461,95 @@ async function callGeminiJson(apiKey, bodyPayload) {
   throw new Error(lastErr);
 }
 
-async function translateBatchGemini(texts, styleProfile, sourceLang, glossary, apiKey) {
+async function callOpenAICompatibleJson(settings, systemPrompt, userContent) {
+  const baseUrl = String(settings.openaiBaseUrl || "").trim().replace(/\/+$/, "");
+  const apiKey = String(settings.openaiApiKey || "").trim();
+  const model = String(settings.openaiModel || "").trim();
+  if (!baseUrl || !apiKey || !model) {
+    throw new Error("Thiếu cấu hình Base URL, API Key hoặc Model cho OpenAI-compatible.");
+  }
+
+  const resp = await fetch(`${baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`
+    },
+    body: JSON.stringify({
+      model,
+      response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userContent }
+      ]
+    })
+  });
+
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const msg =
+      (data && data.error && data.error.message) ||
+      `Provider trả về lỗi HTTP ${resp.status}`;
+    throw new Error(msg);
+  }
+  const content =
+    data &&
+    Array.isArray(data.choices) &&
+    data.choices[0] &&
+    data.choices[0].message &&
+    data.choices[0].message.content;
+
+  if (!content) {
+    throw new Error("AI Provider không trả về nội dung.");
+  }
+  return { data: parseJsonSafe(content), model };
+}
+
+async function callProWorkerProxy(settings, proxyPayload) {
+  const base = normalizeWorkerUrl(settings.workerBaseUrl);
+  const licenseKey = String(settings.licenseKey || "").trim();
+  if (!base || !licenseKey) {
+    throw new Error("Gói VietLens Pro cần nhập Worker URL và License Key trong mục Bản quyền.");
+  }
+  const deviceId = await getOrCreateDeviceId();
+  const resp = await fetch(`${base}/api/proxy/translate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(
+      Object.assign({}, proxyPayload, {
+        licenseKey,
+        deviceId,
+        deviceLabel: getDeviceLabel()
+      })
+    )
+  });
+
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.ok) {
+    throw new Error(data.error || `Lỗi VietLens Pro Proxy (HTTP ${resp.status}).`);
+  }
+
+  // Keep cached remaining quota fresh in popup
+  if (data.remainingToday !== undefined && settings.licenseState) {
+    const nextSettings = Object.assign({}, settings, {
+      licenseState: Object.assign({}, settings.licenseState, {
+        remainingToday: data.remainingToday
+      })
+    });
+    chrome.storage.local.set({ vietlensSettings: nextSettings });
+  }
+  return { data: data.result, model: data.model || "vietlens-pro" };
+}
+
+// ============================================================================
+// TEXT BATCH TRANSLATION (AI or Free)
+// ============================================================================
+
+async function translateBatchWithAI(texts, styleProfile, sourceLang, glossary, settings) {
   const styleHint =
     styleProfile === "vietphrase"
       ? "Tiếng Trung dịch mượt kiểu VietPhrase tinh chỉnh (giữ tên riêng Hán-Việt chuẩn, văn phong truyện tự nhiên); Nhật/Hàn/Anh dịch tự nhiên, gọn gàng."
-      : "Dịch tự nhiên, trong sáng, sát nghĩa kiểu Google Dịch hiện đại.";
+      : "Dịch tự nhiên, trong sáng, sát nghĩa.";
 
   const langHint =
     sourceLang === "auto"
@@ -336,143 +569,429 @@ async function translateBatchGemini(texts, styleProfile, sourceLang, glossary, a
     "Bạn là bộ máy dịch nội dung trang web và truyện sang tiếng Việt.",
     styleHint,
     langHint,
-    "Đầu vào là mảng JSON gồm N đoạn chữ. Trả về đúng mảng `translations` có ĐÚNG N phần tử theo đúng thứ tự. Nếu đoạn nào đã là tiếng Việt hoặc ký hiệu, giữ nguyên.",
+    "Đầu vào là mảng JSON gồm N đoạn chữ. Trả về JSON dạng {\"translations\": [...]} có ĐÚNG N phần tử theo đúng thứ tự. Nếu đoạn nào đã là tiếng Việt hoặc ký hiệu, giữ nguyên.",
     glossaryBlock
   ]
     .filter(Boolean)
     .join("\n");
 
-  const parsed = await callGeminiJson(apiKey, {
-    systemInstruction: { parts: [{ text: systemInstruction }] },
-    contents: [
-      {
-        role: "user",
-        parts: [
-          {
-            text: `Dịch đúng ${texts.length} đoạn sau sang tiếng Việt theo đúng thứ tự mảng:\n${JSON.stringify(texts)}`
-          }
-        ]
-      }
-    ],
-    generationConfig: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: "OBJECT",
-        properties: {
-          translations: {
-            type: "ARRAY",
-            items: { type: "STRING" }
-          }
-        },
-        required: ["translations"]
-      }
-    }
-  });
+  const userPrompt = `Dịch đúng ${texts.length} đoạn sau sang tiếng Việt theo đúng thứ tự mảng:\n${JSON.stringify(texts)}`;
 
-  const arr = Array.isArray(parsed.translations) ? parsed.translations : [];
+  let parsed;
+  if (settings.aiProvider === "vietlens-pro") {
+    const res = await callProWorkerProxy(settings, {
+      task: "text",
+      systemInstruction,
+      userPrompt,
+      aiQuality: settings.aiQuality
+    });
+    parsed = res.data;
+  } else if (settings.aiProvider === "openai-compatible") {
+    const res = await callOpenAICompatibleJson(settings, systemInstruction, userPrompt);
+    parsed = res.data;
+  } else {
+    const res = await callGeminiJson(
+      settings.geminiApiKey.trim(),
+      {
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+        generationConfig: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: "OBJECT",
+            properties: {
+              translations: {
+                type: "ARRAY",
+                items: { type: "STRING" }
+              }
+            },
+            required: ["translations"]
+          }
+        }
+      },
+      settings.aiQuality
+    );
+    parsed = res.data;
+  }
+
+  const arr = Array.isArray(parsed && parsed.translations) ? parsed.translations : [];
   if (arr.length !== texts.length) {
-    throw new Error("Gemini trả về sai số lượng đoạn dịch.");
+    throw new Error("AI trả về sai số lượng đoạn dịch.");
   }
   return arr.map((item, i) => (typeof item === "string" && item.trim() ? item.trim() : texts[i]));
 }
 
-async function translateImageGemini(cleanedBase64, mimeType, styleProfile, sourceLang, glossary, apiKey) {
+// ============================================================================
+// MANGA IMAGE TRANSLATION 2.0
+// Fix #1: OffscreenCanvas Tile Slicing (>1600px, 140px overlap) + Inner-Bubble Coords
+// Fix #2: Structured type (dialogue | narration | sfx) + default SFX filtering
+// Fix #3: True background & text color pixel sampling inside Service Worker
+// Fix #4: 2-Beat Read-Order + Story Coherence + Chapter Context Memory
+// ============================================================================
+
+function buildMangaPrompts(styleProfile, sourceLang, glossary, includeSfx, chapterContext, tileMeta) {
   const glossaryBlock =
     Array.isArray(glossary) && glossary.length > 0
-      ? `\nTừ điển bắt buộc:\n${glossary
+      ? `Từ điển bắt buộc:\n${glossary
           .slice(0, 35)
           .filter((g) => g && g.source && g.target)
           .map((g) => `${g.source} => ${g.target}`)
           .join("\n")}`
       : "";
 
+  const contextBlock = MangaUtils.formatChapterContextPrompt(chapterContext);
+  const readingDir =
+    sourceLang === "ja"
+      ? "Thứ tự đọc Manga Nhật: Từ PHẢI sang TRÁI, từ TRÊN xuống DƯỚI."
+      : "Thứ tự đọc Manhua/Webtoon: Từ TRÊN xuống DƯỚI, từ TRÁI sang PHẢI theo khung tranh.";
+
+  const sfxRule = includeSfx
+    ? 'Phân loại type: "dialogue" (thoại nhân vật), "narration" (hộp dẫn chuyện/suy nghĩ), "sfx" (tiếng động vẽ tay, chữ rên la kéo dài).'
+    : 'Phân loại type: "dialogue" (thoại nhân vật), "narration" (hộp dẫn chuyện/suy nghĩ), "sfx" (tiếng động vẽ tay như uỳnh/rầm/vút, chữ rên la kéo dài ahhhh, chữ trang trí trên áo/biển hiệu). BỎ QUA HOÀN TOÀN mọi tiếng động/SFX, KHÔNG đưa SFX vào mảng blocks.';
+
+  const tileHint =
+    tileMeta && tileMeta.totalTiles > 1
+      ? `Đây là mảnh cắt thứ ${tileMeta.index + 1}/${tileMeta.totalTiles} của một dải webtoon dài. Tọa độ y1,x1,y2,x2 tính theo tỷ lệ 0..1000 của RIÊNG mảnh ảnh này.`
+      : "Tọa độ y1,x1,y2,x2 tính theo tỷ lệ 0..1000 của ảnh.";
+
   const systemInstruction = [
-    "Bạn là bộ máy OCR + dịch ảnh truyện tranh sang tiếng Việt.",
+    "Bạn là biên dịch viên truyện tranh chuyên nghiệp (OCR + dịch mượt sang tiếng Việt).",
+    "QUY TRÌNH 2 NHỊP TRONG 1 LẦN TRẢ LỜI:",
+    `1) Đọc toàn bộ ảnh, xác định đúng thứ tự đọc truyện (${readingDir}), hiểu ai đang nói chuyện với ai, bối cảnh trang truyện.`,
+    "2) Dịch toàn bộ lời thoại thống nhất xưng hô (ta/ngươi, sư huynh/sư muội, anh/em...), tự nhiên, gọn gàng vừa khít bóng thoại.",
     styleProfile === "vietphrase"
-      ? "Tiếng Trung dịch kiểu VietPhrase tinh chỉnh mượt mà; Nhật/Hàn/Anh dịch tự nhiên, đúng ngữ khí bóng thoại."
-      : "Dịch tự nhiên, ngắn gọn vừa bóng thoại.",
-    sourceLang === "auto" ? "Tự phát hiện ngôn ngữ gốc." : `Ưu tiên ngôn ngữ: ${sourceLang.toUpperCase()}.`,
-    "Gom các dòng liền nhau trong cùng 1 bóng thoại thành 1 khối duy nhất. Tọa độ y1,x1,y2,x2 chuẩn hóa 0..1000 bám sát chữ gốc; lc là số dòng.",
-    glossaryBlock
+      ? "Văn phong: Tiếng Trung dịch mượt kiểu VietPhrase tinh chỉnh (giữ tên riêng Hán-Việt chuẩn); Nhật/Hàn/Anh dịch tự nhiên đúng cảm xúc nhân vật."
+      : "Văn phong: Tiếng Việt hiện đại, tự nhiên, trong sáng.",
+    sourceLang === "auto" ? "Tự phát hiện ngôn ngữ gốc." : `Ưu tiên ngôn ngữ gốc: ${sourceLang.toUpperCase()}.`,
+    sfxRule,
+    "QUAN TRỌNG VỀ TỌA ĐỘ HỘP (CHỐNG LỆCH BÓNG THOẠI):",
+    "- Gom toàn bộ các dòng chữ nằm trong CÙNG 1 bóng thoại thành 1 block duy nhất.",
+    "- Trả về tọa độ [y1, x1, y2, x2] (0..1000) bao trọn LÒNG BÓNG THOẠI (vùng nền trống bên trong bóng thoại/hộp dẫn chuyện), KHÔNG bó hẹp sát chữ dọc khiến hộp bị gầy và cao lênh khênh.",
+    '- Gán boxType: "bubble" cho bóng thoại bầu dục/tròn, "narration" cho hộp chữ nhật dẫn chuyện/suy nghĩ.',
+    "- Gán order là số thứ tự đọc 1, 2, 3...",
+    "- Trả thêm sceneSummary (1 câu tiếng Việt ngắn gọn tóm tắt diễn biến trang này) và glossaryHints (tối đa 5 ghi chú tên nhân vật/xưng hô mới phát hiện, ví dụ 'Lâm Phong — xưng ta/ngươi').",
+    tileHint,
+    glossaryBlock,
+    contextBlock
   ]
     .filter(Boolean)
     .join("\n");
 
-  const parsed = await callGeminiJson(apiKey, {
-    systemInstruction: { parts: [{ text: systemInstruction }] },
-    contents: [
-      {
-        role: "user",
-        parts: [
-          {
-            inlineData: {
-              mimeType,
-              data: cleanedBase64
-            }
-          },
-          {
-            text: "OCR mọi khối chữ ngoại ngữ kèm tọa độ 0..1000 và dịch sang tiếng Việt."
-          }
-        ]
-      }
-    ],
-    generationConfig: {
-      responseMimeType: "application/json",
-      responseSchema: {
+  const userPrompt =
+    'Trả về JSON theo cấu trúc: {"sceneSummary":"...","glossaryHints":["..."],"blocks":[{"order":1,"type":"dialogue","boxType":"bubble","s":"chữ gốc","t":"bản dịch tiếng Việt","l":"ZH","y1":100,"x1":200,"y2":260,"x2":450,"lc":2}]}. Chỉ dịch chữ ngoại ngữ trong truyện.';
+
+  return { systemInstruction, userPrompt };
+}
+
+const MANGA_RESPONSE_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    sceneSummary: { type: "STRING" },
+    glossaryHints: {
+      type: "ARRAY",
+      items: { type: "STRING" }
+    },
+    blocks: {
+      type: "ARRAY",
+      items: {
         type: "OBJECT",
         properties: {
-          blocks: {
-            type: "ARRAY",
-            items: {
-              type: "OBJECT",
-              properties: {
-                s: { type: "STRING" },
-                t: { type: "STRING" },
-                l: { type: "STRING" },
-                y1: { type: "NUMBER" },
-                x1: { type: "NUMBER" },
-                y2: { type: "NUMBER" },
-                x2: { type: "NUMBER" },
-                lc: { type: "NUMBER" }
-              },
-              required: ["s", "t", "y1", "x1", "y2", "x2"]
-            }
-          }
+          order: { type: "INTEGER" },
+          type: { type: "STRING" },
+          boxType: { type: "STRING" },
+          s: { type: "STRING" },
+          t: { type: "STRING" },
+          l: { type: "STRING" },
+          y1: { type: "NUMBER" },
+          x1: { type: "NUMBER" },
+          y2: { type: "NUMBER" },
+          x2: { type: "NUMBER" },
+          lc: { type: "NUMBER" }
         },
-        required: ["blocks"]
+        required: ["s", "t", "y1", "x1", "y2", "x2"]
       }
     }
-  });
+  },
+  required: ["blocks"]
+};
 
-  const rawBlocks = Array.isArray(parsed.blocks) ? parsed.blocks : [];
-  return rawBlocks
-    .map((item, idx) => {
-      const ymin = Math.max(0, Math.min(1000, Number(item.y1) || 0));
-      const xmin = Math.max(0, Math.min(1000, Number(item.x1) || 0));
-      const ymax = Math.max(ymin + 8, Math.min(1000, Number(item.y2) || ymin + 40));
-      const xmax = Math.max(xmin + 8, Math.min(1000, Number(item.x2) || xmin + 80));
-      const lc = Math.max(1, Math.min(20, Math.round(Number(item.lc) || 1)));
-      return {
-        id: `ocr-${Date.now()}-${idx}`,
-        sourceText: String(item.s || "").trim(),
-        translatedText: String(item.t || "").trim(),
-        detectedLang: String(item.l || "AUTO").toUpperCase().slice(0, 6),
-        bbox: [ymin, xmin, ymax, xmax],
-        lineCount: lc,
-        fromCache: false
-      };
-    })
-    .filter((b) => b.sourceText.length > 0 && b.translatedText.length > 0);
+async function callVisionProviderForTile(cleanedBase64, mimeType, prompts, settings) {
+  if (settings.aiProvider === "vietlens-pro") {
+    return callProWorkerProxy(settings, {
+      task: "manga-image",
+      systemInstruction: prompts.systemInstruction,
+      userPrompt: prompts.userPrompt,
+      imageBase64: cleanedBase64,
+      mimeType,
+      aiQuality: settings.aiQuality
+    });
+  }
+
+  if (settings.aiProvider === "openai-compatible") {
+    return callOpenAICompatibleJson(settings, prompts.systemInstruction, [
+      { type: "text", text: prompts.userPrompt },
+      {
+        type: "image_url",
+        image_url: { url: `data:${mimeType};base64,${cleanedBase64}` }
+      }
+    ]);
+  }
+
+  return callGeminiJson(
+    settings.geminiApiKey.trim(),
+    {
+      systemInstruction: { parts: [{ text: prompts.systemInstruction }] },
+      contents: [
+        {
+          role: "user",
+          parts: [
+            { inlineData: { mimeType, data: cleanedBase64 } },
+            { text: prompts.userPrompt }
+          ]
+        }
+      ],
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseSchema: MANGA_RESPONSE_SCHEMA
+      }
+    },
+    settings.aiQuality
+  );
+}
+
+/**
+ * Decodes an image Blob with createImageBitmap, slices tall strips into overlapping
+ * tiles on OffscreenCanvas, translates each tile sequentially with rolling context,
+ * remaps + deduplicates coordinates, expands narrow vertical CJK boxes, filters SFX,
+ * and samples true bubble background/text colors from the real image pixels.
+ */
+async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, options) {
+  const {
+    styleProfile,
+    sourceLang,
+    glossary,
+    includeSfx,
+    adaptiveBubbleColors,
+    chapterContext,
+    pageUrl,
+    settings
+  } = options;
+
+  let bitmap = null;
+  if (blob && typeof createImageBitmap === "function" && typeof OffscreenCanvas !== "undefined") {
+    try {
+      bitmap = await createImageBitmap(blob);
+    } catch {
+      bitmap = null;
+    }
+  }
+
+  let tiles;
+  let fullWidth = 1000;
+  let fullHeight = 1400;
+
+  if (bitmap) {
+    fullWidth = bitmap.width;
+    fullHeight = bitmap.height;
+    tiles = MangaUtils.computeVerticalTiles(fullWidth, fullHeight, {
+      triggerHeight: 1600,
+      maxTileHeight: 1320,
+      overlap: 140
+    });
+  } else {
+    tiles = [{ index: 0, x: 0, y: 0, width: fullWidth, height: fullHeight, rawFallback: true }];
+  }
+
+  let runningContext = chapterContext || null;
+  const rawCollected = [];
+  let lastSceneSummary = "";
+  let allGlossaryHints = [];
+  let usedModel = "";
+
+  try {
+    for (let tIdx = 0; tIdx < tiles.length; tIdx++) {
+      const tile = tiles[tIdx];
+      let tileBase64 = fallbackBase64;
+      let tileMime = mimeType;
+
+      if (bitmap && !tile.rawFallback) {
+        const maxSendWidth = 1280;
+        const scale = tile.width > maxSendWidth ? maxSendWidth / tile.width : 1;
+        const outW = Math.max(1, Math.round(tile.width * scale));
+        const outH = Math.max(1, Math.round(tile.height * scale));
+        const canvas = new OffscreenCanvas(outW, outH);
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(bitmap, tile.x, tile.y, tile.width, tile.height, 0, 0, outW, outH);
+        const encodedBlob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.9 });
+        tileBase64 = await blobToBase64(encodedBlob);
+        tileMime = "image/jpeg";
+      }
+
+      const prompts = buildMangaPrompts(
+        styleProfile,
+        sourceLang,
+        glossary,
+        includeSfx,
+        runningContext,
+        { index: tIdx, totalTiles: tiles.length }
+      );
+
+      const { data: parsed, model } = await callVisionProviderForTile(
+        tileBase64,
+        tileMime,
+        prompts,
+        settings
+      );
+      if (model) usedModel = model;
+
+      if (parsed && typeof parsed.sceneSummary === "string" && parsed.sceneSummary.trim()) {
+        lastSceneSummary = parsed.sceneSummary.trim();
+      }
+      if (parsed && Array.isArray(parsed.glossaryHints)) {
+        allGlossaryHints = allGlossaryHints.concat(parsed.glossaryHints);
+      }
+
+      const tileBlocks = Array.isArray(parsed && parsed.blocks) ? parsed.blocks : [];
+      const mappedTileBlocks = [];
+
+      for (let i = 0; i < tileBlocks.length; i++) {
+        const item = tileBlocks[i];
+        const sourceText = String(item.s || "").trim();
+        const translatedText = String(item.t || "").trim();
+        if (!sourceText || !translatedText) continue;
+
+        const blockType = String(item.type || "dialogue").toLowerCase();
+        const boxType =
+          item.boxType === "narration" || blockType === "narration"
+            ? "narration"
+            : blockType === "sfx"
+            ? "sfx"
+            : "bubble";
+
+        const remapped = MangaUtils.remapTileBboxToFull(
+          [item.y1, item.x1, item.y2, item.x2],
+          tile,
+          fullHeight
+        );
+
+        const blockObj = {
+          id: `ocr-${Date.now()}-${tIdx}-${i}`,
+          order: Number.isFinite(Number(item.order)) ? tIdx * 100 + Number(item.order) : tIdx * 100 + i + 1,
+          blockType,
+          boxType,
+          sourceText,
+          translatedText,
+          detectedLang: String(item.l || "AUTO").toUpperCase().slice(0, 6),
+          bbox: remapped.bbox,
+          edgeMarginScore: remapped.edgeMarginScore,
+          lineCount: Math.max(1, Math.min(20, Math.round(Number(item.lc) || 1))),
+          fromCache: false
+        };
+        mappedTileBlocks.push(blockObj);
+        rawCollected.push(blockObj);
+      }
+
+      // Feed tile i's dialogue into tile i+1's context on tall strips
+      if (tiles.length > 1 && mappedTileBlocks.length > 0) {
+        runningContext = MangaUtils.updateChapterContext(
+          runningContext,
+          pageUrl,
+          mappedTileBlocks,
+          lastSceneSummary,
+          allGlossaryHints
+        );
+      }
+    }
+
+    // Deduplicate overlap blocks between adjacent tiles
+    let blocks = MangaUtils.deduplicateTiledBlocks(rawCollected);
+    // Filter SFX when user keeps SFX disabled
+    blocks = MangaUtils.filterBlocksBySfx(blocks, includeSfx);
+    // Sort in comic reading order
+    blocks = MangaUtils.normalizeReadingOrder(blocks, sourceLang);
+
+    // Expand narrow vertical CJK boxes gently so Vietnamese horizontal text fits naturally
+    const aspectRatio = fullHeight / Math.max(1, fullWidth);
+    const allBboxes = blocks.map((b) => b.bbox);
+    blocks = blocks.map((b, idx) =>
+      Object.assign({}, b, {
+        bbox: MangaUtils.expandVerticalBubbleBox(b.bbox, b.boxType, allBboxes, idx, aspectRatio)
+      })
+    );
+
+    // Sample true bubble background & text colors directly from full image pixels (no CORS taint!)
+    if (adaptiveBubbleColors && bitmap && blocks.length > 0) {
+      const sampleScale = Math.min(1, 900 / Math.max(1, fullWidth), 2400 / Math.max(1, fullHeight));
+      const sampleW = Math.max(1, Math.round(fullWidth * sampleScale));
+      const sampleH = Math.max(1, Math.round(fullHeight * sampleScale));
+      const sampleCanvas = new OffscreenCanvas(sampleW, sampleH);
+      const sctx = sampleCanvas.getContext("2d", { willReadFrequently: true });
+      sctx.drawImage(bitmap, 0, 0, sampleW, sampleH);
+      const imgData = sctx.getImageData(0, 0, sampleW, sampleH);
+
+      blocks = blocks.map((b) => {
+        const sampled = MangaUtils.sampleBubbleColorsFromRgba(
+          imgData.data,
+          sampleW,
+          sampleH,
+          b.bbox
+        );
+        return Object.assign({}, b, sampled);
+      });
+    }
+
+    const nextContext = MangaUtils.updateChapterContext(
+      chapterContext,
+      pageUrl,
+      blocks,
+      lastSceneSummary,
+      allGlossaryHints
+    );
+
+    return {
+      blocks,
+      tileCount: tiles.length,
+      model: usedModel,
+      nextContext,
+      sceneSummary: lastSceneSummary
+    };
+  } finally {
+    if (bitmap && typeof bitmap.close === "function") {
+      bitmap.close();
+    }
+  }
 }
 
 // ============================================================================
 // MESSAGE HANDLERS
 // ============================================================================
 
+function hasConfiguredAI(settings) {
+  if (settings.aiProvider === "vietlens-pro") {
+    return Boolean(
+      settings.workerBaseUrl &&
+        settings.workerBaseUrl.trim() &&
+        settings.licenseKey &&
+        settings.licenseKey.trim()
+    );
+  }
+  if (settings.aiProvider === "openai-compatible") {
+    return Boolean(
+      settings.openaiBaseUrl &&
+        settings.openaiBaseUrl.trim() &&
+        settings.openaiApiKey &&
+        settings.openaiApiKey.trim() &&
+        settings.openaiModel &&
+        settings.openaiModel.trim()
+    );
+  }
+  return Boolean(settings.geminiApiKey && settings.geminiApiKey.trim());
+}
+
 async function handleTranslateTexts(payload) {
   const settings = await getSettings();
-  const apiKey = typeof settings.geminiApiKey === "string" ? settings.geminiApiKey.trim() : "";
-  const engineTag = apiKey ? "gemini" : "free";
+  const useAI = hasConfiguredAI(settings);
+  const engineTag = useAI ? `${settings.aiProvider}:${settings.aiQuality}` : "free";
   const styleProfile = payload.styleProfile || settings.styleProfile;
   const sourceLang = payload.sourceLang || settings.sourceLang;
   const glossary = Array.isArray(payload.glossary) ? payload.glossary : settings.glossary;
@@ -503,11 +1022,16 @@ async function handleTranslateTexts(payload) {
   if (uncachedTexts.length > 0) {
     let translated;
     try {
-      if (apiKey) {
+      if (useAI) {
         try {
-          translated = await translateBatchGemini(uncachedTexts, styleProfile, sourceLang, glossary, apiKey);
+          translated = await translateBatchWithAI(
+            uncachedTexts,
+            styleProfile,
+            sourceLang,
+            glossary,
+            settings
+          );
         } catch {
-          // Graceful fallback to free translation if Gemini quota/key fails temporarily
           translated = await translateBatchFree(uncachedTexts, sourceLang, glossary);
         }
       } else {
@@ -523,7 +1047,8 @@ async function handleTranslateTexts(payload) {
     for (let k = 0; k < uncachedIdx.length; k++) {
       const idx = uncachedIdx[k];
       const src = uncachedTexts[k];
-      const tr = typeof translated[k] === "string" && translated[k].trim() ? translated[k].trim() : src;
+      const tr =
+        typeof translated[k] === "string" && translated[k].trim() ? translated[k].trim() : src;
       results[idx] = tr;
       const key = `${engineTag}|${styleProfile}|${sourceLang}|${glossSig}|${src}`;
       setLru(TEXT_CACHE, key, tr, TEXT_CACHE_MAX);
@@ -533,78 +1058,115 @@ async function handleTranslateTexts(payload) {
   return { ok: true, translations: results, cacheHits, engine: engineTag };
 }
 
-async function handleTranslateImage(payload) {
+async function handleTranslateImage(payload, sender) {
   const settings = await getSettings();
-  const apiKey = typeof settings.geminiApiKey === "string" ? settings.geminiApiKey.trim() : "";
-  if (!apiKey) {
+  if (!hasConfiguredAI(settings)) {
     return {
       ok: false,
-      error: "Dịch chữ trong ảnh cần Gemini API Key. Hãy bấm icon VietLens → mục Gemini AI để dán Key miễn phí."
+      error:
+        "Dịch ảnh truyện cần Gemini Key, OpenRouter/Groq Key hoặc gói VietLens Pro. Mở popup VietLens → Nhà cung cấp AI để cấu hình."
     };
   }
 
   const styleProfile = payload.styleProfile || settings.styleProfile;
   const sourceLang = payload.sourceLang || settings.sourceLang;
   const glossary = Array.isArray(payload.glossary) ? payload.glossary : settings.glossary;
+  const includeSfx = payload.includeSfx != null ? Boolean(payload.includeSfx) : Boolean(settings.includeSfx);
+  const adaptiveBubbleColors = settings.adaptiveBubbleColors !== false;
+  const chapterContextEnabled = settings.chapterContextEnabled !== false;
   const imgUrl = typeof payload.imgUrl === "string" ? payload.imgUrl : "";
+  const pageUrl =
+    payload.pageUrl || (sender && sender.tab && sender.tab.url) || "";
+  const tabId = sender && sender.tab && sender.tab.id ? sender.tab.id : 0;
   const forceRefresh = Boolean(payload.forceRefresh);
 
   if (!imgUrl && !payload.imageBase64) {
     return { ok: false, error: "Không tìm thấy đường dẫn ảnh." };
   }
 
-  const cacheKey = `${styleProfile}|${sourceLang}|${imgUrl}`;
+  const cacheKey = `${settings.aiProvider}|${settings.aiQuality}|${styleProfile}|${sourceLang}|sfx:${includeSfx}|${imgUrl}`;
   if (!forceRefresh && imgUrl && IMAGE_CACHE.has(cacheKey)) {
     return { ok: true, blocks: IMAGE_CACHE.get(cacheKey), fromCache: true };
   }
 
-  let imageBase64 = payload.imageBase64 || "";
+  let blob = null;
+  let fallbackBase64 = "";
   let mimeType = payload.mimeType || "image/jpeg";
 
-  if (!imageBase64 && imgUrl) {
-    if (imgUrl.startsWith("data:image/")) {
-      const semi = imgUrl.indexOf(";");
-      mimeType = semi > 5 ? imgUrl.slice(5, semi) : "image/jpeg";
-      imageBase64 = imgUrl;
-    } else {
-      try {
-        const imgResp = await fetch(imgUrl, { credentials: "include" });
-        if (!imgResp.ok) {
-          return { ok: false, error: `Không tải được ảnh gốc (HTTP ${imgResp.status}).` };
-        }
-        const ct = imgResp.headers.get("content-type") || "";
-        if (ct.startsWith("image/")) {
-          mimeType = ct.split(";")[0].trim();
-        }
-        const buf = await imgResp.arrayBuffer();
-        if (buf.byteLength > 8 * 1024 * 1024) {
-          return { ok: false, error: "Ảnh quá lớn (> 8MB)." };
-        }
-        imageBase64 = arrayBufferToBase64(buf);
-      } catch {
-        return { ok: false, error: "Không thể tải dữ liệu ảnh từ trang web này." };
+  if (payload.imageBase64) {
+    fallbackBase64 = payload.imageBase64.includes(",")
+      ? payload.imageBase64.split(",")[1]
+      : payload.imageBase64;
+    blob = base64ToBlob(fallbackBase64, mimeType);
+  } else if (imgUrl.startsWith("data:image/")) {
+    const semi = imgUrl.indexOf(";");
+    mimeType = semi > 5 ? imgUrl.slice(5, semi) : "image/jpeg";
+    fallbackBase64 = imgUrl.includes(",") ? imgUrl.split(",")[1] : imgUrl;
+    blob = base64ToBlob(fallbackBase64, mimeType);
+  } else {
+    try {
+      const imgResp = await fetch(imgUrl, { credentials: "include" });
+      if (!imgResp.ok) {
+        return { ok: false, error: `Không tải được ảnh gốc (HTTP ${imgResp.status}).` };
       }
+      const ct = imgResp.headers.get("content-type") || "";
+      if (ct.startsWith("image/")) {
+        mimeType = ct.split(";")[0].trim();
+      }
+      const buf = await imgResp.arrayBuffer();
+      if (buf.byteLength > 15 * 1024 * 1024) {
+        return { ok: false, error: "Ảnh quá lớn (> 15MB)." };
+      }
+      blob = new Blob([buf], { type: mimeType });
+      fallbackBase64 = arrayBufferToBase64(buf);
+    } catch {
+      return { ok: false, error: "Không thể tải dữ liệu ảnh từ trang web này." };
     }
   }
 
-  const cleanedBase64 = imageBase64.includes(",") ? imageBase64.split(",")[1] : imageBase64;
+  const existingContext =
+    chapterContextEnabled && tabId ? TAB_CHAPTER_CONTEXT.get(tabId) || null : null;
 
   try {
     const startedAt = Date.now();
-    const blocks = await translateImageGemini(cleanedBase64, mimeType, styleProfile, sourceLang, glossary, apiKey);
-    if (imgUrl) {
-      setLru(IMAGE_CACHE, cacheKey, blocks, IMAGE_CACHE_MAX);
+    const result = await translateMangaImagePipeline(blob, fallbackBase64, mimeType, {
+      styleProfile,
+      sourceLang,
+      glossary,
+      includeSfx,
+      adaptiveBubbleColors,
+      chapterContext: existingContext,
+      pageUrl,
+      settings
+    });
+
+    if (chapterContextEnabled && tabId && result.nextContext) {
+      TAB_CHAPTER_CONTEXT.set(tabId, result.nextContext);
     }
-    return { ok: true, blocks, fromCache: false, latencyMs: Date.now() - startedAt };
+
+    if (imgUrl) {
+      setLru(IMAGE_CACHE, cacheKey, result.blocks, IMAGE_CACHE_MAX);
+    }
+
+    return {
+      ok: true,
+      blocks: result.blocks,
+      tileCount: result.tileCount,
+      model: result.model,
+      sceneSummary: result.sceneSummary,
+      contextLines: result.nextContext ? result.nextContext.recentLines.length : 0,
+      fromCache: false,
+      latencyMs: Date.now() - startedAt
+    };
   } catch (err) {
     return {
       ok: false,
-      error: err instanceof Error ? err.message : "Lỗi gọi Gemini OCR ảnh."
+      error: err instanceof Error ? err.message : "Lỗi gọi AI dịch ảnh truyện."
     };
   }
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object") return false;
 
   if (message.type === "vl:translate-texts") {
@@ -613,14 +1175,52 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message.type === "vl:translate-image") {
-    handleTranslateImage(message).then(sendResponse);
+    handleTranslateImage(message, sender).then(sendResponse);
     return true;
+  }
+
+  if (message.type === "vl:verify-license") {
+    verifyLicenseWithWorker(message.workerBaseUrl, message.licenseKey)
+      .then(sendResponse)
+      .catch((err) =>
+        sendResponse({ ok: false, error: err instanceof Error ? err.message : "Lỗi xác thực License." })
+      );
+    return true;
+  }
+
+  if (message.type === "vl:reset-devices") {
+    resetDevicesWithWorker(message.workerBaseUrl, message.licenseKey)
+      .then(sendResponse)
+      .catch((err) =>
+        sendResponse({ ok: false, error: err instanceof Error ? err.message : "Không thể reset thiết bị." })
+      );
+    return true;
+  }
+
+  if (message.type === "vl:get-device-id") {
+    getOrCreateDeviceId().then((deviceId) => sendResponse({ ok: true, deviceId }));
+    return true;
+  }
+
+  if (message.type === "vl:clear-chapter-context") {
+    if (message.tabId) {
+      TAB_CHAPTER_CONTEXT.delete(message.tabId);
+    } else {
+      TAB_CHAPTER_CONTEXT.clear();
+    }
+    sendResponse({ ok: true });
+    return false;
   }
 
   if (message.type === "vl:send-to-tab" && message.tabId && message.payload) {
     ensureTabAndSend(message.tabId, message.payload)
       .then((resp) => sendResponse({ ok: true, resp }))
-      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : "Không thể thao tác trên trang này." }));
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : "Không thể thao tác trên trang này."
+        })
+      );
     return true;
   }
 
