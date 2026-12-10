@@ -1,7 +1,7 @@
 "use strict";
 
 const DEFAULT_SETTINGS = {
-  serverUrl: "http://localhost:3000",
+  geminiApiKey: "",
   displayMode: "replace",
   styleProfile: "vietphrase",
   sourceLang: "auto",
@@ -17,11 +17,12 @@ const DEFAULT_SETTINGS = {
 
 let currentTabId = null;
 let currentHost = "";
+let canTranslateTab = false;
 let settings = Object.assign({}, DEFAULT_SETTINGS);
 let pageActive = false;
 
 const elHost = document.getElementById("hostname-label");
-const elServerStatus = document.getElementById("server-status");
+const elEngineStatus = document.getElementById("engine-status");
 const btnTogglePage = document.getElementById("btn-toggle-page");
 const btnRetranslate = document.getElementById("btn-retranslate");
 const chkAutoDomain = document.getElementById("chk-auto-domain");
@@ -30,8 +31,9 @@ const selectStyle = document.getElementById("select-style");
 const selectLang = document.getElementById("select-lang");
 const chkMangaAuto = document.getElementById("chk-manga-auto");
 const chkImgHover = document.getElementById("chk-img-hover");
-const inputServerUrl = document.getElementById("input-server-url");
-const btnSaveServer = document.getElementById("btn-save-server");
+const inputGeminiKey = document.getElementById("input-gemini-key");
+const btnSaveKey = document.getElementById("btn-save-key");
+const btnClearKey = document.getElementById("btn-clear-key");
 const glossCount = document.getElementById("glossary-count");
 const glossSrc = document.getElementById("gloss-src");
 const glossDst = document.getElementById("gloss-dst");
@@ -39,14 +41,35 @@ const btnAddGloss = document.getElementById("btn-add-gloss");
 const glossList = document.getElementById("glossary-list");
 const statsBar = document.getElementById("stats-bar");
 
+function sendToCurrentTab(payload, callback) {
+  if (!currentTabId || !canTranslateTab) return;
+  chrome.runtime.sendMessage(
+    { type: "vl:send-to-tab", tabId: currentTabId, payload },
+    (res) => {
+      if (chrome.runtime.lastError || !res || !res.ok) {
+        if (res && res.error) {
+          statsBar.textContent = res.error;
+        }
+        return;
+      }
+      if (callback && res.resp) {
+        callback(res.resp);
+      }
+    }
+  );
+}
+
 function saveSettingsAndSync() {
   chrome.storage.local.set({ vietlensSettings: settings });
-  if (currentTabId) {
-    chrome.tabs.sendMessage(currentTabId, {
-      type: "vl:apply-settings",
-      settings
-    }).catch(() => {});
-  }
+  sendToCurrentTab({ type: "vl:apply-settings", settings }, (resp) => {
+    updateStats(resp);
+  });
+}
+
+function updateEngineBadge() {
+  const hasKey = Boolean(settings.geminiApiKey && settings.geminiApiKey.trim());
+  elEngineStatus.className = "status-text ok";
+  elEngineStatus.textContent = hasKey ? "Gemini AI sẵn sàng" : "Dịch nhanh (Miễn phí)";
 }
 
 function updateToggleUi() {
@@ -86,28 +109,12 @@ function renderSettingsUi() {
   selectLang.value = settings.sourceLang;
   chkMangaAuto.checked = Boolean(settings.mangaAutoTranslate);
   chkImgHover.checked = settings.showImageHoverButton !== false;
-  inputServerUrl.value = settings.serverUrl || DEFAULT_SETTINGS.serverUrl;
+  inputGeminiKey.value = settings.geminiApiKey || "";
   chkAutoDomain.checked = Boolean(
     currentHost && Array.isArray(settings.autoDomains) && settings.autoDomains.includes(currentHost)
   );
+  updateEngineBadge();
   renderGlossary();
-}
-
-function checkServerConnection() {
-  elServerStatus.className = "status-text";
-  elServerStatus.textContent = "Đang kiểm tra...";
-  chrome.runtime.sendMessage(
-    { type: "vl:check-server", serverUrl: settings.serverUrl },
-    (resp) => {
-      if (resp && resp.ok) {
-        elServerStatus.className = "status-text ok";
-        elServerStatus.textContent = resp.hasApiKey ? "Máy chủ sẵn sàng" : "Thiếu khóa API";
-      } else {
-        elServerStatus.className = "status-text err";
-        elServerStatus.textContent = "Chưa bật máy chủ";
-      }
-    }
-  );
 }
 
 function updateStats(status) {
@@ -126,41 +133,42 @@ async function init() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab && tab.id) {
     currentTabId = tab.id;
-    try {
-      const u = new URL(tab.url || "");
-      currentHost = u.hostname;
-      elHost.textContent = currentHost || "Trang cục bộ";
-    } catch {
-      elHost.textContent = "Không hỗ trợ trang hệ thống";
-    }
+    const rawUrl = tab.url || "";
+    canTranslateTab = /^https?:\/\//i.test(rawUrl);
 
-    chrome.tabs.sendMessage(currentTabId, { type: "vl:get-status" }, (resp) => {
-      if (!chrome.runtime.lastError && resp) {
-        updateStats(resp);
+    if (canTranslateTab) {
+      try {
+        const u = new URL(rawUrl);
+        currentHost = u.hostname;
+        elHost.textContent = currentHost || "Trang web";
+      } catch {
+        elHost.textContent = "Trang web";
       }
-    });
+      sendToCurrentTab({ type: "vl:get-status" }, (resp) => {
+        updateStats(resp);
+      });
+    } else {
+      elHost.textContent = "Trang hệ thống trình duyệt";
+      btnTogglePage.disabled = true;
+      btnRetranslate.disabled = true;
+      chkAutoDomain.disabled = true;
+      statsBar.textContent = "Hãy mở một trang web (http/https) để dịch.";
+    }
   }
 
   renderSettingsUi();
-  checkServerConnection();
 }
 
 btnTogglePage.addEventListener("click", () => {
-  if (!currentTabId) return;
-  chrome.tabs.sendMessage(currentTabId, { type: "vl:toggle-page-translate" }, (resp) => {
-    if (!chrome.runtime.lastError && resp) {
-      updateStats(resp);
-    }
+  sendToCurrentTab({ type: "vl:toggle-page-translate" }, (resp) => {
+    updateStats(resp);
   });
 });
 
 btnRetranslate.addEventListener("click", () => {
-  if (!currentTabId) return;
   chrome.runtime.sendMessage({ type: "vl:clear-cache" });
-  chrome.tabs.sendMessage(currentTabId, { type: "vl:retranslate" }, (resp) => {
-    if (!chrome.runtime.lastError && resp) {
-      updateStats(resp);
-    }
+  sendToCurrentTab({ type: "vl:retranslate" }, (resp) => {
+    updateStats(resp);
   });
 });
 
@@ -171,9 +179,9 @@ chkAutoDomain.addEventListener("change", () => {
     if (!list.includes(currentHost)) list.push(currentHost);
     settings.autoDomains = list;
     saveSettingsAndSync();
-    if (currentTabId && !pageActive) {
-      chrome.tabs.sendMessage(currentTabId, { type: "vl:set-page-active", active: true }, (resp) => {
-        if (!chrome.runtime.lastError && resp) updateStats(resp);
+    if (!pageActive) {
+      sendToCurrentTab({ type: "vl:set-page-active", active: true }, (resp) => {
+        updateStats(resp);
       });
     }
   } else {
@@ -223,12 +231,23 @@ btnAddGloss.addEventListener("click", () => {
   saveSettingsAndSync();
 });
 
-btnSaveServer.addEventListener("click", () => {
-  const url = inputServerUrl.value.trim().replace(/\/+$/, "");
-  if (!url) return;
-  settings.serverUrl = url;
+btnSaveKey.addEventListener("click", () => {
+  settings.geminiApiKey = inputGeminiKey.value.trim();
+  chrome.runtime.sendMessage({ type: "vl:clear-cache" });
+  updateEngineBadge();
   saveSettingsAndSync();
-  checkServerConnection();
+  statsBar.textContent = settings.geminiApiKey
+    ? "Đã lưu Gemini Key — sẵn sàng dịch AI & ảnh truyện."
+    : "Đang dùng chế độ dịch nhanh miễn phí (không cần Key).";
+});
+
+btnClearKey.addEventListener("click", () => {
+  inputGeminiKey.value = "";
+  settings.geminiApiKey = "";
+  chrome.runtime.sendMessage({ type: "vl:clear-cache" });
+  updateEngineBadge();
+  saveSettingsAndSync();
+  statsBar.textContent = "Đã xóa Key — chuyển về dịch nhanh miễn phí.";
 });
 
 init();

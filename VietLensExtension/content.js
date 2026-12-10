@@ -18,7 +18,6 @@
   var LATIN_WORD_RE = /[A-Za-z]{2,}/;
 
   var settings = {
-    serverUrl: "http://localhost:3000",
     displayMode: "replace",
     styleProfile: "vietphrase",
     sourceLang: "auto",
@@ -71,10 +70,11 @@
 
   function shouldSkipText(raw) {
     var text = raw.replace(/\s+/g, " ").trim();
-    if (!text || text.length < 2) return true;
+    if (!text) return true;
+    var hasCjk = CJK_RE.test(text);
+    if (!hasCjk && text.length < 2) return true;
     if (/^https?:\/\/\S+$/i.test(text)) return true;
     if (/^[\d\s.,:/\-–—|+()[\]{}%$€£¥#@!?*~•·"'`<>_=\\]+$/.test(text)) return true;
-    var hasCjk = CJK_RE.test(text);
     if (!hasCjk && VIETNAMESE_DIACRITIC_RE.test(text)) return true;
     if (!hasCjk && !LATIN_WORD_RE.test(text)) return true;
     return false;
@@ -238,8 +238,7 @@
         texts: batchTexts,
         styleProfile: settings.styleProfile,
         sourceLang: settings.sourceLang,
-        glossary: settings.glossary,
-        serverUrl: settings.serverUrl
+        glossary: settings.glossary
       },
       function (resp) {
         activeRequests = Math.max(0, activeRequests - 1);
@@ -248,10 +247,11 @@
         }
 
         if (chrome.runtime.lastError || !resp || !resp.ok) {
-          var errMsg = (resp && resp.error) || "Không thể kết nối VietLens để dịch trang.";
+          var errMsg = (resp && resp.error) || "Không thể dịch trang lúc này.";
           showToast(errMsg, 4000);
           batchMap.forEach(function (entries) {
             entries.forEach(function (entry) {
+              entry.queued = false;
               if (entry.parentEl) entry.parentEl.classList.remove("vl-ext-translating");
             });
           });
@@ -363,6 +363,9 @@
 
     if (pageActive) {
       var rect = parentEl.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0 && parentEl.parentElement) {
+        rect = parentEl.parentElement.getBoundingClientRect();
+      }
       if (rect.width > 0 && rect.height > 0 && rect.top < window.innerHeight + 350 && rect.bottom > -250) {
         entry.queued = true;
         enqueueEntry(entry);
@@ -405,6 +408,7 @@
         textObserver.observe(entry.parentEl);
       }
     }
+    return allEntries.length;
   }
 
   function stopPageTranslation() {
@@ -632,7 +636,6 @@
         styleProfile: settings.styleProfile,
         sourceLang: settings.sourceLang,
         glossary: settings.glossary,
-        serverUrl: settings.serverUrl,
         forceRefresh: Boolean(forceRefresh)
       },
       function (resp) {
@@ -763,8 +766,13 @@
         stopPageTranslation();
         showToast("VietLens: Đã tắt dịch trang này", 2000);
       } else {
-        startPageTranslation();
-        showToast("VietLens: Đang dịch tiêu đề & nội dung hiển thị...", 2200);
+        var foundCount = startPageTranslation();
+        showToast(
+          foundCount > 0
+            ? "VietLens: Đang dịch trang..."
+            : "VietLens: Không tìm thấy chữ ngoại ngữ cần dịch trên trang này.",
+          2400
+        );
       }
       sendResponse(getStats());
       return false;

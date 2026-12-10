@@ -248,6 +248,17 @@ body {
   cursor: pointer;
 }
 
+.btn-small.btn-muted {
+  background: #e2e8f0;
+  color: #334155;
+}
+
+.btn-primary:disabled,
+.btn-secondary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .glossary-list {
   margin-top: 8px;
   display: flex;

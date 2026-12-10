@@ -1,13 +1,14 @@
 {
   "manifest_version": 3,
-  "name": "VietLens — Dịch Web & Truyện Tranh (VietPhrase / AI)",
+  "name": "VietLens — Dịch Web & Truyện Tranh",
   "short_name": "VietLens",
-  "version": "1.0.0",
-  "description": "Thay thế Google Dịch tự động cho trang web (tiêu đề truyện, danh sách, giao diện) theo văn phong VietPhrase/tự nhiên và dịch trực tiếp chữ trong ảnh truyện tranh.",
+  "version": "1.1.0",
+  "description": "Tiện ích trình duyệt chạy độc lập: dịch trang web sang tiếng Việt miễn phí không cần server, hỗ trợ từ điển riêng, song ngữ và dịch ảnh truyện tranh (tùy chọn Gemini AI).",
   "permissions": [
     "storage",
     "activeTab",
-    "contextMenus"
+    "contextMenus",
+    "scripting"
   ],
   "host_permissions": [
     "<all_urls>"

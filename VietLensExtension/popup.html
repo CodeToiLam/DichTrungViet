@@ -12,7 +12,7 @@
         <div class="brand">VietLens</div>
         <div id="hostname-label" class="host">Đang đọc trang...</div>
       </div>
-      <div id="server-status" class="status-text">Đang kiểm tra...</div>
+      <div id="engine-status" class="status-text ok">Dịch nhanh (Miễn phí)</div>
     </header>
 
     <main class="main">
@@ -81,7 +81,7 @@
           <span>Hiện nút "Dịch ảnh" khi rê chuột vào ảnh</span>
         </label>
         <div class="micro-note">
-          Hoặc nhấp chuột phải vào bất kỳ ảnh nào → <strong>VietLens: Dịch chữ trong ảnh này</strong>.
+          Hoặc nhấp chuột phải vào ảnh → <strong>VietLens: Dịch chữ trong ảnh này</strong> (cần nhập Gemini Key bên dưới).
         </div>
       </div>
 
@@ -96,15 +96,16 @@
         <div id="glossary-list" class="glossary-list"></div>
       </details>
 
-      <!-- Server URL Config -->
+      <!-- Optional Gemini AI Config -->
       <details class="details-box">
-        <summary>Máy chủ dịch (mặc định localhost:3000)</summary>
+        <summary>Gemini AI (tùy chọn nâng cao &amp; dịch ảnh)</summary>
         <div class="server-row">
-          <input id="input-server-url" type="text" placeholder="http://localhost:3000" />
-          <button id="btn-save-server" type="button" class="btn-small">Lưu</button>
+          <input id="input-gemini-key" type="password" placeholder="Dán Gemini API Key (AIza...)" />
+          <button id="btn-save-key" type="button" class="btn-small">Lưu</button>
+          <button id="btn-clear-key" type="button" class="btn-small btn-muted">Xóa</button>
         </div>
         <div class="micro-note">
-          Chạy <code>Start-VietLens-Web.bat</code> trên máy để dịch tốc độ cao.
+          Để trống vẫn dịch web miễn phí ngay lập tức. Nhập Key (miễn phí tại AI Studio) nếu muốn dịch văn phong VietPhrase AI và dịch chữ trong ảnh truyện.
         </div>
       </details>
 
