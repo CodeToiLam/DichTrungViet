@@ -1,0 +1,26 @@
+# Dependencies & build outputs
+node_modules/
+**/node_modules/
+**/bin/
+**/obj/
+**/dist/
+**/build/
+**/coverage/
+
+# Compiled Windows release bundle & archives
+VietLensOverlay-Windows/
+*.zip
+
+# AI Studio internal artifacts
+.aistudio/
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.vs/
