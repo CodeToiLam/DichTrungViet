@@ -149,14 +149,14 @@ const FOUR_FIXES = [
     icon: Palette,
     title: "Tự khớp màu bóng thoại & auto-fit chữ",
     detail:
-      "Lấy mẫu pixel viền thật ngay trong Service Worker (không dính lỗi CORS): bóng thoại tối tự dùng nền tối chữ trắng, bỏ viền xám thô và chạy vòng lặp co cỡ chữ đảm bảo không cắt cụt dòng."
+      "Lấy mẫu màu nền bóng thoại trực tiếp trên trình duyệt: bóng thoại tối tự dùng nền tối chữ trắng, bỏ viền xám thô và tự co cỡ chữ đảm bảo không cắt cụt dòng."
   },
   {
     num: "04",
     icon: BookOpen,
     title: "Nhớ ngữ cảnh chap & chọn chất lượng AI",
     detail:
-      "Lưu 8 câu thoại gần nhất + tên nhân vật/xưng hô (Lâm Phong — Sư huynh / Tô Thanh — Sư muội) truyền sang trang tiếp theo, kết hợp dịch 2 nhịp và tùy chọn Hydrogen / Flash-Lite / Pro."
+      "Lưu 8 câu thoại gần nhất + tên nhân vật/xưng hô (Lâm Phong — Sư huynh / Tô Thanh — Sư muội) truyền sang trang tiếp theo, kết hợp tùy chọn Flash-Lite hoặc Hydrogen."
   }
 ];
 
@@ -178,7 +178,7 @@ export default function MangaDemoLab() {
       <div className="max-w-6xl mx-auto px-6">
         <div className="max-w-2xl mb-10">
           <p className="text-xs font-medium text-blue-700 mb-2">
-            So sánh trực quan · 4 nâng cấp cốt lõi trong VietLensExtension 2.0
+            So sánh trực quan · 4 nâng cấp cốt lõi trong VietLens 2.0
           </p>
           <h2 className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 text-balance">
             Thấy ngay khác biệt giữa bản cũ và VietLens 2.0

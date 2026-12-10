@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const loaded = require("./manga-utils.js");
+const loaded = require("../../VietLensExtension/manga-utils.js");
 const utils =
   loaded && typeof loaded.computeVerticalTiles === "function"
     ? loaded

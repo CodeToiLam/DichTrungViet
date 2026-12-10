@@ -11,7 +11,7 @@ import {
   timingSafeStringEqual,
   verifyAndBindLicense,
   verifySepayAuthHeader
-} from "./cloudflare-worker/src/license-core";
+} from "../cloudflare-worker/src/license-core";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);

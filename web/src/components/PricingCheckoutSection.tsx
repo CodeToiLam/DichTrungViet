@@ -183,7 +183,7 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
             Chọn gói phù hợp, nhận License Key ngay sau khi quét QR
           </h2>
           <p className="mt-3 text-slate-600 leading-relaxed">
-            Chạy hoàn toàn trên Cloudflare Pages + Workers + D1 miễn phí, không ngủ đông như Render và khóa tối đa 3 thiết bị chống share key.
+            Thanh toán 1 lần duy nhất, nhận mã kích hoạt tự động qua VietQR trong vài giây và dùng trên tối đa 3 thiết bị.
           </p>
         </div>
 
@@ -249,7 +249,7 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
             <div className="lg:col-span-5">
               <h3 className="text-xl font-bold text-slate-900">Tạo mã thanh toán VietQR</h3>
               <p className="mt-1.5 text-sm text-slate-600">
-                Điền email nhận License Key, chọn gói rồi tạo mã QR động chuẩn NAPAS. Khi SePay báo tiền vào, Worker tự sinh key vào Cloudflare D1.
+                Nhập email nhận mã bản quyền, tạo mã QR và quét chuyển khoản — License Key sẽ hiện ngay trên màn hình sau vài giây.
               </p>
 
               <form onSubmit={handleCreateOrder} noValidate className="mt-6 space-y-4">
@@ -300,13 +300,12 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
               {!order ? (
                 <div className="py-10 text-center sm:text-left">
                   <div className="text-sm font-semibold text-slate-900">
-                    Quy trình tự động hóa 100% với SePay + Cloudflare D1
+                    Nhận mã kích hoạt tự động trong 3 bước
                   </div>
                   <ol className="mt-4 space-y-2.5 text-sm text-slate-600 list-decimal list-inside">
-                    <li>Khách bấm tạo đơn → Worker tạo mã nội dung duy nhất dạng <code className="font-mono text-slate-800">VLxxxxxxxx</code>.</li>
-                    <li>Khách quét mã VietQR trên ứng dụng ngân hàng với đúng số tiền &amp; nội dung.</li>
-                    <li>SePay gửi <code className="font-mono text-slate-800">POST /webhook/sepay</code> kèm API Key bảo mật.</li>
-                    <li>Worker sinh License Key vào D1 và màn hình tự hiển thị Key trong 3 giây.</li>
+                    <li>Nhập email của bạn và bấm <strong>Tạo mã VietQR ngay</strong>.</li>
+                    <li>Mở ứng dụng ngân hàng quét mã QR với đúng số tiền &amp; nội dung chuyển khoản.</li>
+                    <li>Chờ khoảng 3–5 giây, License Key sẽ tự động hiển thị ngay tại đây để bạn dán vào tiện ích.</li>
                   </ol>
                 </div>
               ) : issuedKey ? (
@@ -343,7 +342,7 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
                       onClick={() => onSelectLicenseForTest(issuedKey)}
                       className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
                     >
-                      Thử chống share 3 thiết bị với Key này
+                      Kiểm tra trạng thái thiết bị của Key này
                     </button>
                     <button
                       type="button"
@@ -424,7 +423,7 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
                           Mở trang thanh toán PayOS
                         </a>
                       )}
-                      {order.provider !== "payos" && (
+                      {import.meta.env.DEV && order.provider !== "payos" && (
                         <button
                           type="button"
                           onClick={handleSandboxConfirm}

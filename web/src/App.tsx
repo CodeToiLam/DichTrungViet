@@ -37,10 +37,10 @@ export default function App() {
               Bảng giá
             </a>
             <a href="#chong-share" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
-              Chống share
+              Kiểm tra Key
             </a>
             <a href="#cai-dat" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
-              Cài đặt
+              Hướng dẫn
             </a>
           </nav>
 
@@ -62,13 +62,13 @@ export default function App() {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
               <div className="lg:col-span-6 flex flex-col justify-center">
                 <p className="text-xs font-medium text-blue-700 mb-3">
-                  VietLens 2.0 · Chrome / Edge / Cốc Cốc · Cloudflare Workers + D1
+                  VietLens 2.0 · Tiện ích Chrome / Edge / Cốc Cốc
                 </p>
                 <h1 className="text-[clamp(2.25rem,4vw,3.35rem)] font-extrabold tracking-tight text-slate-900 leading-[1.12] text-balance">
-                  Dịch truyện tranh khít bóng thoại, bán License 0đ trên Cloudflare
+                  Đọc truyện tranh &amp; tiểu thuyết raw tiếng Việt mượt như bản dịch
                 </h1>
                 <p className="mt-5 text-base text-slate-600 leading-relaxed max-w-xl">
-                  Giải quyết trọn vẹn 4 lỗi dịch ảnh manhua/webtoon (cắt lát ảnh dài, lọc SFX, tự khớp màu giấy, nhớ ngữ cảnh chap) và tích hợp sẵn hệ thống thanh toán VietQR tự động chống share thiết bị.
+                  Dịch truyện chữ bằng bộ từ điển VietPhrase offline siêu tốc, kết hợp dịch trực tiếp chữ trong ảnh truyện tranh khít bóng thoại, lọc tiếng động và giữ đúng xưng hô cả chap.
                 </p>
 
                 <div className="mt-8 flex flex-wrap items-center gap-4">
@@ -76,14 +76,14 @@ export default function App() {
                     href="#thanh-toan-vietqr"
                     className="inline-flex items-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap"
                   >
-                    <span>Tạo mã VietQR mua gói</span>
+                    <span>Mua gói Pro BYOK — 49.000đ</span>
                     <ArrowRight className="w-4 h-4" aria-hidden="true" />
                   </a>
                   <a
                     href="#demo-4-loi"
                     className="px-4 py-3 text-sm font-semibold text-slate-700 hover:text-slate-900 transition-colors whitespace-nowrap"
                   >
-                    Xem demo 4 lỗi đã sửa
+                    Xem minh họa thực tế
                   </a>
                 </div>
               </div>
@@ -109,21 +109,21 @@ export default function App() {
                 </div>
               </div>
               <div>
+                <div className="font-display text-2xl font-bold tracking-tight text-slate-900 tabular-nums">679.000+ từ</div>
+                <div className="mt-1 text-xs text-slate-600">
+                  Từ điển VietPhrase + Luật Nhân offline sẵn trong tiện ích, dịch web 0ms
+                </div>
+              </div>
+              <div>
                 <div className="font-display text-2xl font-bold tracking-tight text-slate-900 tabular-nums">3 thiết bị</div>
                 <div className="mt-1 text-xs text-slate-600">
-                  Khóa License theo deviceId chống share key · reset tối đa 1 lần / 30 ngày
+                  Kích hoạt tối đa 3 máy cùng lúc · hỗ trợ tự chuyển thiết bị 1 lần / 30 ngày
                 </div>
               </div>
               <div>
-                <div className="font-display text-2xl font-bold tracking-tight text-slate-900 tabular-nums">100.000/ngày</div>
+                <div className="font-display text-2xl font-bold tracking-tight text-slate-900 tabular-nums">1 lần · 49k</div>
                 <div className="mt-1 text-xs text-slate-600">
-                  Hạn mức miễn phí Cloudflare Workers + D1, không ngủ đông như Render
-                </div>
-              </div>
-              <div>
-                <div className="font-display text-2xl font-bold tracking-tight text-slate-900 tabular-nums">0đ API</div>
-                <div className="mt-1 text-xs text-slate-600">
-                  Mô hình Pro BYOK 49k · Khách tự dùng Gemini / OpenRouter / Groq Key
+                  Thanh toán VietQR tự động, dùng vĩnh viễn với Gemini / OpenRouter Key riêng
                 </div>
               </div>
             </div>
@@ -142,10 +142,10 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-5">
             <a href="#demo-4-loi" className="hover:text-slate-900">Demo 4 lỗi</a>
             <a href="#bang-gia" className="hover:text-slate-900">Bảng giá</a>
-            <a href="#chong-share" className="hover:text-slate-900">Chống share</a>
-            <a href="#cai-dat" className="hover:text-slate-900">Cài đặt</a>
+            <a href="#chong-share" className="hover:text-slate-900">Kiểm tra Key</a>
+            <a href="#cai-dat" className="hover:text-slate-900">Hướng dẫn</a>
           </div>
-          <div>© 2026 VietLens · Cloudflare Pages &amp; Workers Ready</div>
+          <div>© 2026 VietLens · Dịch Web &amp; Truyện Tranh</div>
         </div>
       </footer>
     </div>

@@ -6,7 +6,7 @@ import zlib from "node:zlib";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const loaded = require("./vietphrase-engine.js");
+const loaded = require("../../VietLensExtension/vietphrase-engine.js");
 const vpMod =
   loaded && typeof loaded.VietPhraseEngine === "function"
     ? loaded
@@ -15,7 +15,7 @@ const vpMod =
 const { VietPhraseEngine, isChineseText } = vpMod;
 
 function loadRealEngine() {
-  const dictDir = path.resolve("VietLensExtension/dict");
+  const dictDir = path.resolve(import.meta.dirname, "../../VietLensExtension/dict");
   const vpTsv = zlib.gunzipSync(fs.readFileSync(path.join(dictDir, "vietphrase.tsv.gz"))).toString("utf8");
   const lnTsv = zlib.gunzipSync(fs.readFileSync(path.join(dictDir, "luatnhan.tsv.gz"))).toString("utf8");
   const hvTsv = zlib.gunzipSync(fs.readFileSync(path.join(dictDir, "hanviet.tsv.gz"))).toString("utf8");

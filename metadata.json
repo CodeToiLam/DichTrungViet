@@ -1,5 +1,0 @@
-{
-  "name": "VietLens",
-  "description": "Tiện ích trình duyệt dịch web & truyện tranh 2.0 kèm hệ thống thanh toán VietQR và License chống share trên Cloudflare Workers + D1.",
-  "requestFramePermissions": []
-}

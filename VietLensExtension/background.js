@@ -443,44 +443,87 @@ function parseJsonSafe(raw) {
   return JSON.parse(cleaned);
 }
 
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientGeminiError(status, msg) {
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  return /high demand|overloaded|temporarily unavailable|try again later|rate limit/i.test(msg || "");
+}
+
 async function callGeminiJson(apiKey, bodyPayload, aiQuality) {
   const models = getGeminiModelOrder(aiQuality);
   let lastErr = "Lỗi gọi Gemini API.";
-  for (const model of models) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const resp = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(bodyPayload)
-    });
+  let lastTransient = false;
+  const retryDelays = [0, 750, 1600];
 
-    const data = await resp.json().catch(() => ({}));
-    if (resp.ok) {
-      const text =
-        data &&
-        Array.isArray(data.candidates) &&
-        data.candidates[0] &&
-        data.candidates[0].content &&
-        Array.isArray(data.candidates[0].content.parts)
-          ? data.candidates[0].content.parts.map((p) => p.text || "").join("")
-          : "";
-      if (text.trim()) {
-        try {
-          return { data: parseJsonSafe(text), model };
-        } catch {
-          lastErr = "Gemini trả về JSON không hợp lệ.";
-          continue;
+  for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+    if (retryDelays[attempt] > 0) {
+      await sleepMs(retryDelays[attempt]);
+    }
+    let attemptTransient = false;
+
+    for (const model of models) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      let resp;
+      try {
+        resp = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(bodyPayload)
+        });
+      } catch {
+        lastErr = "Mất kết nối mạng khi gọi Gemini API.";
+        attemptTransient = true;
+        continue;
+      }
+
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        const text =
+          data &&
+          Array.isArray(data.candidates) &&
+          data.candidates[0] &&
+          data.candidates[0].content &&
+          Array.isArray(data.candidates[0].content.parts)
+            ? data.candidates[0].content.parts.map((p) => p.text || "").join("")
+            : "";
+        if (text.trim()) {
+          try {
+            return { data: parseJsonSafe(text), model };
+          } catch {
+            lastErr = "Gemini trả về JSON không hợp lệ.";
+            attemptTransient = true;
+            continue;
+          }
         }
+      }
+
+      const msg =
+        (data && data.error && data.error.message) ||
+        `Gemini trả về mã lỗi ${resp.status}`;
+      lastErr = msg;
+
+      if (resp.status === 401 || resp.status === 403 || /API[_ ]?KEY[_ ]?INVALID/i.test(msg)) {
+        throw new Error("Gemini API Key không hợp lệ hoặc đã bị thu hồi.");
+      }
+
+      if (isTransientGeminiError(resp.status, msg)) {
+        attemptTransient = true;
       }
     }
 
-    const msg =
-      (data && data.error && data.error.message) ||
-      `Gemini trả về mã lỗi ${resp.status}`;
-    lastErr = msg;
-    if (resp.status === 401 || resp.status === 403 || /API[_ ]?KEY[_ ]?INVALID/i.test(msg)) {
-      break;
-    }
+    lastTransient = attemptTransient;
+    if (!attemptTransient) break;
+  }
+
+  if (lastTransient && /high demand|overloaded|503|429/i.test(lastErr)) {
+    throw new Error(
+      "Máy chủ Gemini đang quá tải tạm thời (high demand). Hãy bấm 'Dịch lại' sau vài giây hoặc đổi Chất lượng AI trong popup."
+    );
   }
   throw new Error(lastErr);
 }

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Laptop, RotateCcw, ShieldAlert, ShieldCheck } from "lucide-react";
+import { RotateCcw, ShieldAlert, ShieldCheck } from "lucide-react";
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
 
@@ -15,28 +15,30 @@ interface VerifyResult {
   devicesUsed?: number;
   maxDevices?: number;
   devices?: BoundDevice[];
-  dailyQuota?: number;
-  remainingToday?: number | null;
-  resetAvailable?: boolean;
   code?: string;
   error?: string;
 }
-
-const PRESET_DEVICES = [
-  { id: "vl-dev-laptop-01", label: "Thiết bị 1 · Laptop cá nhân" },
-  { id: "vl-dev-homepc-02", label: "Thiết bị 2 · PC ở nhà" },
-  { id: "vl-dev-office-03", label: "Thiết bị 3 · Máy văn phòng" },
-  { id: "vl-dev-stranger-04", label: "Thiết bị 4 · Máy share lậu" }
-];
 
 interface Props {
   externalLicenseKey: string;
 }
 
+function getBrowserDeviceId() {
+  try {
+    const key = "vietlens_web_check_id";
+    let id = window.localStorage.getItem(key);
+    if (!id) {
+      id = `vl-web-${Math.random().toString(36).slice(2, 12)}`;
+      window.localStorage.setItem(key, id);
+    }
+    return id;
+  } catch {
+    return "vl-web-check01";
+  }
+}
+
 export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
-  const [licenseKey, setLicenseKey] = useState("VL-DEMO-2026-BYOK-FREE");
-  const [deviceId, setDeviceId] = useState(PRESET_DEVICES[0].id);
-  const [deviceLabel, setDeviceLabel] = useState(PRESET_DEVICES[0].label);
+  const [licenseKey, setLicenseKey] = useState("");
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<VerifyResult | null>(null);
   const [actionMsg, setActionMsg] = useState("");
@@ -45,13 +47,16 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
     if (externalLicenseKey) {
       setLicenseKey(externalLicenseKey);
       setResult(null);
-      setActionMsg("Đã điền License Key vừa tạo — bấm Kích hoạt để kiểm tra gắn thiết bị.");
+      setActionMsg("Đã điền License Key của bạn — bấm Kiểm tra để xem danh sách thiết bị.");
     }
   }, [externalLicenseKey]);
 
-  async function handleVerify(customId?: string, customLabel?: string, preserveMsg = false) {
-    const targetId = customId ?? deviceId;
-    const targetLabel = customLabel ?? deviceLabel;
+  async function handleVerify(preserveMsg = false) {
+    const trimmed = licenseKey.trim();
+    if (!trimmed) {
+      setActionMsg("Vui lòng nhập License Key cần kiểm tra.");
+      return;
+    }
     setLoading(true);
     if (!preserveMsg) setActionMsg("");
     try {
@@ -59,21 +64,26 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          licenseKey: licenseKey.trim(),
-          deviceId: targetId.trim(),
-          deviceLabel: targetLabel
+          licenseKey: trimmed,
+          deviceId: getBrowserDeviceId(),
+          deviceLabel: "Trình duyệt kiểm tra"
         })
       });
       const data: VerifyResult = await resp.json();
       setResult(data);
     } catch {
-      setResult({ ok: false, error: "Không kết nối được API xác thực License." });
+      setResult({ ok: false, error: "Không kết nối được hệ thống kiểm tra License." });
     } finally {
       setLoading(false);
     }
   }
 
   async function handleResetDevices() {
+    const trimmed = licenseKey.trim();
+    if (!trimmed) {
+      setActionMsg("Vui lòng nhập License Key trước khi reset thiết bị.");
+      return;
+    }
     setLoading(true);
     setActionMsg("");
     try {
@@ -81,9 +91,9 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          licenseKey: licenseKey.trim(),
-          deviceId: deviceId.trim(),
-          deviceLabel
+          licenseKey: trimmed,
+          deviceId: getBrowserDeviceId(),
+          deviceLabel: "Trình duyệt kiểm tra"
         })
       });
       const data = await resp.json();
@@ -91,10 +101,10 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
         setActionMsg(data.error || "Không thể reset thiết bị lúc này.");
         return;
       }
-      setActionMsg(data.message || "Đã reset danh sách thiết bị thành công.");
-      await handleVerify(undefined, undefined, true);
+      setActionMsg(data.message || "Đã xóa các thiết bị cũ thành công.");
+      await handleVerify(true);
     } catch {
-      setActionMsg("Lỗi gọi API reset thiết bị.");
+      setActionMsg("Lỗi kết nối khi reset thiết bị.");
     } finally {
       setLoading(false);
     }
@@ -105,13 +115,13 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
       <div className="max-w-6xl mx-auto px-6">
         <div className="max-w-2xl mb-10">
           <p className="text-xs font-medium text-blue-700 mb-2">
-            Bảo vệ doanh thu · POST /api/verify-license &amp; /api/reset-devices
+            Quản lý bản quyền · Tối đa 3 thiết bị
           </p>
           <h2 className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 text-balance">
-            Chống share License Key bằng định danh thiết bị
+            Kiểm tra License Key &amp; chuyển đổi thiết bị
           </h2>
           <p className="mt-3 text-slate-600 leading-relaxed">
-            Mỗi extension tự sinh một <code className="font-mono text-slate-800">deviceId</code> lưu trong <code className="font-mono text-slate-800">chrome.storage.local</code>. Thử kích hoạt lần lượt 4 thiết bị ngay bên dưới để kiểm chứng giới hạn 3 máy và cơ chế reset 1 lần / 30 ngày.
+            Mỗi License Key dùng được trên tối đa 3 trình duyệt/máy tính. Khi đổi máy mới, bạn có thể tự xóa các thiết bị cũ tại đây (tối đa 1 lần mỗi 30 ngày).
           </p>
         </div>
 
@@ -120,44 +130,16 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
           <div className="lg:col-span-6 space-y-5">
             <div>
               <label htmlFor="verify-key-input" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                License Key cần kiểm tra
+                License Key của bạn
               </label>
               <input
                 id="verify-key-input"
                 type="text"
                 value={licenseKey}
                 onChange={(e) => setLicenseKey(e.target.value)}
-                className="w-full px-3.5 py-2.5 text-sm font-mono bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700"
+                placeholder="VL-XXXX-XXXX-XXXX-XXXX"
+                className="w-full px-3.5 py-2.5 text-sm font-mono bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-700"
               />
-            </div>
-
-            <div>
-              <div className="text-xs font-semibold text-slate-700 mb-2">
-                Chọn nhanh thiết bị giả lập gửi lên Worker
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {PRESET_DEVICES.map((d) => {
-                  const active = deviceId === d.id;
-                  return (
-                    <button
-                      key={d.id}
-                      type="button"
-                      onClick={() => {
-                        setDeviceId(d.id);
-                        setDeviceLabel(d.label);
-                      }}
-                      className={`flex items-center gap-2 px-3 py-2 text-left text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
-                        active
-                          ? "bg-blue-50 border-blue-700 text-blue-900"
-                          : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
-                      }`}
-                    >
-                      <Laptop className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      <span className="truncate">{d.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
@@ -167,7 +149,7 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
                 onClick={() => handleVerify()}
                 className="px-4 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg cursor-pointer"
               >
-                {loading ? "Đang kiểm tra..." : "Gửi POST /api/verify-license"}
+                {loading ? "Đang kiểm tra..." : "Kiểm tra bản quyền"}
               </button>
               <button
                 type="button"
@@ -191,7 +173,7 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
           <div className="lg:col-span-6 rounded-xl bg-slate-50 border border-slate-200 p-6">
             {!result ? (
               <div className="text-sm text-slate-600">
-                Bấm <strong className="text-slate-900">Gửi POST /api/verify-license</strong> để xem phản hồi thực từ API kiểm tra thiết bị. Key demo <code className="font-mono text-slate-800">VL-DEMO-2026-BYOK-FREE</code> đã được nạp sẵn.
+                Nhập License Key và bấm <strong className="text-slate-900">Kiểm tra bản quyền</strong> để xem tình trạng gói và số thiết bị đã kích hoạt.
               </div>
             ) : result.ok ? (
               <div data-testid="verify-result-ok" className="space-y-4">
@@ -211,7 +193,7 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
                       <thead>
                         <tr className="border-b border-slate-200 text-slate-500">
                           <th className="py-2 pr-3 font-medium">Thiết bị đã gắn</th>
-                          <th className="py-2 font-medium">Device ID</th>
+                          <th className="py-2 font-medium">Mã thiết bị</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200/70">
@@ -234,7 +216,7 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
               <div data-testid="verify-result-error" className="space-y-3">
                 <div className="flex items-center gap-2 text-rose-700 font-semibold text-sm">
                   <ShieldAlert className="w-5 h-5 shrink-0" aria-hidden="true" />
-                  <span>Bị từ chối ({result.code || "ERROR"})</span>
+                  <span>Không hợp lệ ({result.code || "ERROR"})</span>
                 </div>
                 <p className="text-sm text-slate-700 leading-relaxed">{result.error}</p>
                 {result.devicesUsed != null && result.maxDevices != null && (
