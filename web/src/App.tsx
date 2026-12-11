@@ -68,7 +68,7 @@ export default function App() {
                   Đọc truyện tranh &amp; tiểu thuyết raw tiếng Việt mượt như bản dịch
                 </h1>
                 <p className="mt-5 text-base text-slate-600 leading-relaxed max-w-xl">
-                  Dịch truyện chữ bằng bộ từ điển VietPhrase offline siêu tốc, kết hợp dịch trực tiếp chữ trong ảnh truyện tranh khít bóng thoại, lọc tiếng động và giữ đúng xưng hô cả chap.
+                  Cơ chế 2 lớp dịch offline-first hỗ trợ đủ 3 ngôn ngữ (Trung chính · Nhật phụ · Anh cơ bản): Lớp 1 dịch thô bằng engine + từ điển tích hợp (miễn phí dịch web &amp; 10 ảnh/ngày), Lớp 2 tinh chỉnh bằng AI trên bản Pro BYOK.
                 </p>
 
                 <div className="mt-8 flex flex-wrap items-center gap-4">
@@ -109,9 +109,9 @@ export default function App() {
                 </div>
               </div>
               <div>
-                <div className="font-display text-2xl font-bold tracking-tight text-slate-900 tabular-nums">679.000+ từ</div>
+                <div className="font-display text-2xl font-bold tracking-tight text-slate-900 tabular-nums">Trung · Nhật · Anh</div>
                 <div className="mt-1 text-xs text-slate-600">
-                  Từ điển VietPhrase + Luật Nhân offline sẵn trong tiện ích, dịch web 0ms
+                  1.15M+ VietPhrase (Trung chính) + Nhật phụ + Anh cơ bản chạy offline 0ms
                 </div>
               </div>
               <div>

@@ -1,14 +1,16 @@
 {
   "manifest_version": 3,
-  "name": "VietLens — Dịch Web & Truyện Tranh",
+  "name": "VietLens — Dịch Web & Truyện Tranh (Trung · Nhật · Anh)",
   "short_name": "VietLens",
-  "version": "2.0.0",
-  "description": "Tiện ích trình duyệt dịch trang web miễn phí & dịch ảnh truyện tranh 2.0 (Pro BYOK 49k trọn đời): cắt lát webtoon dài, lọc SFX, tự khớp màu bóng thoại, nhớ ngữ cảnh chap, chống share 3 thiết bị.",
+  "version": "2.1.0",
+  "description": "Tiện ích dịch 2 lớp offline-first (Trung chính · Nhật phụ · Anh cơ bản) & dịch ảnh truyện tranh 2.0 (Free 10 ảnh/ngày dịch thô offline; Pro BYOK mở khóa Lớp 2 AI).",
   "permissions": [
     "storage",
     "activeTab",
     "contextMenus",
-    "scripting"
+    "scripting",
+    "offscreen",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "<all_urls>"

@@ -3,8 +3,10 @@
 Dự án được chia gọn thành 3 thư mục độc lập:
 
 1. **`VietLensExtension/`** — Tiện ích trình duyệt (Chrome / Edge / Cốc Cốc, Manifest V3):
-   - **Dịch web miễn phí (Offline VietPhrase):** tích hợp sẵn 679k+ từ điển VietPhrase, 7k+ quy tắc Luật Nhân và 10k+ âm Hán-Việt trong `dict/` (`< 1ms`, không phụ thuộc server ngoài).
-   - **Dịch ảnh truyện tranh 2.0 (Pro BYOK):** cắt lát ảnh dài `>1600px` với vùng chồng lấn `140px`, lọc SFX mặc định, tự khớp màu nền bóng thoại, auto-fit chữ không cắt dòng, nhớ ngữ cảnh chap, hỗ trợ Gemini (`Flash-Lite` mặc định / `Hydrogen` cao cấp) hoặc OpenRouter / Groq / DeepSeek.
+   - **3 ngôn ngữ ưu tiên Offline-First:** 1) **Tiếng Trung (chính)** với 1.15M+ VietPhrase, 139k+ Names, 7k+ Luật Nhân, 13.8k+ Hán-Việt + fallback Phồn thể; 2) **Tiếng Nhật (phụ)** với từ điển `javi.tsv.gz`, tách từ `Intl.Segmenter("ja")`, bộ tách chia động/tính từ, Hán-Việt Shinjitai, Katakana & Chrome `Translator`; 3) **Tiếng Anh (cơ bản)** với `envi.tsv.gz`, lemmatizer & Chrome `Translator`.
+   - **Cơ chế 2 lớp dịch:**
+     - **Lớp 1 (Engine nội bộ Offline):** Dịch web không giới hạn & **10 lượt dịch ảnh miễn phí/ngày** (tận dụng Windows Native OCR `win-ocr-host/` + Browser `TextDetector` + nhận diện bóng thoại RGBA, chỉ dùng dịch thô từ engine).
+     - **Lớp 2 (AI Tinh chỉnh — chỉ Pro + có API Key; không có API Key tự Pass):** Không giới hạn dịch ảnh, cắt lát ảnh dài `>1600px` (chồng lấn `140px`), lọc SFX mặc định, tự khớp màu nền bóng thoại chuẩn tương phản WCAG, chống đè bóng thoại, nhớ ngữ cảnh chap, hỗ trợ Gemini (`Flash-Lite` / `Hydrogen`) hoặc OpenRouter / Groq / DeepSeek.
    - **Chống share key:** gắn `deviceId` tối đa 3 thiết bị, hỗ trợ tự reset 1 lần / 30 ngày.
 
 2. **`web/`** — Trang web giới thiệu & thanh toán VietQR tự động (deploy lên **Cloudflare Pages**):

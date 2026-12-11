@@ -82,3 +82,31 @@ test("VietPhraseEngine handles natural pronouns, particle skipping, chapters, an
   assert.match(engine.translate("第十二章", []), /Chương 12/i);
   assert.match(engine.translate("2026年5月1日", []), /1 tháng 5 năm 2026/i);
 });
+
+test("VietPhraseEngine translates phrases without leaking English and applies tu dien.txt Western names", () => {
+  const engine = loadRealEngine();
+
+  const love = engine.translate("我爱你，虽然很晚了，不过第二天再说吧。", []);
+  assert.doesNotMatch(love, /\bi love you\b/i);
+  assert.match(love, /ta yêu ngươi/i);
+  assert.match(love, /mặc dù/i);
+  assert.match(love, /nhưng mà/i);
+  assert.match(love, /ngày hôm sau/i);
+
+  const ui = engine.translate("退出登录并保存设置", []);
+  assert.doesNotMatch(ui, /\blogout\b|\bsave config\b/i);
+  assert.match(ui, /đăng xuất/i);
+  assert.match(ui, /lưu cài đặt/i);
+
+  const names = engine.translate("美杜莎、克苏鲁、奥西里斯和爱丽丝在星巴克", []);
+  assert.match(names, /Medusa/);
+  assert.match(names, /Cthulhu/);
+  assert.match(names, /Osiris/);
+  assert.doesNotMatch(names, /Áo Tây Lý Tư/);
+  assert.match(names, /Alice/);
+  assert.match(names, /Starbucks/);
+
+  const noBraces = engine.translate("我岂不是白当你的师姐了？为我定为第一。", []);
+  assert.doesNotMatch(noBraces, /[{}|]/);
+  assert.doesNotMatch(noBraces, /\(\*/);
+});

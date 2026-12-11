@@ -8,7 +8,9 @@ import {
   processSepayWebhook,
   resetLicenseDevices,
   verifyAndBindLicense,
-  verifySepayAuthHeader
+  verifySepayAuthHeader,
+  verifyVipKeyHash,
+  VIP_KEY_SALT
 } from "./license-core";
 import {
   buildPayosCanonicalData,
@@ -269,4 +271,17 @@ test("PayOS HMAC-SHA256 request signing & webhook verification accept valid payl
     await verifyPayosWebhookSignature({ data: { ...sampleData, amount: 1000 }, signature: webhookSig }, checksumKey),
     false
   );
+});
+
+test("verifyVipKeyHash validates salted SHA-256 VIP hashes and rejects wrong keys", async () => {
+  const syntheticVip = "VL-VIP-TEST-0001-0002-0003-0004";
+  const dig = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`${VIP_KEY_SALT}:${syntheticVip}`)
+  );
+  const hashHex = Array.from(new Uint8Array(dig), (b) => b.toString(16).padStart(2, "0")).join("");
+
+  assert.equal(await verifyVipKeyHash(syntheticVip.toLowerCase(), hashHex), true);
+  assert.equal(await verifyVipKeyHash("VL-WRONG-KEY-1234-5678", hashHex), false);
+  assert.equal(await verifyVipKeyHash(syntheticVip, ""), false);
 });

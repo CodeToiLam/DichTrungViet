@@ -114,6 +114,36 @@ export function getVietnamDateKey(nowMs: number = Date.now()): string {
 /**
  * Constant-time string comparison to avoid timing leaks on webhook secret validation.
  */
+export const VIP_KEY_SALT = "vietlens-owner-v2-9f3a";
+
+export async function verifyVipKeyHash(
+  licenseKey: string,
+  vipHashesCsv?: string,
+  salt: string = VIP_KEY_SALT
+): Promise<boolean> {
+  const csv = String(vipHashesCsv || "").trim();
+  const normalized = String(licenseKey || "").trim().toUpperCase();
+  if (!csv || !normalized || normalized.length < 16) return false;
+
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`${salt}:${normalized}`)
+  );
+  const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+
+  const candidates = csv
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => /^[0-9a-f]{64}$/.test(s));
+
+  for (const expected of candidates) {
+    if (timingSafeStringEqual(hex, expected)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function timingSafeStringEqual(a: string, b: string): boolean {
   const enc = new TextEncoder();
   const ab = enc.encode(a);

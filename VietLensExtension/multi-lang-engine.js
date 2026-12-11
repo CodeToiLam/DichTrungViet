@@ -1,0 +1,1071 @@
+/* VietLens 2.0 — Offline Multi-Language Translation Engine
+ * Priority order:
+ *   1. Chinese (zh) — Primary: Full VietPhrase + Names + LuatNhan + HanViet + T2S
+ *   2. Japanese (ja) — Secondary: JaVi Dict + Deconjugator + Intl.Segmenter + Shinjitai HanViet + Katakana + Grammar Rules
+ *   3. English (en) — Tertiary/Basic: EnVi Dict + Contractions + Lemmatizer + Phrasal/Syntax Rules
+ *
+ * Works 100% offline in Chrome Extension Service Worker and Node.js tests.
+ */
+(function (root, factory) {
+  const exportsObj = factory(root);
+  if (typeof module === "object" && module.exports) {
+    module.exports = exportsObj;
+  }
+  if (root && typeof root === "object") {
+    root.VietLensMultiLang = exportsObj;
+  }
+})(typeof globalThis !== "undefined" ? globalThis : this, function (root) {
+  "use strict";
+
+  const vpMod =
+    (root && root.VietLensVietPhrase) ||
+    (typeof require === "function" ? require("./vietphrase-engine.js") : null);
+
+  if (!vpMod) {
+    throw new Error("VietPhraseEngine must be loaded before multi-lang-engine.js");
+  }
+
+  const { VietPhraseEngine, containsHanzi, isChineseText, isHanziCode, parseChineseNumber, readGzipText } = vpMod;
+
+  const KANA_RE = /[\u3040-\u30ff]/;
+  const HIRAGANA_RE = /[\u3040-\u309f]/;
+  const KATAKANA_RE = /[\u30a0-\u30ff]/;
+  const HANGUL_RE = /[\uac00-\ud7af]/;
+  const LATIN_WORD_RE = /[A-Za-z]{2,}/;
+  const VIETNAMESE_CHAR_RE = /[ăâđêôơưĂÂĐÊÔƠƯàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]/;
+
+  // Japanese Shinjitai -> Traditional/Simplified Hanzi mapping for accurate Hán-Việt fallback
+  const SHINJITAI_MAP = {
+    "戦": "战", "桜": "樱", "壊": "坏", "駅": "驿", "売": "卖", "読": "读",
+    "剣": "剑", "気": "气", "悪": "恶", "黒": "黑", "転": "转", "竜": "龙",
+    "国": "国", "学": "学", "関": "关", "観": "观", "帰": "归", "広": "广",
+    "鉄": "铁", "変": "变", "経": "经", "応": "应", "価": "价", "円": "圆",
+    "図": "图", "声": "声", "静": "静", "続": "续", "対": "对", "伝": "传",
+    "点": "点", "灯": "灯", "当": "当", "闘": "斗", "独": "独", "届": "届",
+    "脳": "脑", "悩": "恼", "廃": "废", "拝": "拜", "麦": "麦", "発": "发",
+    "髪": "发", "抜": "拔", "秘": "秘", "払": "拂", "並": "并", "辺": "边",
+    "宝": "宝", "豊": "丰", "万": "万", "満": "满", "黙": "默", "薬": "药",
+    "訳": "译", "揺": "摇", "様": "样", "来": "来", "頼": "赖", "乱": "乱",
+    "覧": "览", "両": "两", "猟": "猎", "緑": "绿", "隣": "邻", "涙": "泪",
+    "励": "励", "礼": "礼", "霊": "灵", "齢": "龄", "歴": "历", "恋": "恋",
+    "錬": "炼", "炉": "炉", "労": "劳", "楼": "楼", "湾": "湾", "写": "写",
+    "釈": "释", "従": "从", "獣": "兽", "処": "处", "称": "称", "乗": "乘",
+    "剰": "剩", "壌": "壤", "嬢": "娘", "条": "条", "浄": "净", "状": "状",
+    "畳": "叠", "触": "触", "寝": "寝", "尽": "尽", "粋": "粹", "酔": "醉",
+    "随": "随", "髄": "髓", "数": "数", "枢": "枢", "瀬": "濑", "斉": "齐",
+    "窃": "窃", "摂": "摄", "専": "专", "浅": "浅", "潜": "潜", "繊": "纤",
+    "践": "践", "銭": "钱", "禅": "禅", "総": "总", "騒": "骚", "増": "增",
+    "臓": "脏", "蔵": "藏", "属": "属", "堕": "堕", "体": "体", "帯": "带",
+    "滞": "滞", "滝": "泷", "択": "择", "沢": "泽", "単": "单", "担": "担",
+    "胆": "胆", "団": "团", "弾": "弹", "断": "断", "遅": "迟", "昼": "昼",
+    "虫": "虫", "鋳": "铸", "庁": "厅", "聴": "听", "鎮": "镇", "党": "党",
+    "盗": "盗", "顔": "颜", "県": "县", "検": "检", "権": "权", "献": "献",
+    "厳": "严", "号": "号", "済": "济", "歳": "岁", "斎": "斋", "雑": "杂",
+    "参": "参", "惨": "惨", "賛": "赞", "辞": "辞", "実": "实", "画": "画",
+    "会": "会", "楽": "乐", "偽": "伪", "犠": "牺", "旧": "旧", "拠": "据",
+    "挙": "举", "駆": "驱", "医": "医", "塩": "盐", "奥": "奥", "穏": "稳",
+    "圧": "压", "囲": "围", "仏": "佛", "仮": "假", "栄": "荣", "営": "营",
+    "衛": "卫", "絵": "绘", "拡": "扩", "覚": "觉", "歓": "欢", "勧": "劝",
+    "漢": "汉", "陥": "陷", "気": "气", "偽": "伪", "戯": "戏", "義": "义",
+    "芸": "艺", "撃": "击", "欠": "欠", "研": "研", "皇": "皇", "紅": "红",
+    "荒": "荒", "講": "讲", "鉱": "矿", "砕": "碎", "残": "残", "糸": "丝",
+    "歯": "齿", "児": "儿", "湿": "湿", "捨": "舍", "寿": "寿", "渋": "涩",
+    "宿": "宿", "緒": "绪", "証": "证", "奨": "奖", "焼": "烧", "乗": "乘",
+    "譲": "让", "醸": "酿", "嘱": "嘱", "慎": "慎", "真": "真", "図": "图",
+    "粋": "粹", "裾": "裾", "声": "声", "晴": "晴", "精": "精", "聖": "圣",
+    "斉": "齐", "節": "节", "専": "专", "戦": "战", "繊": "纤", "禅": "禅",
+    "双": "双", "壮": "壮", "荘": "庄", "捜": "搜", "挿": "插", "装": "装",
+    "争": "争", "即": "即", "台": "台", "滝": "泷", "択": "择", "沢": "泽",
+    "達": "达", "単": "单", "嘆": "叹", "団": "团", "弾": "弹", "断": "断",
+    "痴": "痴", "遅": "迟", "昼": "昼", "鋳": "铸", "著": "著", "庁": "厅",
+    "聴": "听", "鎮": "镇", "転": "转", "点": "点", "伝": "传", "都": "都",
+    "党": "党", "盗": "盗", "灯": "灯", "当": "当", "闘": "斗", "徳": "德",
+    "独": "独", "読": "读", "届": "届", "難": "难", "弐": "贰", "脳": "脑",
+    "悩": "恼", "覇": "霸", "廃": "废", "拝": "拜", "売": "卖", "梅": "梅",
+    "麦": "麦", "発": "发", "髪": "发", "抜": "拔", "繁": "繁", "晩": "晚",
+    "蛮": "蛮", "秘": "秘", "浜": "滨", "瓶": "瓶", "付": "付", "浮": "浮",
+    "仏": "佛", "払": "拂", "並": "并", "変": "变", "辺": "边", "弁": "辩",
+    "舗": "铺", "歩": "步", "穂": "穗", "宝": "宝", "褒": "褒", "豊": "丰",
+    "没": "没", "翻": "翻", "毎": "每", "万": "万", "満": "满", "黙": "默",
+    "薬": "药", "訳": "译", "予": "予", "余": "余", "与": "与", "揺": "摇",
+    "様": "样", "謡": "谣", "来": "来", "頼": "赖", "乱": "乱", "覧": "览",
+    "略": "略", "竜": "龙", "両": "两", "猟": "猎", "緑": "绿", "隣": "邻",
+    "涙": "泪", "励": "励", "礼": "礼", "霊": "灵", "齢": "龄", "歴": "历",
+    "恋": "恋", "練": "练", "錬": "炼", "炉": "炉", "労": "劳", "楼": "楼",
+    "禄": "禄", "湾": "湾"
+  };
+
+  // Katakana -> Romaji mapping table for readable loanword/SFX fallback
+  const KATAKANA_DIGRAPHS = {
+    "キャ": "kya", "キュ": "kyu", "キョ": "kyo",
+    "シャ": "sha", "シュ": "shu", "ショ": "sho",
+    "チャ": "cha", "チュ": "chu", "チョ": "cho",
+    "ニャ": "nya", "ニュ": "nyu", "ニョ": "nyo",
+    "ヒャ": "hya", "ヒュ": "hyu", "ヒョ": "hyo",
+    "ミャ": "mya", "ミュ": "myu", "ミョ": "myo",
+    "リャ": "rya", "リュ": "ryu", "リョ": "ryo",
+    "ギャ": "gya", "ギュ": "gyu", "ギョ": "gyo",
+    "ジャ": "ja", "ジュ": "ju", "ジョ": "jo",
+    "ビャ": "bya", "ビュ": "byu", "ビョ": "byo",
+    "ピャ": "pya", "ピュ": "pyu", "ピョ": "pyo",
+    "ファ": "fa", "フィ": "fi", "フェ": "fe", "フォ": "fo",
+    "ティ": "ti", "ディ": "di", "デュ": "dyu",
+    "ウィ": "wi", "ウェ": "we", "ウォ": "wo",
+    "ヴァ": "va", "ヴィ": "vi", "ヴ": "vu", "ヴェ": "ve", "ヴォ": "vo",
+    "シェ": "she", "ジェ": "je", "チェ": "che", "ツァ": "tsa"
+  };
+
+  const KATAKANA_MONO = {
+    "ア": "a", "イ": "i", "ウ": "u", "エ": "e", "オ": "o",
+    "ァ": "a", "ィ": "i", "ゥ": "u", "ェ": "e", "ォ": "o",
+    "カ": "ka", "キ": "ki", "ク": "ku", "ケ": "ke", "コ": "ko",
+    "サ": "sa", "シ": "shi", "ス": "su", "セ": "se", "ソ": "so",
+    "タ": "ta", "チ": "chi", "ツ": "tsu", "テ": "te", "ト": "to",
+    "ナ": "na", "ニ": "ni", "ヌ": "nu", "ネ": "ne", "ノ": "no",
+    "ハ": "ha", "ヒ": "hi", "フ": "fu", "ヘ": "he", "ホ": "ho",
+    "マ": "ma", "ミ": "mi", "ム": "mu", "メ": "me", "モ": "mo",
+    "ヤ": "ya", "ユ": "yu", "ヨ": "yo",
+    "ャ": "ya", "ュ": "yu", "ョ": "yo",
+    "ラ": "ra", "リ": "ri", "ル": "ru", "レ": "re", "ロ": "ro",
+    "ワ": "wa", "ヲ": "wo", "ン": "n",
+    "ガ": "ga", "ギ": "gi", "グ": "gu", "ゲ": "ge", "ゴ": "go",
+    "ザ": "za", "ジ": "ji", "ズ": "zu", "ゼ": "ze", "ゾ": "zo",
+    "ダ": "da", "ヂ": "ji", "ヅ": "zu", "デ": "de", "ド": "do",
+    "バ": "ba", "ビ": "bi", "ブ": "bu", "ベ": "be", "ボ": "bo",
+    "パ": "pa", "ピ": "pi", "プ": "pu", "ペ": "pe", "ポ": "po",
+    "・": " "
+  };
+
+  function katakanaToRomaji(str) {
+    let out = "";
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === "ッ" && i + 1 < str.length) {
+        const nextTwo = str.slice(i + 1, i + 3);
+        const nextRom = KATAKANA_DIGRAPHS[nextTwo] || KATAKANA_MONO[str[i + 1]] || "";
+        if (nextRom) {
+          out += nextRom[0];
+          continue;
+        }
+      }
+      if (ch === "ー") {
+        if (out.length > 0 && /[aeiou]/.test(out[out.length - 1])) {
+          out += out[out.length - 1];
+        }
+        continue;
+      }
+      if (i + 1 < str.length) {
+        const pair = str[i] + str[i + 1];
+        if (KATAKANA_DIGRAPHS[pair]) {
+          out += KATAKANA_DIGRAPHS[pair];
+          i++;
+          continue;
+        }
+      }
+      if (KATAKANA_MONO[ch] !== undefined) {
+        out += KATAKANA_MONO[ch];
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Priority language detection:
+   *   1. Chinese (zh) — Hanzi without Kana/Hangul
+   *   2. Japanese (ja) — Contains Hiragana/Katakana
+   *   3. English (en) — Latin words without Vietnamese diacritics
+   */
+  function detectLanguage(text, preferredLang) {
+    const s = String(text || "").trim();
+    if (!s) return "other";
+
+    if (KANA_RE.test(s)) return "ja";
+    if (HANGUL_RE.test(s)) return "other";
+    if (isChineseText(s)) {
+      // If user explicitly forced Japanese on an all-Kanji Japanese title/heading, respect "ja"
+      if (preferredLang === "ja") return "ja";
+      return "zh";
+    }
+    if (LATIN_WORD_RE.test(s) && !VIETNAMESE_CHAR_RE.test(s)) {
+      return "en";
+    }
+    if (preferredLang && preferredLang !== "auto") {
+      return preferredLang;
+    }
+    return "other";
+  }
+
+  // =========================================================================
+  // JAPANESE OFFLINE ENGINE (Priority 2: Secondary Language)
+  // =========================================================================
+
+  const JA_PARTICLES = new Map([
+    ["は", "thì"],
+    ["が", ""],
+    ["を", ""],
+    ["に", "tại"],
+    ["へ", "tới"],
+    ["で", "ở"],
+    ["と", "và"],
+    ["や", "và"],
+    ["も", "cũng"],
+    ["から", "từ"],
+    ["まで", "đến"],
+    ["より", "hơn"],
+    ["の", "của"],
+    ["ね", "nhỉ"],
+    ["よ", "đấy"],
+    ["な", "nhỉ"],
+    ["ぞ", "đấy"],
+    ["ぜ", "nào"],
+    ["わ", "đấy"],
+    ["か", "?"],
+    ["かな", "không biết chừng?"],
+    ["のか", "sao?"],
+    ["けど", "nhưng"],
+    ["けれど", "nhưng"],
+    ["のに", "thế mà"],
+    ["ので", "vì"],
+    ["ため", "để"],
+    ["って", "rằng"],
+    ["だけ", "chỉ"],
+    ["しか", "chỉ"],
+    ["ばかり", "toàn là"],
+    ["ほど", "đến mức"],
+    ["くらい", "khoảng"],
+    ["ぐらい", "khoảng"]
+  ]);
+
+  const JA_PUNCT_MAP = new Map([
+    ["、", ", "], ["。", ". "], ["！", "! "], ["？", "? "],
+    ["「", '"'], ["」", '"'], ["『", '"'], ["』", '"'],
+    ["（", " ("], ["）", ") "], ["【", "["], ["】", "] "],
+    ["…", "..."], ["・", " · "], ["〜", "~"], ["～", "~"]
+  ]);
+
+  const JA_HONORIFIC_SUFFIXES = [
+    ["さん", ""],
+    ["くん", ""],
+    ["君", ""],
+    ["ちゃん", "-chan"],
+    ["さま", "đại nhân"],
+    ["様", "đại nhân"],
+    ["せんせい", "tiên sinh"],
+    ["先生", "tiên sinh"],
+    ["せんぱい", "tiền bối"],
+    ["先輩", "tiền bối"],
+    ["どの", "các hạ"],
+    ["殿", "các hạ"]
+  ];
+
+  // Godan verb stem ending map for deconjugation
+  const GODAN_I_TO_U = {
+    "い": "う", "き": "く", "ぎ": "ぐ", "し": "す",
+    "ち": "つ", "に": "ぬ", "び": "ぶ", "み": "む", "り": "る"
+  };
+  const GODAN_A_TO_U = {
+    "わ": "う", "か": "く", "が": "ぐ", "さ": "す",
+    "た": "つ", "な": "ぬ", "ば": "ぶ", "ま": "む", "ら": "る"
+  };
+  const GODAN_E_TO_U = {
+    "え": "う", "け": "く", "げ": "ぐ", "せ": "す",
+    "て": "つ", "ね": "ぬ", "べ": "ぶ", "め": "む", "れ": "る"
+  };
+
+  class JapaneseOfflineEngine {
+    constructor(vpEngine) {
+      this._vpEngine = vpEngine;
+      this._dict = new Map();
+      this._maxLen = 1;
+      this._loaded = false;
+      this._segmenter =
+        typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+          ? new Intl.Segmenter("ja", { granularity: "word" })
+          : null;
+    }
+
+    get stats() {
+      return { loaded: this._loaded, count: this._dict.size };
+    }
+
+    loadFromText(tsvText) {
+      this._dict.clear();
+      this._maxLen = 1;
+      if (!tsvText) return;
+      const lines = tsvText.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const tab = line.indexOf("\t");
+        if (tab <= 0) continue;
+        const k = line.slice(0, tab).trim();
+        const v = line.slice(tab + 1).trim();
+        if (!k || !v) continue;
+        if (!this._dict.has(k)) {
+          this._dict.set(k, v);
+          if (k.length > this._maxLen) this._maxLen = k.length;
+        }
+      }
+      this._loaded = this._dict.size > 0;
+    }
+
+    _lookupDict(term, glossMap) {
+      if (!term) return null;
+      if (glossMap && glossMap.has(term)) return glossMap.get(term);
+      if (this._dict.has(term)) return this._dict.get(term);
+      return null;
+    }
+
+    _kanjiCompoundToHanViet(str) {
+      if (!str || !containsHanzi(str)) return null;
+      // First check if Chinese VietPhrase knows the compound (via Shinjitai normalization)
+      let mapped = "";
+      for (let i = 0; i < str.length; i++) {
+        mapped += SHINJITAI_MAP[str[i]] || str[i];
+      }
+      if (this._vpEngine && this._vpEngine._loaded) {
+        if (this._vpEngine._names.has(mapped)) return this._vpEngine._names.get(mapped);
+        if (this._vpEngine._vietPhrase.has(mapped)) return this._vpEngine._vietPhrase.get(mapped);
+      }
+
+      const hvParts = [];
+      for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        const norm = SHINJITAI_MAP[ch] || ch;
+        const hv =
+          (this._vpEngine &&
+            (this._vpEngine.getHanVietChar(ch) || this._vpEngine.getHanVietChar(norm))) ||
+          null;
+        if (hv) {
+          hvParts.push(hv);
+        } else if (isHanziCode(ch.charCodeAt(0))) {
+          return null;
+        } else {
+          hvParts.push(ch);
+        }
+      }
+      return hvParts.length > 0 ? hvParts.join(" ") : null;
+    }
+
+    _deconjugateAndLookup(word, glossMap) {
+      const direct = this._lookupDict(word, glossMap);
+      if (direct) return { meaning: direct, prefix: "", suffix: "" };
+
+      // Suffix transformation rules: [regex, replacementSuffixes, prefixHint, suffixHint]
+      const rules = [
+        [/ませんでした$/, ["", "る"], "đã không ", ""],
+        [/ました$/, ["", "る"], "đã ", ""],
+        [/ません$/, ["", "る"], "không ", ""],
+        [/ます$/, ["", "る"], "", ""],
+        [/たくない$/, ["", "る"], "không muốn ", ""],
+        [/たい$/, ["", "る"], "muốn ", ""],
+        [/てしまう$/, ["", "る"], "", " mất"],
+        [/てしまった$/, ["", "る"], "đã ", " mất rồi"],
+        [/ちゃう$/, ["", "る"], "", " mất"],
+        [/ちゃった$/, ["", "る"], "đã ", " mất rồi"],
+        [/ている$/, ["", "る"], "đang ", ""],
+        [/てる$/, ["", "る"], "đang ", ""],
+        [/ていた$/, ["", "る"], "đã đang ", ""],
+        [/てた$/, ["", "る"], "đã đang ", ""],
+        [/て$/, ["", "る"], "", ""],
+        [/で$/, ["", "る"], "", ""],
+        [/なかった$/, ["", "る"], "đã không ", ""],
+        [/ない$/, ["", "る"], "không ", ""],
+        [/た$/, ["", "る"], "đã ", ""],
+        [/だ$/, ["", "る"], "đã ", ""],
+        [/られる$/, ["", "る"], "có thể ", ""],
+        [/れる$/, ["", "る"], "bị ", ""],
+        [/くない$/, ["い"], "không ", ""],
+        [/かった$/, ["い"], "đã ", ""],
+        [/く$/, ["い"], "", ""]
+      ];
+
+      for (let r = 0; r < rules.length; r++) {
+        const [re, replacements, prefixHint, suffixHint] = rules[r];
+        if (!re.test(word)) continue;
+        const stem = word.replace(re, "");
+        if (!stem) continue;
+
+        // Try direct stem + replacements
+        for (const rep of replacements) {
+          const cand = stem + rep;
+          const hit = this._lookupDict(cand, glossMap);
+          if (hit) return { meaning: hit, prefix: prefixHint, suffix: suffixHint };
+        }
+
+        // Try Godan stem mappings (e.g. 書き -> 書く, 書か -> 書く, 書け -> 書く)
+        const last = stem[stem.length - 1];
+        const baseHead = stem.slice(0, -1);
+        for (const table of [GODAN_I_TO_U, GODAN_A_TO_U, GODAN_E_TO_U]) {
+          if (table[last]) {
+            const cand = baseHead + table[last];
+            const hit = this._lookupDict(cand, glossMap);
+            if (hit) return { meaning: hit, prefix: prefixHint, suffix: suffixHint };
+          }
+        }
+
+        // Handle -tte / -tta / -nde / -nda / -ite / -ita stems
+        if (/て$|た$/.test(word)) {
+          for (const ending of ["う", "つ", "る", "く", "す"]) {
+            const cand = stem + ending;
+            const hit = this._lookupDict(cand, glossMap);
+            if (hit) return { meaning: hit, prefix: prefixHint, suffix: suffixHint };
+          }
+        }
+        if (/んで$|んだ$/.test(word)) {
+          for (const ending of ["む", "ぶ", "ぬ"]) {
+            const cand = stem + ending;
+            const hit = this._lookupDict(cand, glossMap);
+            if (hit) return { meaning: hit, prefix: prefixHint, suffix: suffixHint };
+          }
+        }
+      }
+
+      // Check honorific suffixes attached to Kanji/Kana names (e.g. 田中さん, 佐藤先生)
+      for (const [suf, sufVi] of JA_HONORIFIC_SUFFIXES) {
+        if (word.length > suf.length && word.endsWith(suf)) {
+          const base = word.slice(0, -suf.length);
+          const baseTr =
+            this._lookupDict(base, glossMap) ||
+            this._kanjiCompoundToHanViet(base) ||
+            (KATAKANA_RE.test(base) ? katakanaToRomaji(base) : base);
+          return { meaning: sufVi ? `${sufVi} ${baseTr}` : baseTr, prefix: "", suffix: "" };
+        }
+      }
+
+      return null;
+    }
+
+    _preprocessPatterns(line) {
+      let s = line;
+      s = s.replace(/第([0-9一二三四五六七八九十百千万〇零]{1,10})(話|章|巻|回)/g, (_m, nRaw, unit) => {
+        const n = parseChineseNumber(nRaw) || nRaw;
+        const label = unit === "章" ? "Chương" : unit === "巻" ? "Tập" : unit === "回" ? "Hồi" : "Chap";
+        return `\u0001${label} ${n}:\u0002`;
+      });
+      s = s.replace(/([0-9]{4})年([0-9]{1,2})月([0-9]{1,2})日/g, "\u0001ngày $3 tháng $2 năm $1\u0002");
+      s = s.replace(/([0-9]{1,3})歳/g, "\u0001$1 tuổi\u0002");
+      // Common Japanese multi-word grammar endings
+      s = s.replace(/ことができる/g, " \u0001có thể\u0002 ");
+      s = s.replace(/かもしれない/g, " \u0001có lẽ\u0002 ");
+      s = s.replace(/なければならない|なきゃ/g, " \u0001phải\u0002 ");
+      s = s.replace(/じゃないか|ではないか/g, " \u0001chẳng phải sao?\u0002");
+      s = s.replace(/じゃない|ではない/g, " \u0001không phải\u0002 ");
+      s = s.replace(/ですか/g, "\u0001phải không?\u0002");
+      s = s.replace(/ですね/g, "\u0001nhỉ\u0002");
+      s = s.replace(/ですよ/g, "\u0001đấy\u0002");
+      s = s.replace(/です/g, "");
+      return s;
+    }
+
+    _tokenizeJapanese(text, glossMap) {
+      const tokens = [];
+      // First split around \u0001...\u0002 markers
+      let i = 0;
+      while (i < text.length) {
+        if (text[i] === "\u0001") {
+          const end = text.indexOf("\u0002", i + 1);
+          if (end > i) {
+            tokens.push({ raw: text.slice(i + 1, end), preTranslated: true });
+            i = end + 1;
+            continue;
+          }
+        }
+        const nextMarker = text.indexOf("\u0001", i);
+        const chunk = nextMarker >= 0 ? text.slice(i, nextMarker) : text.slice(i);
+        i = nextMarker >= 0 ? nextMarker : text.length;
+
+        // Greedy longest dictionary match first, using Intl.Segmenter boundaries for unknown runs
+        let pos = 0;
+        while (pos < chunk.length) {
+          const ch = chunk[pos];
+          if (JA_PUNCT_MAP.has(ch) || /\s/.test(ch)) {
+            tokens.push({ raw: ch, isPunct: JA_PUNCT_MAP.has(ch), isSpace: /\s/.test(ch) });
+            pos++;
+            continue;
+          }
+
+          let matchedLen = 0;
+          const maxProbe = Math.min(this._maxLen + 6, chunk.length - pos);
+          for (let len = maxProbe; len >= 2; len--) {
+            const sub = chunk.slice(pos, pos + len);
+            if (this._lookupDict(sub, glossMap)) {
+              matchedLen = len;
+              break;
+            }
+          }
+          if (matchedLen > 0) {
+            tokens.push({ raw: chunk.slice(pos, pos + matchedLen) });
+            pos += matchedLen;
+            continue;
+          }
+
+          // Probe conjugated verb / adjective / honorific spans before Intl.Segmenter splits suffixes
+          let runEnd = pos + 1;
+          while (runEnd < chunk.length && !JA_PUNCT_MAP.has(chunk[runEnd]) && !/\s/.test(chunk[runEnd])) {
+            runEnd++;
+          }
+          const run = chunk.slice(pos, runEnd);
+          let deconjMatched = "";
+          const maxDeconj = Math.min(14, run.length);
+          for (let len = maxDeconj; len >= 2; len--) {
+            const sub = run.slice(0, len);
+            if (this._deconjugateAndLookup(sub, glossMap)) {
+              deconjMatched = sub;
+              break;
+            }
+          }
+          if (deconjMatched) {
+            tokens.push({ raw: deconjMatched });
+            pos += deconjMatched.length;
+            continue;
+          }
+
+          // Advance by a single Intl.Segmenter word so greedy lookup runs again on the next position
+          if (this._segmenter) {
+            const iter = this._segmenter.segment(run)[Symbol.iterator]();
+            const first = iter.next();
+            const segStr = first && !first.done && first.value && first.value.segment ? first.value.segment : run[0];
+            tokens.push({ raw: segStr });
+            pos += segStr.length;
+          } else {
+            tokens.push({ raw: run[0] });
+            pos += 1;
+          }
+        }
+      }
+      return tokens;
+    }
+
+    _translateLine(line, glossMap) {
+      const pre = this._preprocessPatterns(line);
+      const rawTokens = this._tokenizeJapanese(pre, glossMap);
+
+      // Translate each token
+      const items = [];
+      for (let i = 0; i < rawTokens.length; i++) {
+        const tok = rawTokens[i];
+        if (tok.preTranslated) {
+          items.push({ kind: "word", text: tok.raw });
+          continue;
+        }
+        if (tok.isSpace) {
+          items.push({ kind: "space", text: " " });
+          continue;
+        }
+        if (tok.isPunct) {
+          items.push({ kind: "punct", text: JA_PUNCT_MAP.get(tok.raw) });
+          continue;
+        }
+
+        const raw = tok.raw;
+        if (raw === "の") {
+          items.push({ kind: "no", text: "của" });
+          continue;
+        }
+        if (JA_PARTICLES.has(raw)) {
+          const p = JA_PARTICLES.get(raw);
+          if (p) items.push({ kind: "particle", text: p });
+          continue;
+        }
+
+        const deconj = this._deconjugateAndLookup(raw, glossMap);
+        if (deconj) {
+          const combined = `${deconj.prefix}${deconj.meaning}${deconj.suffix}`.trim();
+          if (combined) items.push({ kind: "word", text: combined });
+          continue;
+        }
+
+        // Kanji compound fallback -> Hán-Việt
+        if (containsHanzi(raw) && !HIRAGANA_RE.test(raw) && !KATAKANA_RE.test(raw)) {
+          const hv = this._kanjiCompoundToHanViet(raw);
+          items.push({ kind: "word", text: hv || raw });
+          continue;
+        }
+
+        // Katakana loanword/SFX fallback -> Romaji
+        if (KATAKANA_RE.test(raw) && !containsHanzi(raw) && !HIRAGANA_RE.test(raw)) {
+          items.push({ kind: "word", text: katakanaToRomaji(raw) });
+          continue;
+        }
+
+        // Mixed Kanji+Okurigana fallback: translate Kanji prefix via Hán-Việt and keep clean
+        if (containsHanzi(raw)) {
+          let buf = "";
+          for (let c = 0; c < raw.length; c++) {
+            const ch = raw[c];
+            if (isHanziCode(ch.charCodeAt(0))) {
+              const hv = this._kanjiCompoundToHanViet(ch);
+              buf += (hv ? hv + " " : ch);
+            } else if (KATAKANA_RE.test(ch)) {
+              buf += katakanaToRomaji(ch);
+            }
+          }
+          items.push({ kind: "word", text: buf.trim() || raw });
+          continue;
+        }
+
+        items.push({ kind: "word", text: raw });
+      }
+
+      // Light syntactic swap for "A の B" -> "B của A" when A and B are adjacent words
+      const reordered = [];
+      for (let i = 0; i < items.length; i++) {
+        if (
+          i + 2 < items.length &&
+          items[i].kind === "word" &&
+          items[i + 1].kind === "no" &&
+          items[i + 2].kind === "word"
+        ) {
+          reordered.push({ kind: "word", text: `${items[i + 2].text} của ${items[i].text}` });
+          i += 2;
+        } else {
+          reordered.push(items[i]);
+        }
+      }
+
+      let out = "";
+      for (let i = 0; i < reordered.length; i++) {
+        const it = reordered[i];
+        if (!it.text) continue;
+        if (it.kind === "punct") {
+          out = out.replace(/\s+$/, "") + it.text;
+        } else if (it.kind === "space") {
+          if (out && !out.endsWith(" ")) out += " ";
+        } else {
+          if (out && !out.endsWith(" ") && !out.endsWith('"') && !out.endsWith("(") && !out.endsWith("[")) {
+            out += " ";
+          }
+          out += it.text;
+        }
+      }
+
+      out = out
+        .replace(/\s{2,}/g, " ")
+        .replace(/\s+([,.!?;:])/g, "$1")
+        .trim();
+      if (out.length > 0 && /\p{L}/u.test(out[0])) {
+        out = out[0].toUpperCase() + out.slice(1);
+      }
+      return out || line;
+    }
+
+    translate(text, glossary) {
+      const s = String(text || "");
+      if (!s.trim()) return "";
+      const glossMap = new Map();
+      if (Array.isArray(glossary)) {
+        for (const g of glossary) {
+          if (g && g.source && g.target) {
+            glossMap.set(String(g.source).trim(), String(g.target).trim());
+          }
+        }
+      }
+      const lines = s.replace(/\r\n/g, "\n").split("\n");
+      return lines
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => this._translateLine(l, glossMap))
+        .join("\n");
+    }
+  }
+
+  // =========================================================================
+  // ENGLISH OFFLINE ENGINE (Priority 3: Basic Offline Engine)
+  // =========================================================================
+
+  const EN_CONTRACTIONS = [
+    [/\bwhat's\b/gi, "what is"],
+    [/\bthat's\b/gi, "that is"],
+    [/\bthere's\b/gi, "there is"],
+    [/\bwho's\b/gi, "who is"],
+    [/\bit's\b/gi, "it is"],
+    [/\bhe's\b/gi, "he is"],
+    [/\bshe's\b/gi, "she is"],
+    [/\bi'm\b/gi, "i am"],
+    [/\byou're\b/gi, "you are"],
+    [/\bwe're\b/gi, "we are"],
+    [/\bthey're\b/gi, "they are"],
+    [/\bi've\b/gi, "i have"],
+    [/\byou've\b/gi, "you have"],
+    [/\bwe've\b/gi, "we have"],
+    [/\bthey've\b/gi, "they have"],
+    [/\bi'll\b/gi, "i will"],
+    [/\byou'll\b/gi, "you will"],
+    [/\bwe'll\b/gi, "we will"],
+    [/\bthey'll\b/gi, "they will"],
+    [/\bhe'll\b/gi, "he will"],
+    [/\bshe'll\b/gi, "she will"],
+    [/\bit'll\b/gi, "it will"],
+    [/\bdon't\b/gi, "do not"],
+    [/\bdoesn't\b/gi, "does not"],
+    [/\bdidn't\b/gi, "did not"],
+    [/\bwon't\b/gi, "will not"],
+    [/\bcan't\b/gi, "cannot"],
+    [/\bcouldn't\b/gi, "could not"],
+    [/\bshouldn't\b/gi, "should not"],
+    [/\bwouldn't\b/gi, "would not"],
+    [/\bisn't\b/gi, "is not"],
+    [/\baren't\b/gi, "are not"],
+    [/\bwasn't\b/gi, "was not"],
+    [/\bweren't\b/gi, "were not"],
+    [/\bhaven't\b/gi, "have not"],
+    [/\bhasn't\b/gi, "has not"],
+    [/\blet's\b/gi, "let us"]
+  ];
+
+  const EN_ADJECTIVE_HINTS = new Set([
+    "new", "old", "young", "big", "large", "small", "little", "long", "short",
+    "high", "low", "strong", "weak", "fast", "quick", "slow", "hard", "easy",
+    "good", "bad", "great", "best", "better", "dark", "light", "bright",
+    "black", "white", "red", "blue", "green", "gold", "secret", "ancient",
+    "final", "next", "previous", "first", "last", "dangerous", "safe", "strange",
+    "weird", "powerful", "special", "true", "real", "fake", "free", "daily"
+  ]);
+
+  const EN_NOUN_HINTS = new Set([
+    "world", "time", "day", "night", "person", "people", "man", "woman", "boy", "girl",
+    "friend", "family", "king", "queen", "princess", "prince", "hero", "villain",
+    "enemy", "ally", "monster", "demon", "dragon", "knight", "mage", "sword", "blade",
+    "shield", "magic", "power", "energy", "skill", "level", "status", "system",
+    "quest", "mission", "dungeon", "guild", "boss", "item", "story", "chapter", "page",
+    "book", "novel", "comic", "manga", "city", "town", "village", "castle", "forest",
+    "mountain", "way", "road", "secret", "plan", "problem", "question", "answer",
+    "game", "user", "account", "file", "server", "browser", "window", "screen"
+  ]);
+
+  class EnglishOfflineEngine {
+    constructor() {
+      this._dict = new Map();
+      this._maxPhraseWords = 1;
+      this._loaded = false;
+    }
+
+    get stats() {
+      return { loaded: this._loaded, count: this._dict.size };
+    }
+
+    loadFromText(tsvText) {
+      this._dict.clear();
+      this._maxPhraseWords = 1;
+      if (!tsvText) return;
+      const lines = tsvText.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const tab = line.indexOf("\t");
+        if (tab <= 0) continue;
+        const k = line.slice(0, tab).trim().toLowerCase();
+        const v = line.slice(tab + 1).trim();
+        if (!k) continue;
+        if (!this._dict.has(k)) {
+          this._dict.set(k, v);
+          const wc = k.split(/\s+/).length;
+          if (wc > this._maxPhraseWords) this._maxPhraseWords = wc;
+        }
+      }
+      this._loaded = this._dict.size > 0;
+    }
+
+    _lookupWord(lower, glossLowerMap) {
+      if (glossLowerMap && glossLowerMap.has(lower)) return { val: glossLowerMap.get(lower), isAdj: false, isNoun: false };
+      if (this._dict.has(lower)) {
+        return {
+          val: this._dict.get(lower),
+          isAdj: EN_ADJECTIVE_HINTS.has(lower),
+          isNoun: EN_NOUN_HINTS.has(lower)
+        };
+      }
+      if (lower === "cannot") return { val: "không thể", isAdj: false, isNoun: false };
+
+      // Morphological lemmatization / suffix stripping
+      const tries = [];
+      if (lower.endsWith("ies") && lower.length > 4) tries.push([lower.slice(0, -3) + "y", "", ""]);
+      if (lower.endsWith("es") && lower.length > 3) tries.push([lower.slice(0, -2), "", ""]);
+      if (lower.endsWith("s") && lower.length > 3 && !lower.endsWith("ss")) tries.push([lower.slice(0, -1), "", ""]);
+      if (lower.endsWith("ied") && lower.length > 4) tries.push([lower.slice(0, -3) + "y", "đã ", ""]);
+      if (lower.endsWith("ed") && lower.length > 4) {
+        tries.push([lower.slice(0, -2), "đã ", ""]);
+        tries.push([lower.slice(0, -1), "đã ", ""]);
+      }
+      if (lower.endsWith("ing") && lower.length > 5) {
+        tries.push([lower.slice(0, -3), "đang ", ""]);
+        tries.push([lower.slice(0, -3) + "e", "đang ", ""]);
+      }
+      if (lower.endsWith("ly") && lower.length > 4) {
+        tries.push([lower.slice(0, -2), "", ""]);
+      }
+      if (lower.endsWith("er") && lower.length > 4) {
+        tries.push([lower.slice(0, -2), "", " hơn"]);
+        tries.push([lower.slice(0, -1), "", " hơn"]);
+      }
+      if (lower.endsWith("est") && lower.length > 5) {
+        tries.push([lower.slice(0, -3), "", " nhất"]);
+        tries.push([lower.slice(0, -2), "", " nhất"]);
+      }
+      if (lower.startsWith("un") && lower.length > 5) {
+        tries.push([lower.slice(2), "không ", ""]);
+      }
+
+      for (const [stem, pref, suf] of tries) {
+        if (this._dict.has(stem)) {
+          const base = this._dict.get(stem);
+          if (base) return { val: `${pref}${base}${suf}`.trim(), isAdj: EN_ADJECTIVE_HINTS.has(stem), isNoun: EN_NOUN_HINTS.has(stem) };
+        }
+      }
+      return null;
+    }
+
+    _translateLine(line, glossLowerMap) {
+      let s = line;
+      for (const [re, rep] of EN_CONTRACTIONS) {
+        s = s.replace(re, rep);
+      }
+      // Basic English clause helpers
+      s = s.replace(/\bthere (?:is|are)\b/gi, "there_is_token");
+      s = s.replace(/\b(?:do|does) not\b/gi, "do_not_token");
+      s = s.replace(/\bdid not\b/gi, "did_not_token");
+      s = s.replace(/\b(?:is|am|are) not\b/gi, "is_not_token");
+
+      const rawTokens = s.match(/[A-Za-z0-9_']+|[.,!?;:"'()[\]-]+|\s+/g) || [s];
+      const wordPositions = [];
+      for (let i = 0; i < rawTokens.length; i++) {
+        if (/^[A-Za-z0-9_']+$/.test(rawTokens[i])) {
+          wordPositions.push(i);
+        }
+      }
+
+      // Token-stream phrase + word matching
+      const rendered = [];
+      let wp = 0;
+      let tokIdx = 0;
+      while (tokIdx < rawTokens.length) {
+        if (wp < wordPositions.length && wordPositions[wp] === tokIdx) {
+          // Try multi-word phrase up to maxPhraseWords
+          let matchedWords = 0;
+          let matchedVal = null;
+          let matchedIsAdj = false;
+          let matchedIsNoun = false;
+
+          const maxLook = Math.min(this._maxPhraseWords, wordPositions.length - wp);
+          for (let wCount = maxLook; wCount >= 2; wCount--) {
+            const phraseWords = [];
+            let contiguous = true;
+            for (let k = 0; k < wCount; k++) {
+              const curIdx = wordPositions[wp + k];
+              if (k > 0) {
+                const between = rawTokens.slice(wordPositions[wp + k - 1] + 1, curIdx).join("");
+                if (/[^\s]/.test(between)) {
+                  contiguous = false;
+                  break;
+                }
+              }
+              phraseWords.push(rawTokens[curIdx].toLowerCase());
+            }
+            if (!contiguous) continue;
+            const phrase = phraseWords.join(" ");
+            if (glossLowerMap && glossLowerMap.has(phrase)) {
+              matchedWords = wCount;
+              matchedVal = glossLowerMap.get(phrase);
+              break;
+            }
+            if (this._dict.has(phrase)) {
+              matchedWords = wCount;
+              matchedVal = this._dict.get(phrase);
+              break;
+            }
+          }
+
+          if (matchedWords >= 2) {
+            if (matchedVal) rendered.push({ kind: "word", text: matchedVal, isAdj: false, isNoun: false });
+            const endTok = wordPositions[wp + matchedWords - 1];
+            wp += matchedWords;
+            tokIdx = endTok + 1;
+            continue;
+          }
+
+          const origWord = rawTokens[tokIdx];
+          const lower = origWord.toLowerCase();
+          if (lower === "there_is_token") {
+            rendered.push({ kind: "word", text: "có" });
+          } else if (lower === "do_not_token" || lower === "is_not_token") {
+            rendered.push({ kind: "word", text: "không" });
+          } else if (lower === "did_not_token") {
+            rendered.push({ kind: "word", text: "đã không" });
+          } else {
+            const hit = this._lookupWord(lower, glossLowerMap);
+            if (hit) {
+              if (hit.val) {
+                rendered.push({ kind: "word", text: hit.val, isAdj: hit.isAdj, isNoun: hit.isNoun });
+              }
+            } else {
+              rendered.push({ kind: "word", text: origWord, isAdj: false, isNoun: false });
+            }
+          }
+          wp++;
+          tokIdx++;
+          continue;
+        }
+
+        const raw = rawTokens[tokIdx];
+        if (/^\s+$/.test(raw)) {
+          rendered.push({ kind: "space", text: " " });
+        } else {
+          rendered.push({ kind: "punct", text: raw });
+        }
+        tokIdx++;
+      }
+
+      // Swap simple "[Adj] [Noun]" pairs (ignoring intermediate spaces) -> "[Noun] [Adj]"
+      for (let i = 0; i < rendered.length; i++) {
+        if (rendered[i].kind === "word" && rendered[i].isAdj) {
+          let nextWordIdx = i + 1;
+          while (nextWordIdx < rendered.length && rendered[nextWordIdx].kind === "space") {
+            nextWordIdx++;
+          }
+          if (
+            nextWordIdx < rendered.length &&
+            rendered[nextWordIdx].kind === "word" &&
+            rendered[nextWordIdx].isNoun
+          ) {
+            const tmp = rendered[i];
+            rendered[i] = rendered[nextWordIdx];
+            rendered[nextWordIdx] = tmp;
+            i = nextWordIdx;
+          }
+        }
+      }
+
+      let out = "";
+      for (let i = 0; i < rendered.length; i++) {
+        const it = rendered[i];
+        if (it.kind === "space") {
+          if (out && !out.endsWith(" ")) out += " ";
+        } else if (it.kind === "punct") {
+          if (/^[.,!?;:\])]$/.test(it.text)) {
+            out = out.replace(/\s+$/, "");
+          }
+          out += it.text;
+        } else {
+          if (out && !out.endsWith(" ") && !out.endsWith('"') && !out.endsWith("(") && !out.endsWith("[")) {
+            out += " ";
+          }
+          out += it.text;
+        }
+      }
+
+      out = out.replace(/\s{2,}/g, " ").replace(/\s+([.,!?;:])/g, "$1").trim();
+      if (out.length > 0 && /\p{L}/u.test(out[0])) {
+        out = out[0].toUpperCase() + out.slice(1);
+      }
+      return out || line;
+    }
+
+    translate(text, glossary) {
+      const s = String(text || "");
+      if (!s.trim()) return "";
+      const glossLower = new Map();
+      if (Array.isArray(glossary)) {
+        for (const g of glossary) {
+          if (g && g.source && g.target) {
+            glossLower.set(String(g.source).trim().toLowerCase(), String(g.target).trim());
+          }
+        }
+      }
+      const lines = s.replace(/\r\n/g, "\n").split("\n");
+      return lines
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => this._translateLine(l, glossLower))
+        .join("\n");
+    }
+  }
+
+  // =========================================================================
+  // UNIFIED OFFLINE MULTI-LANGUAGE ENGINE (Layer 1)
+  // =========================================================================
+
+  class MultiLangEngine {
+    constructor() {
+      this.zh = new VietPhraseEngine();
+      this.ja = new JapaneseOfflineEngine(this.zh);
+      this.en = new EnglishOfflineEngine();
+      this._loaded = false;
+      this._loadPromise = null;
+    }
+
+    get stats() {
+      return {
+        loaded: this._loaded,
+        zh: this.zh.stats,
+        ja: this.ja.stats,
+        en: this.en.stats
+      };
+    }
+
+    loadFromTexts({ vpTsv, lnTsv, hvTsv, namesTsv, javiTsv, enviTsv }) {
+      this.zh.loadFromTexts(vpTsv, lnTsv, hvTsv, namesTsv);
+      if (javiTsv) this.ja.loadFromText(javiTsv);
+      if (enviTsv) this.en.loadFromText(enviTsv);
+      this._loaded = this.zh.stats.loaded || this.ja.stats.loaded || this.en.stats.loaded;
+    }
+
+    async ensureLoaded() {
+      if (this._loaded) return;
+      if (!this._loadPromise) {
+        this._loadPromise = Promise.all([
+          readGzipText("dict/vietphrase.tsv.gz"),
+          readGzipText("dict/luatnhan.tsv.gz"),
+          readGzipText("dict/hanviet.tsv.gz"),
+          readGzipText("dict/names.tsv.gz").catch(() => ""),
+          readGzipText("dict/javi.tsv.gz").catch(() => ""),
+          readGzipText("dict/envi.tsv.gz").catch(() => "")
+        ])
+          .then(([vpTsv, lnTsv, hvTsv, namesTsv, javiTsv, enviTsv]) => {
+            this.loadFromTexts({ vpTsv, lnTsv, hvTsv, namesTsv, javiTsv, enviTsv });
+          })
+          .catch((err) => {
+            this._loadPromise = null;
+            throw err;
+          });
+      }
+      await this._loadPromise;
+    }
+
+    translate(text, preferredLang, glossary) {
+      const s = String(text || "").trim();
+      if (!s) return { text: "", lang: "other" };
+      const lang = detectLanguage(s, preferredLang || "auto");
+      if (lang === "zh") {
+        return { text: this.zh.translate(s, glossary) || s, lang: "zh" };
+      }
+      if (lang === "ja") {
+        return { text: this.ja.translate(s, glossary) || s, lang: "ja" };
+      }
+      if (lang === "en") {
+        return { text: this.en.translate(s, glossary) || s, lang: "en" };
+      }
+      return { text: s, lang };
+    }
+
+    translateBatch(texts, preferredLang, glossary) {
+      const out = new Array(texts.length);
+      const langs = new Array(texts.length);
+      for (let i = 0; i < texts.length; i++) {
+        const res = this.translate(texts[i], preferredLang, glossary);
+        out[i] = res.text;
+        langs[i] = res.lang;
+      }
+      return { translations: out, langs };
+    }
+  }
+
+  return {
+    MultiLangEngine,
+    JapaneseOfflineEngine,
+    EnglishOfflineEngine,
+    detectLanguage,
+    katakanaToRomaji,
+    SHINJITAI_MAP
+  };
+});

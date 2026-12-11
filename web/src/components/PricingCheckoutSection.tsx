@@ -30,26 +30,26 @@ interface Props {
 const PLAN_CARDS = [
   {
     code: "free" as const,
-    name: "Miễn phí",
+    name: "Miễn phí (Lớp 1 Offline)",
     priceLabel: "0đ",
     cadence: "Mãi mãi",
-    summary: "Dịch chữ trang web, đọc truyện chữ và dùng từ điển cá nhân không cần License hay API Key.",
+    summary: "Dịch web offline không giới hạn (Trung chính · Nhật phụ · Anh cơ bản) và 10 lượt dịch ảnh/ngày bằng dịch thô từ engine.",
     features: [
-      "Dịch trang web không giới hạn (Thay chữ / Song ngữ)",
-      "Từ điển riêng giữ tên nhân vật, tông môn",
-      "Tự động dịch theo tên miền & phím tắt Alt+T"
+      "Dịch trang web offline 0ms (Trung · Nhật · Anh)",
+      "10 lượt dịch ảnh miễn phí/ngày (chỉ dịch thô Lớp 1 Offline)",
+      "Từ điển riêng giữ tên nhân vật + WinOCR / trình duyệt offline"
     ]
   },
   {
     code: "byok_lifetime" as const,
-    name: "Pro BYOK Vĩnh viễn",
+    name: "Pro BYOK Vĩnh viễn (Lớp 2 AI)",
     priceLabel: "49.000đ",
     cadence: "Thanh toán 1 lần",
-    summary: "Mở khóa trọn bộ Dịch ảnh truyện 2.0 & văn phong AI VietPhrase bằng API Key miễn phí/tự chọn của bạn.",
+    summary: "Mở khóa Lớp 2 AI tinh chỉnh không giới hạn lượt ảnh, nhớ ngữ cảnh chap (tự Pass về Lớp 1 nếu không dán API Key).",
     features: [
-      "Cắt lát ảnh dài >1600px + tự khớp màu bóng thoại",
+      "Dịch ảnh không giới hạn + Lớp 2 AI tinh chỉnh (Flash-Lite / Hydrogen)",
+      "Cắt lát ảnh dài >1600px + chống đè bóng thoại + màu chuẩn WCAG",
       "Lọc SFX mặc định + Bộ nhớ ngữ cảnh liên trang",
-      "Dùng Gemini (Flash-Lite / Hydrogen), OpenRouter, Groq, DeepSeek",
       "Chống share key: tối đa 3 thiết bị (reset 1 lần/tháng)"
     ]
   }

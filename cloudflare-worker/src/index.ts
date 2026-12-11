@@ -25,7 +25,8 @@ import {
   resetLicenseDevices,
   timingSafeStringEqual,
   verifyAndBindLicense,
-  verifySepayAuthHeader
+  verifySepayAuthHeader,
+  verifyVipKeyHash
 } from "./license-core";
 import {
   generatePayosNumericOrderCode,
@@ -56,6 +57,7 @@ export interface Env {
   VIETQR_BANK_NAME?: string;
   VIETQR_ACCOUNT_NO?: string;
   VIETQR_ACCOUNT_NAME?: string;
+  VIP_LICENSE_HASHES?: string;
 }
 
 class D1LicenseStore implements LicenseStore {
@@ -513,8 +515,27 @@ export default {
           deviceId?: string;
           deviceLabel?: string;
         };
+        const rawKey = String(body.licenseKey || "");
+        if (await verifyVipKeyHash(rawKey, env.VIP_LICENSE_HASHES)) {
+          return jsonResponse(
+            {
+              ok: true,
+              plan: "VIP Owner",
+              planCode: "byok_lifetime",
+              devicesUsed: 1,
+              maxDevices: 99,
+              devices: [],
+              dailyQuota: 0,
+              remainingToday: null,
+              expiresAt: null,
+              resetAvailable: true
+            },
+            200,
+            corsHeaders
+          );
+        }
         const result = await verifyAndBindLicense(store, {
-          licenseKey: String(body.licenseKey || ""),
+          licenseKey: rawKey,
           deviceId: String(body.deviceId || ""),
           deviceLabel: body.deviceLabel
         });
@@ -528,8 +549,21 @@ export default {
           deviceId?: string;
           deviceLabel?: string;
         };
+        const rawKey = String(body.licenseKey || "");
+        if (await verifyVipKeyHash(rawKey, env.VIP_LICENSE_HASHES)) {
+          return jsonResponse(
+            {
+              ok: true,
+              devicesUsed: 1,
+              maxDevices: 99,
+              message: "Khóa VIP Owner không giới hạn thiết bị."
+            },
+            200,
+            corsHeaders
+          );
+        }
         const result = await resetLicenseDevices(store, {
-          licenseKey: String(body.licenseKey || ""),
+          licenseKey: rawKey,
           deviceId: String(body.deviceId || ""),
           deviceLabel: body.deviceLabel
         });

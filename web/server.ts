@@ -10,7 +10,8 @@ import {
   resetLicenseDevices,
   timingSafeStringEqual,
   verifyAndBindLicense,
-  verifySepayAuthHeader
+  verifySepayAuthHeader,
+  verifyVipKeyHash
 } from "../cloudflare-worker/src/license-core";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -115,8 +116,24 @@ app.post("/api/sandbox/confirm-order", async (req, res) => {
 // 5. Verify License + Anti-Share Device Binding
 app.post("/api/verify-license", async (req, res) => {
   const { licenseKey, deviceId, deviceLabel } = req.body || {};
+  const rawKey = String(licenseKey || "");
+  if (await verifyVipKeyHash(rawKey, process.env.VIP_LICENSE_HASHES)) {
+    res.json({
+      ok: true,
+      plan: "VIP Owner",
+      planCode: "byok_lifetime",
+      devicesUsed: 1,
+      maxDevices: 99,
+      devices: [],
+      dailyQuota: 0,
+      remainingToday: null,
+      expiresAt: null,
+      resetAvailable: true
+    });
+    return;
+  }
   const result = await verifyAndBindLicense(store, {
-    licenseKey: String(licenseKey || ""),
+    licenseKey: rawKey,
     deviceId: String(deviceId || ""),
     deviceLabel: deviceLabel ? String(deviceLabel) : undefined
   });
@@ -126,8 +143,18 @@ app.post("/api/verify-license", async (req, res) => {
 // 6. Reset Bound Devices (1x per 30 days)
 app.post("/api/reset-devices", async (req, res) => {
   const { licenseKey, deviceId, deviceLabel } = req.body || {};
+  const rawKey = String(licenseKey || "");
+  if (await verifyVipKeyHash(rawKey, process.env.VIP_LICENSE_HASHES)) {
+    res.json({
+      ok: true,
+      devicesUsed: 1,
+      maxDevices: 99,
+      message: "Khóa VIP Owner không giới hạn thiết bị."
+    });
+    return;
+  }
   const result = await resetLicenseDevices(store, {
-    licenseKey: String(licenseKey || ""),
+    licenseKey: rawKey,
     deviceId: String(deviceId || ""),
     deviceLabel: deviceLabel ? String(deviceLabel) : undefined
   });

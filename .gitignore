@@ -18,6 +18,8 @@ VietLensOverlay-Windows/
 .env
 .env.*
 !.env.example
+.dev.vars
+**/.dev.vars
 
 # OS & editor files
 .DS_Store

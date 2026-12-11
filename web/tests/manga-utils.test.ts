@@ -187,3 +187,68 @@ test("remapTileBboxToFull rescues [0..1] floats, >1000 pixels, and swapped bound
   const swapped = utils.remapTileBboxToFull([400, 600, 200, 300], tile, 1200);
   assert.deepEqual(swapped.bbox, [200, 300, 400, 600]);
 });
+
+test("resolveBubbleOverlaps separates colliding expanded bubbles cleanly", () => {
+  const blocks = [
+    { id: "a", blockType: "dialogue", bbox: [100, 100, 220, 300] },
+    { id: "b", blockType: "dialogue", bbox: [110, 260, 230, 440] }
+  ];
+  const resolved = utils.resolveBubbleOverlaps(blocks);
+  const overlapX =
+    Math.min(resolved[0].bbox[3], resolved[1].bbox[3]) -
+    Math.max(resolved[0].bbox[1], resolved[1].bbox[1]);
+  assert.ok(overlapX <= 0, `Expected non-overlapping X boxes, got overlapX=${overlapX}`);
+});
+
+test("detectSpeechBubblesFromRgba finds enclosed bright speech bubble and clusters OCR lines inside", () => {
+  const w = 200;
+  const h = 200;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  // Fill dark comic background rgb(30, 30, 35)
+  for (let i = 0; i < w * h; i++) {
+    rgba[i * 4] = 30;
+    rgba[i * 4 + 1] = 30;
+    rgba[i * 4 + 2] = 35;
+    rgba[i * 4 + 3] = 255;
+  }
+  // Draw an enclosed white speech bubble in [y: 30..110, x: 40..160]
+  for (let y = 30; y <= 110; y++) {
+    for (let x = 40; x <= 160; x++) {
+      const idx = (y * w + x) * 4;
+      rgba[idx] = 250;
+      rgba[idx + 1] = 250;
+      rgba[idx + 2] = 250;
+    }
+  }
+
+  const detected = utils.detectSpeechBubblesFromRgba(rgba, w, h);
+  assert.ok(detected.length >= 1, "Expected at least 1 detected speech bubble");
+  const b = detected[0];
+  assert.ok(b.bbox[0] >= 120 && b.bbox[2] <= 600);
+  assert.ok(b.bbox[1] >= 160 && b.bbox[3] <= 840);
+
+  const clustered = utils.clusterOcrLinesToBubbles(
+    [
+      { text: "第一行", bbox: [220, 300, 280, 700] },
+      { text: "第二行", bbox: [320, 300, 380, 700] }
+    ],
+    detected,
+    "zh"
+  );
+  assert.equal(clustered.length, 1);
+  assert.equal(clustered[0].sourceText, "第一行 第二行");
+  assert.equal(clustered[0].lineCount, 2);
+});
+
+test("clusterOcrLinesToBubbles sorts vertical CJK columns right-to-left inside a bubble", () => {
+  const clustered = utils.clusterOcrLinesToBubbles(
+    [
+      { text: "左列", bbox: [200, 300, 420, 340] },
+      { text: "右列", bbox: [200, 360, 420, 400] }
+    ],
+    [{ bbox: [180, 280, 450, 420], boxType: "bubble" }],
+    "zh"
+  );
+  assert.equal(clustered.length, 1);
+  assert.equal(clustered[0].sourceText, "右列 左列");
+});

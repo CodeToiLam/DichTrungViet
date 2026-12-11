@@ -63,9 +63,11 @@
   letter-spacing: -0.01em;
   word-break: break-word;
   overflow-wrap: anywhere;
+  text-wrap: balance;
   overflow: visible;
+  cursor: pointer;
   /* Soft feathered glow matching sampled bubble color so it blends like clean redrawing */
-  box-shadow: 0 0 6px 2.5px var(--vl-bubble-bg);
+  box-shadow: 0 0 7px 3px var(--vl-bubble-bg);
   pointer-events: auto;
   user-select: text;
   transition: opacity 140ms ease;

@@ -8,7 +8,7 @@
     "build": "vite build",
     "start": "node server.ts",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/manga-utils.test.ts tests/vietphrase-engine.test.ts ../cloudflare-worker/src/license-core.test.ts"
+    "test": "tsx --test tests/manga-utils.test.ts tests/vietphrase-engine.test.ts tests/multi-lang-engine.test.ts ../cloudflare-worker/src/license-core.test.ts"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",

@@ -88,6 +88,9 @@ const btnVerifyLicense = document.getElementById("btn-verify-license");
 const btnResetDevices = document.getElementById("btn-reset-devices");
 const elLicenseInfo = document.getElementById("license-info");
 const elDeviceId = document.getElementById("device-id-label");
+const elImageQuotaInfo = document.getElementById("image-quota-info");
+const elOfflineCapsInfo = document.getElementById("offline-caps-info");
+let cachedCapabilities = null;
 
 const glossCount = document.getElementById("glossary-count");
 const glossSrc = document.getElementById("gloss-src");
@@ -140,23 +143,68 @@ function updateEngineBadge() {
 
   if (hasLicense) {
     if (settings.aiProvider === "openai-compatible" && settings.openaiApiKey && settings.openaiApiKey.trim()) {
-      elEngineStatus.textContent = "Pro · OpenAI API";
+      elEngineStatus.textContent = "Pro · Lớp 2 OpenAI";
       return;
     }
     if (settings.geminiApiKey && settings.geminiApiKey.trim()) {
       const qLabel = settings.aiQuality === "pro" ? "Hydrogen" : "Flash-Lite";
-      elEngineStatus.textContent = `Pro · ${qLabel}`;
+      elEngineStatus.textContent = `Pro · Lớp 2 ${qLabel}`;
       return;
     }
-    elEngineStatus.textContent = "Pro (Thiếu API Key)";
+    elEngineStatus.textContent = "Pro · Lớp 1 (Pass AI)";
     return;
   }
 
   if (hasAiKey) {
-    elEngineStatus.textContent = "VietPhrase + Web AI";
+    elEngineStatus.textContent = "Free · Lớp 1 Offline";
     return;
   }
-  elEngineStatus.textContent = "VietPhrase Offline";
+  elEngineStatus.textContent = "Lớp 1 Offline";
+}
+
+function renderQuotaAndCapabilities() {
+  const hasLicense = Boolean(settings.licenseState && settings.licenseState.valid);
+  const hasAiKey =
+    (settings.aiProvider === "openai-compatible" && settings.openaiApiKey && settings.openaiApiKey.trim()) ||
+    (settings.geminiApiKey && settings.geminiApiKey.trim());
+
+  if (hasLicense) {
+    if (hasAiKey) {
+      elImageQuotaInfo.textContent = "Pro BYOK: Không giới hạn ảnh · Lớp 1 Offline + Lớp 2 AI.";
+    } else {
+      elImageQuotaInfo.textContent = "Pro BYOK: Không giới hạn ảnh · Chưa có API Key (tự Pass sang Lớp 1 Offline).";
+    }
+  } else if (cachedCapabilities && cachedCapabilities.quota) {
+    const q = cachedCapabilities.quota;
+    elImageQuotaInfo.textContent = `Miễn phí: Còn ${q.remaining}/${q.limit} lượt ảnh hôm nay (dịch thô Lớp 1 Offline).`;
+  } else {
+    elImageQuotaInfo.textContent = "Miễn phí: 10 lượt ảnh/ngày (chỉ dịch thô Lớp 1 Offline).";
+  }
+
+  if (!cachedCapabilities) return;
+  const parts = [];
+  const d = cachedCapabilities.dicts || {};
+  if (d.zh && d.zh.loaded) parts.push("Trung✓");
+  if (d.ja && d.ja.loaded) parts.push("Nhật✓");
+  if (d.en && d.en.loaded) parts.push("Anh✓");
+
+  const ocrParts = [];
+  if (cachedCapabilities.winOcr && cachedCapabilities.winOcr.available) {
+    const langs = cachedCapabilities.winOcr.languages || [];
+    ocrParts.push(`WinOCR(${langs.length > 0 ? langs.join(",") : "OK"})`);
+  }
+  if (cachedCapabilities.browser && cachedCapabilities.browser.hasTextDetector) {
+    ocrParts.push("TextDetector");
+  }
+  if (cachedCapabilities.browser && cachedCapabilities.browser.hasTranslator) {
+    ocrParts.push("ChromeAI");
+  }
+
+  const ocrSummary =
+    ocrParts.length > 0
+      ? ocrParts.join(" + ")
+      : "Chưa bật WinOCR (chạy win-ocr-host/install-win-ocr.bat)";
+  elOfflineCapsInfo.textContent = `Offline [${parts.join(" · ") || "..."}] · OCR: ${ocrSummary}`;
 }
 
 function updateProviderPanels() {
@@ -171,7 +219,7 @@ function updateProviderPanels() {
 function renderLicenseUi() {
   const st = settings.licenseState;
   if (!st || !st.valid) {
-    elLicenseInfo.textContent = "Chưa kích hoạt License Key (Miễn phí dịch web; cần License 49k để mở Dịch ảnh 2.0).";
+    elLicenseInfo.textContent = "Chưa kích hoạt License Key (Free: web offline + 10 ảnh/ngày dịch thô Lớp 1; Pro 49k mở Lớp 2 AI).";
     return;
   }
   elLicenseInfo.textContent = `Đã kích hoạt ${st.plan} · ${st.devicesUsed}/${st.maxDevices} thiết bị`;
@@ -237,6 +285,7 @@ function renderSettingsUi() {
   applyThemeUi();
   updateProviderPanels();
   updateEngineBadge();
+  renderQuotaAndCapabilities();
   renderLicenseUi();
   renderGlossary();
 }
@@ -257,6 +306,13 @@ async function init() {
   chrome.runtime.sendMessage({ type: "vl:get-device-id" }, (res) => {
     if (res && res.deviceId) {
       elDeviceId.textContent = `ID: ${res.deviceId}`;
+    }
+  });
+
+  chrome.runtime.sendMessage({ type: "vl:get-capabilities" }, (res) => {
+    if (res && res.ok) {
+      cachedCapabilities = res;
+      renderQuotaAndCapabilities();
     }
   });
 
@@ -402,6 +458,7 @@ btnSaveOpenai.addEventListener("click", () => {
   settings.openaiApiKey = inputOpenaiKey.value.trim();
   chrome.runtime.sendMessage({ type: "vl:clear-cache" });
   updateEngineBadge();
+  renderQuotaAndCapabilities();
   saveSettingsAndSync();
   statsBar.textContent = "Đã lưu cấu hình OpenAI-compatible provider.";
 });
@@ -423,10 +480,11 @@ btnSaveKey.addEventListener("click", () => {
   settings.geminiApiKey = inputGeminiKey.value.trim();
   chrome.runtime.sendMessage({ type: "vl:clear-cache" });
   updateEngineBadge();
+  renderQuotaAndCapabilities();
   saveSettingsAndSync();
   statsBar.textContent = settings.geminiApiKey
-    ? "Đã lưu Gemini Key — sẵn sàng dịch AI & ảnh truyện 2.0."
-    : "Đang dùng chế độ dịch nhanh miễn phí (không cần Key).";
+    ? "Đã lưu Gemini Key — sẵn sàng cho Lớp 2 AI (khi có Pro)."
+    : "Chưa có Key — hệ thống tự Pass Lớp 2 AI, dùng Lớp 1 Offline.";
 });
 
 btnClearKey.addEventListener("click", () => {
@@ -434,8 +492,9 @@ btnClearKey.addEventListener("click", () => {
   settings.geminiApiKey = "";
   chrome.runtime.sendMessage({ type: "vl:clear-cache" });
   updateEngineBadge();
+  renderQuotaAndCapabilities();
   saveSettingsAndSync();
-  statsBar.textContent = "Đã xóa Key — chuyển về dịch nhanh miễn phí.";
+  statsBar.textContent = "Đã xóa Key — chuyển về Lớp 1 Offline (Pass Lớp 2 AI).";
 });
 
 btnVerifyLicense.addEventListener("click", () => {
@@ -456,6 +515,7 @@ btnVerifyLicense.addEventListener("click", () => {
       settings.licenseState = res.licenseState;
       renderLicenseUi();
       updateEngineBadge();
+      renderQuotaAndCapabilities();
       statsBar.textContent = "Kích hoạt License Key thành công.";
     }
   );

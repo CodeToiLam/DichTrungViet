@@ -113,10 +113,23 @@
     ["应该", "nên"],
     ["必须", "phải"],
     ["如果", "nếu"],
-    ["虽然", "tuy"],
+    ["虽然", "mặc dù"],
     ["但是", "nhưng"],
+    ["不过", "nhưng mà"],
     ["因为", "bởi vì"],
     ["所以", "cho nên"],
+    ["第二天", "ngày hôm sau"],
+    ["面无表情", "mặt không cảm xúc"],
+    ["恍惚", "mơ màng"],
+    ["我爱你", "ta yêu ngươi"],
+    ["爱你", "yêu ngươi"],
+    ["对不起", "xin lỗi"],
+    ["谢谢", "cảm ơn"],
+    ["再见", "tạm biệt"],
+    ["卧槽", "chết tiệt"],
+    ["牛逼", "đỉnh thật"],
+    ["啪", "bốp"],
+    ["砰", "rầm"],
     ["知道", "biết"],
     ["看见", "nhìn thấy"],
     ["看到", "thấy"],
@@ -175,8 +188,78 @@
     ["搜索", "tìm kiếm"],
     ["登录", "đăng nhập"],
     ["注册", "đăng ký"],
-    ["分类", "phân loại"]
+    ["分类", "phân loại"],
+    // Manga / Manhua colloquial dialogue & system-panel terms
+    ["混蛋", "khốn kiếp"],
+    ["可恶", "đáng ghét"],
+    ["该死", "chết tiệt"],
+    ["住手", "dừng tay"],
+    ["放开", "buông ra"],
+    ["放开我", "buông ta ra"],
+    ["救命", "cứu mạng"],
+    ["快跑", "chạy mau"],
+    ["小心", "cẩn thận"],
+    ["闭嘴", "câm miệng"],
+    ["废话", "nói nhảm"],
+    ["怎么回事", "chuyện gì thế này"],
+    ["怎么可能", "sao có thể"],
+    ["不可能", "không thể nào"],
+    ["难道", "chẳng lẽ"],
+    ["难道说", "chẳng lẽ nào"],
+    ["果然", "quả nhiên"],
+    ["难怪", "thảo nào"],
+    ["居然", "lại dám"],
+    ["竟然", "không ngờ lại"],
+    ["师兄", "sư huynh"],
+    ["师姐", "sư tỷ"],
+    ["师弟", "sư đệ"],
+    ["师妹", "sư muội"],
+    ["前辈", "tiền bối"],
+    ["晚辈", "vãn bối"],
+    ["少爷", "thiếu gia"],
+    ["小姐", "tiểu thư"],
+    ["宿主", "ký chủ"],
+    ["系统", "hệ thống"],
+    ["面板", "bảng thuộc tính"],
+    ["属性", "thuộc tính"],
+    ["境界", "cảnh giới"],
+    ["突破", "đột phá"],
+    ["灵气", "linh khí"]
   ];
+
+  // Common Traditional -> Simplified character fallback for manhua/raw sites
+  const TRAD_TO_SIMP = {
+    "們": "们", "這": "这", "個": "个", "說": "说", "話": "话", "嗎": "吗", "師": "师",
+    "劍": "剑", "門": "门", "龍": "龙", "風": "风", "雲": "云", "靈": "灵", "氣": "气",
+    "殺": "杀", "開": "开", "關": "关", "來": "来", "見": "见", "聽": "听", "問": "问",
+    "進": "进", "戰": "战", "國": "国", "學": "学", "時": "时", "間": "间", "對": "对",
+    "錯": "错", "裡": "里", "後": "后", "長": "长", "頭": "头", "臉": "脸", "聲": "声",
+    "夢": "梦", "給": "给", "讓": "让", "從": "从", "為": "为", "還": "还", "沒": "没",
+    "別": "别", "壞": "坏", "強": "强", "萬": "万", "億": "亿", "兩": "两", "點": "点",
+    "樣": "样", "東": "东", "邊": "边", "動": "动", "靜": "静", "發": "发", "現": "现",
+    "變": "变", "覺": "觉", "會": "会", "該": "该", "當": "当", "應": "应", "難": "难",
+    "誰": "谁", "麼": "么", "體": "体", "術": "术", "寶": "宝", "貝": "贝", "陣": "阵",
+    "閣": "阁", "樓": "楼", "鎮": "镇", "無": "无", "與": "与", "義": "义", "書": "书",
+    "畫": "画", "實": "实", "寫": "写", "讀": "读", "賣": "卖", "買": "买", "點": "点",
+    "號": "号", "歲": "岁", "節": "节", "層": "层", "階": "阶", "級": "级", "惡": "恶",
+    "係": "系", "統": "统", "屬": "属", "破": "破", "閉": "闭", "廢": "废", "救": "救"
+  };
+
+  function toSimplifiedFallback(str) {
+    let out = "";
+    let changed = false;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      const mapped = TRAD_TO_SIMP[ch];
+      if (mapped) {
+        out += mapped;
+        changed = true;
+      } else {
+        out += ch;
+      }
+    }
+    return changed ? out : null;
+  }
 
   const KANA_OR_HANGUL_RE = /[\u3040-\u30ff\uac00-\ud7af]/;
   const CN_DIGITS = {
@@ -561,7 +644,28 @@
             return { val: this._vietPhrase.get(sub), len };
           }
         }
+        if (len >= 2) {
+          const simp = toSimplifiedFallback(sub);
+          if (simp) {
+            if (glossMap && glossMap.has(simp)) {
+              return { val: glossMap.get(simp), len };
+            }
+            if (this._names.has(simp)) {
+              return { val: this._names.get(simp), len };
+            }
+            if (this._vietPhrase.has(simp) && this._isLongestAtPosition(str, i, len)) {
+              return { val: this._vietPhrase.get(simp), len };
+            }
+          }
+        }
       }
+      return null;
+    }
+
+    getHanVietChar(ch) {
+      if (this._hanViet.has(ch)) return this._hanViet.get(ch);
+      const simp = TRAD_TO_SIMP[ch];
+      if (simp && this._hanViet.has(simp)) return this._hanViet.get(simp);
       return null;
     }
 
@@ -584,11 +688,9 @@
             out.push(hit.val);
           }
           i += hit.len;
-        } else if (this._hanViet.has(ch)) {
-          out.push(this._hanViet.get(ch));
-          i++;
         } else {
-          out.push(ch);
+          const hv = this.getHanVietChar(ch);
+          out.push(hv || ch);
           i++;
         }
       }
@@ -742,11 +844,9 @@
         if (hit !== null) {
           appendWord(hit.val);
           i += hit.len;
-        } else if (this._hanViet.has(ch)) {
-          appendWord(this._hanViet.get(ch));
-          i++;
         } else {
-          appendWord(ch);
+          const hv = this.getHanVietChar(ch);
+          appendWord(hv || ch);
           i++;
         }
       }
@@ -807,6 +907,7 @@
     containsHanzi,
     isChineseText,
     isHanziCode,
-    parseChineseNumber
+    parseChineseNumber,
+    readGzipText
   };
 });

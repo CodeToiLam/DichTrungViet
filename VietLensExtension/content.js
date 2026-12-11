@@ -522,18 +522,30 @@
 
     div.style.fontSize = best.toFixed(1) + "px";
 
-    // If text is still taller than the box at minimum readable size, gently expand height
-    // (centered vertically) up to +30% so zero words are ever truncated
+    // If text is still taller than the box at minimum readable size, gently expand width (+14%)
+    // and height (+35%) centered so zero words are ever truncated
     if (innerSpan.scrollHeight > Math.max(8, div.clientHeight - 8) && boxH > 0) {
-      var neededH = Math.min(boxH * 1.3, innerSpan.scrollHeight + 12);
-      var deltaH = neededH - boxH;
-      if (deltaH > 1) {
-        var curTopPx = parseFloat(div.style.top) || 0;
-        var parentH = div.parentElement ? div.parentElement.clientHeight || 1 : 1;
-        var deltaPct = (deltaH / parentH) * 100;
-        var nextTopPct = Math.max(0, curTopPx - deltaPct / 2);
-        div.style.top = nextTopPct.toFixed(2) + "%";
-        div.style.height = ((neededH / parentH) * 100).toFixed(2) + "%";
+      var parentW = div.parentElement ? div.parentElement.clientWidth || 1 : 1;
+      var parentH = div.parentElement ? div.parentElement.clientHeight || 1 : 1;
+      if (boxW > 0) {
+        var neededW = Math.min(boxW * 1.14, boxW + 26);
+        var deltaW = neededW - boxW;
+        if (deltaW > 1) {
+          var curLeftPct = parseFloat(div.style.left) || 0;
+          var deltaWPct = (deltaW / parentW) * 100;
+          div.style.left = Math.max(0.5, curLeftPct - deltaWPct / 2).toFixed(2) + "%";
+          div.style.width = ((neededW / parentW) * 100).toFixed(2) + "%";
+        }
+      }
+      if (innerSpan.scrollHeight > Math.max(8, div.clientHeight - 8)) {
+        var neededH = Math.min(boxH * 1.35, innerSpan.scrollHeight + 12);
+        var deltaH = neededH - boxH;
+        if (deltaH > 1) {
+          var curTopPct = parseFloat(div.style.top) || 0;
+          var deltaHPct = (deltaH / parentH) * 100;
+          div.style.top = Math.max(0.5, curTopPct - deltaHPct / 2).toFixed(2) + "%";
+          div.style.height = ((neededH / parentH) * 100).toFixed(2) + "%";
+        }
       }
     }
   }
@@ -600,12 +612,24 @@
         div.style.borderRadius = radiusPx + "px";
       }
 
-      div.title = b.sourceText ? "Gốc: " + b.sourceText : "";
+      div.title = b.sourceText
+        ? "Gốc: " + b.sourceText + " (bấm để đổi gốc/dịch)"
+        : "";
 
       var inner = document.createElement("span");
       inner.className = "vl-ext-bubble-inner";
       inner.textContent = text;
       div.appendChild(inner);
+      if (b.sourceText) {
+        (function (bubbleEl, spanEl, origTxt, trTxt) {
+          var showingOrig = false;
+          bubbleEl.addEventListener("click", function (ev) {
+            ev.stopPropagation();
+            showingOrig = !showingOrig;
+            spanEl.textContent = showingOrig ? origTxt : trTxt;
+          });
+        })(div, inner, b.sourceText, text);
+      }
       state.layer.appendChild(div);
 
       var lineCount = Math.max(1, Number(b.lineCount) || 1);
@@ -624,10 +648,17 @@
     mainBtn.className = "vl-ext-img-btn";
 
     if (state.loading) {
-      mainBtn.textContent = "Đang dịch ảnh...";
+      mainBtn.textContent = state.progressText || "Đang dịch ảnh...";
+      mainBtn.disabled = true;
+      state.toolbar.classList.add("vl-visible");
+    } else if (state.queued) {
+      mainBtn.textContent = "Đang chờ dịch...";
       mainBtn.disabled = true;
       state.toolbar.classList.add("vl-visible");
     } else if (state.translated) {
+      if (!state.hovering) {
+        state.toolbar.classList.remove("vl-visible");
+      }
       mainBtn.textContent = state.showOverlay ? "Xem ảnh gốc" : "Hiện bản dịch";
       mainBtn.addEventListener("click", function (ev) {
         ev.preventDefault();
@@ -646,10 +677,21 @@
         ev.stopPropagation();
         translateSingleImage(state.img, true);
       });
+      if (state.layerTag) {
+        var badge = document.createElement("span");
+        badge.className = "vl-ext-img-btn";
+        badge.style.cursor = "default";
+        badge.style.opacity = "0.88";
+        badge.textContent = state.layerTag;
+        state.toolbar.appendChild(badge);
+      }
       state.toolbar.appendChild(mainBtn);
       state.toolbar.appendChild(retryBtn);
       return;
     } else {
+      if (!state.hovering) {
+        state.toolbar.classList.remove("vl-visible");
+      }
       mainBtn.textContent = "Dịch ảnh";
       mainBtn.addEventListener("click", function (ev) {
         ev.preventDefault();
@@ -660,8 +702,38 @@
     state.toolbar.appendChild(mainBtn);
   }
 
+  function isImageNearViewport(img) {
+    var rect = img.getBoundingClientRect();
+    return (
+      rect.width >= 180 &&
+      rect.height >= 180 &&
+      rect.top < window.innerHeight + 320 &&
+      rect.bottom > -240
+    );
+  }
+
   function trackImage(img) {
-    if (trackedImages.has(img)) return trackedImages.get(img);
+    var curSrc = img.currentSrc || img.src || "";
+    if (trackedImages.has(img)) {
+      var existing = trackedImages.get(img);
+      if (curSrc && existing.src !== curSrc && !existing.loading) {
+        var hadSrc = Boolean(existing.src);
+        existing.src = curSrc;
+        if (hadSrc) {
+          existing.translated = false;
+          existing.blocks = [];
+          existing.progressText = "";
+          existing.queued = false;
+          renderImageBubbles(img, existing);
+          updateImageToolbar(existing);
+        }
+        if (settings.mangaAutoTranslate && !existing.translated && isEligibleMangaImage(img)) {
+          if (isImageNearViewport(img)) enqueueMangaAutoImage(img);
+          else if (imgIntersectionObserver) imgIntersectionObserver.observe(img);
+        }
+      }
+      return existing;
+    }
     if (!isEligibleMangaImage(img)) return null;
 
     var portal = ensurePortal();
@@ -676,12 +748,15 @@
 
     var state = {
       img: img,
+      src: curSrc,
       layer: layer,
       toolbar: toolbar,
       blocks: [],
       translated: false,
       showOverlay: true,
       loading: false,
+      queued: false,
+      progressText: "",
       hovering: false
     };
 
@@ -690,14 +765,14 @@
     updateImageToolbar(state);
 
     var showHover = function () {
-      if (!settings.showImageHoverButton && !state.translated && !state.loading) return;
+      if (!settings.showImageHoverButton && !state.translated && !state.loading && !state.queued) return;
       state.hovering = true;
       syncImageLayerPosition(img, state);
       toolbar.classList.add("vl-visible");
     };
     var hideHover = function () {
       state.hovering = false;
-      if (!state.loading) {
+      if (!state.loading && !state.queued) {
         toolbar.classList.remove("vl-visible");
       }
     };
@@ -711,8 +786,12 @@
     toolbar.addEventListener("mouseleave", hideHover);
 
     if (imgResizeObserver) imgResizeObserver.observe(img);
-    if (imgIntersectionObserver && settings.mangaAutoTranslate) {
-      imgIntersectionObserver.observe(img);
+    if (settings.mangaAutoTranslate) {
+      if (isImageNearViewport(img)) {
+        enqueueMangaAutoImage(img);
+      } else if (imgIntersectionObserver) {
+        imgIntersectionObserver.observe(img);
+      }
     }
 
     return state;
@@ -720,12 +799,18 @@
 
   function enqueueMangaAutoImage(img) {
     if (mangaQueue.indexOf(img) >= 0) return;
+    var st = trackedImages.get(img);
+    if (!st || st.translated || st.loading) return;
+    st.queued = true;
+    updateImageToolbar(st);
     mangaQueue.push(img);
-    // Keep queue ordered top-to-bottom so Page 1 feeds Chapter Context into Page 2!
+    // Keep queue ordered top-to-bottom (and LTR/RTL tie-breaker) so Page 1 feeds Chapter Context into Page 2!
     mangaQueue.sort(function (a, b) {
-      var ra = a.getBoundingClientRect().top + window.scrollY;
-      var rb = b.getBoundingClientRect().top + window.scrollY;
-      return ra - rb;
+      var ra = a.getBoundingClientRect();
+      var rb = b.getBoundingClientRect();
+      var yDiff = ra.top - rb.top;
+      if (Math.abs(yDiff) > 30) return yDiff;
+      return settings.sourceLang === "ja" ? rb.left - ra.left : ra.left - rb.left;
     });
     drainMangaQueue();
   }
@@ -735,9 +820,14 @@
     var nextImg = mangaQueue.shift();
     var st = trackedImages.get(nextImg);
     if (!st || st.translated || st.loading || !nextImg.isConnected) {
+      if (st) {
+        st.queued = false;
+        updateImageToolbar(st);
+      }
       drainMangaQueue();
       return;
     }
+    st.queued = false;
     mangaQueueRunning = true;
     translateSingleImage(nextImg, false, function () {
       mangaQueueRunning = false;
@@ -753,20 +843,31 @@
   function captureImageAsJpegBase64(img) {
     try {
       if (!img || !img.complete || !img.naturalWidth || !img.naturalHeight) return null;
-      var totalPixels = img.naturalWidth * img.naturalHeight;
-      if (totalPixels > 16000000) return null;
       var maxSendWidth = 1280;
       var scale = img.naturalWidth > maxSendWidth ? maxSendWidth / img.naturalWidth : 1;
       var w = Math.max(1, Math.round(img.naturalWidth * scale));
       var h = Math.max(1, Math.round(img.naturalHeight * scale));
+      if (h > 30000) {
+        var hScale = 30000 / h;
+        w = Math.max(1, Math.round(w * hScale));
+        h = 30000;
+      }
+      if (w * h > 22000000) {
+        var pScale = Math.sqrt(22000000 / (w * h));
+        w = Math.max(1, Math.round(w * pScale));
+        h = Math.max(1, Math.round(h * pScale));
+      }
       var canvas = document.createElement("canvas");
       canvas.width = w;
       canvas.height = h;
       var ctx = canvas.getContext("2d");
       if (!ctx) return null;
       ctx.drawImage(img, 0, 0, w, h);
-      var dataUrl = canvas.toDataURL("image/jpeg", 0.9);
-      if (!dataUrl || dataUrl.length > 14000000) return null;
+      var dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+      if (dataUrl && dataUrl.length > 6000000) {
+        dataUrl = canvas.toDataURL("image/jpeg", 0.68);
+      }
+      if (!dataUrl || dataUrl.length > 8000000) return null;
       return dataUrl;
     } catch {
       return null;
@@ -795,44 +896,81 @@
 
     var capturedBase64 = captureImageAsJpegBase64(img);
 
+    state.src = imgUrl;
+    state.queued = false;
     state.loading = true;
+    state.progressText = "Đang chuẩn bị ảnh...";
     syncImageLayerPosition(img, state);
     updateImageToolbar(state);
 
-    chrome.runtime.sendMessage(
-      {
-        type: "vl:translate-image",
-        imgUrl: imgUrl,
-        imageBase64: capturedBase64 || undefined,
-        mimeType: capturedBase64 ? "image/jpeg" : undefined,
-        pageUrl: window.location.href,
-        styleProfile: settings.styleProfile,
-        sourceLang: settings.sourceLang,
-        glossary: settings.glossary,
-        includeSfx: settings.includeSfx,
-        forceRefresh: Boolean(forceRefresh)
-      },
-      function (resp) {
-        state.loading = false;
-        if (chrome.runtime.lastError || !resp || !resp.ok) {
-          var errMsg = (resp && resp.error) || "Không thể dịch ảnh lúc này.";
-          showToast(errMsg, 3800);
+    var settled = false;
+    var finishWithError = function (errMsg) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(watchdog);
+      state.loading = false;
+      state.progressText = "";
+      showToast(errMsg, 3800);
+      updateImageToolbar(state);
+      if (onDone) onDone();
+    };
+
+    var watchdog = setTimeout(function () {
+      finishWithError("Dịch ảnh quá thời gian phản hồi (60s). Hãy kiểm tra kết nối hoặc bấm thử lại.");
+    }, 60000);
+
+    try {
+      chrome.runtime.sendMessage(
+        {
+          type: "vl:translate-image",
+          imgUrl: imgUrl,
+          imageBase64: capturedBase64 || undefined,
+          mimeType: capturedBase64 ? "image/jpeg" : undefined,
+          pageUrl: window.location.href,
+          styleProfile: settings.styleProfile,
+          sourceLang: settings.sourceLang,
+          glossary: settings.glossary,
+          includeSfx: settings.includeSfx,
+          forceRefresh: Boolean(forceRefresh)
+        },
+        function (resp) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(watchdog);
+          state.loading = false;
+          state.progressText = "";
+          if (chrome.runtime.lastError || !resp || !resp.ok) {
+            var errMsg =
+              (resp && resp.error) ||
+              (chrome.runtime.lastError
+                ? "Kết nối dịch ảnh bị ngắt hoặc quá thời gian, hãy bấm thử lại."
+                : "Không thể dịch ảnh lúc này.");
+            showToast(errMsg, 3800);
+            updateImageToolbar(state);
+            if (onDone) onDone();
+            return;
+          }
+          state.blocks = Array.isArray(resp.blocks) ? resp.blocks : [];
+          state.layerTag = resp.layer === 2 ? "Lớp 2 · AI" : "Lớp 1 · Offline";
+          state.translated = true;
+          state.showOverlay = true;
+          syncImageLayerPosition(img, state);
+          renderImageBubbles(img, state);
           updateImageToolbar(state);
+          if (state.blocks.length === 0) {
+            showToast("Không phát hiện thoại ngoại ngữ trong ảnh này.", 2500);
+          } else if (resp.quota && typeof resp.quota.remaining === "number") {
+            showToast(
+              "Lớp 1 Offline · Còn " + resp.quota.remaining + "/" + resp.quota.limit + " lượt ảnh miễn phí hôm nay.",
+              2600
+            );
+          }
           if (onDone) onDone();
-          return;
         }
-        state.blocks = Array.isArray(resp.blocks) ? resp.blocks : [];
-        state.translated = true;
-        state.showOverlay = true;
-        syncImageLayerPosition(img, state);
-        renderImageBubbles(img, state);
-        updateImageToolbar(state);
-        if (state.blocks.length === 0) {
-          showToast("Không phát hiện thoại ngoại ngữ trong ảnh này.", 2500);
-        }
-        if (onDone) onDone();
-      }
-    );
+      );
+    } catch {
+      finishWithError("Extension vừa được cập nhật, hãy tải lại trang (F5) rồi thử lại.");
+    }
   }
 
   function scanImages() {
@@ -925,7 +1063,7 @@
             cy >= rect.top &&
             cy <= rect.bottom;
           if (inside) {
-            if (!settings.showImageHoverButton && !state.translated && !state.loading) return;
+            if (!settings.showImageHoverButton && !state.translated && !state.loading && !state.queued) return;
             if (!state.hovering) {
               state.hovering = true;
               syncImageLayerPosition(img, state);
@@ -933,7 +1071,7 @@
             }
           } else if (state.hovering && !state.layer.contains(ev.target)) {
             state.hovering = false;
-            if (!state.loading) {
+            if (!state.loading && !state.queued) {
               state.toolbar.classList.remove("vl-visible");
             }
           }
@@ -1003,6 +1141,31 @@
   chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
     if (!msg || typeof msg !== "object") return false;
 
+    if (msg.type === "vl:image-progress" && msg.imgUrl) {
+      trackedImages.forEach(function (st) {
+        var matchesUrl =
+          st.src === msg.imgUrl ||
+          (st.img && (st.img.currentSrc === msg.imgUrl || st.img.src === msg.imgUrl));
+        if (st.loading && matchesUrl) {
+          if (msg.stage === "fetch") {
+            st.progressText = "Đang tải ảnh...";
+          } else {
+            var prefix = msg.stage === "ocr" ? "Đang OCR" : "Đang dịch";
+            if (msg.total > 1) {
+              st.progressText =
+                msg.done === 0
+                  ? prefix + " (0/" + msg.total + " mảnh)..."
+                  : prefix + " (" + msg.done + "/" + msg.total + " mảnh)...";
+            } else {
+              st.progressText = prefix + " ảnh...";
+            }
+          }
+          updateImageToolbar(st);
+        }
+      });
+      return false;
+    }
+
     if (msg.type === "vl:get-status") {
       sendResponse(getStats());
       return false;
@@ -1052,6 +1215,13 @@
         });
         showToast("VietLens: Đã bật tự động dịch truyện tranh theo thứ tự trang", 2400);
       } else {
+        mangaQueue.forEach(function (qImg) {
+          var qSt = trackedImages.get(qImg);
+          if (qSt) {
+            qSt.queued = false;
+            updateImageToolbar(qSt);
+          }
+        });
         mangaQueue = [];
         showToast("VietLens: Đã tắt tự động dịch ảnh (vẫn dịch tay khi rê chuột)", 2400);
       }

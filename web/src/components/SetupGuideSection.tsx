@@ -12,19 +12,19 @@ const STEPS = [
   },
   {
     num: "02",
-    title: "Dịch trang web & truyện chữ miễn phí (0ms)",
+    title: "Lớp 1 Offline (Trung · Nhật · Anh) & 10 ảnh/ngày",
     items: [
-      "Mở trang truyện tiếng Trung bất kỳ rồi bấm icon VietLens → Dịch trang này (hoặc nhấn Alt + T).",
-      "Chọn hiển thị Thay chữ gốc hoặc Song ngữ, thêm tên nhân vật vào Từ điển riêng để không bị dịch sai."
+      "Nhấn Alt + T để dịch trang web offline (ưu tiên Trung chính → Nhật phụ → Anh cơ bản).",
+      "Chạy VietLensExtension/win-ocr-host/install-win-ocr.bat (1 click) để bật Windows Native OCR cho 10 lượt dịch ảnh offline miễn phí/ngày."
     ]
   },
   {
     num: "03",
-    title: "Kích hoạt Pro BYOK & dịch ảnh truyện (Alt + M)",
+    title: "Kích hoạt Pro BYOK mở khóa Lớp 2 AI (Alt + M)",
     items: [
       "Mua License Key 49k qua VietQR ở trên, dán vào mục Bản quyền Pro BYOK trong popup tiện ích.",
-      "Dán Gemini API Key miễn phí từ Google AI Studio (hoặc OpenRouter / Groq Key) vào mục API Key của bạn.",
-      "Nhấn Alt + M trên chap truyện để tự dịch lần lượt từng ảnh, giữ đúng xưng hô cả chap."
+      "Dán Gemini / OpenRouter / Groq Key để bật Lớp 2 AI (nếu chưa dán Key, hệ thống tự Pass dùng Lớp 1 Offline).",
+      "Nhấn Alt + M trên chap truyện để tự dịch lần lượt từng ảnh không giới hạn."
     ]
   }
 ];

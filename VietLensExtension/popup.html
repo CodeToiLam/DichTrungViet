@@ -49,20 +49,19 @@
       <!-- Style & Language -->
       <div class="two-col">
         <div class="field">
-          <div class="field-label">Phong cách</div>
+          <div class="field-label">Cơ chế 2 lớp dịch</div>
           <select id="select-style" class="select">
-            <option value="vietphrase">VietPhrase (Offline · 0ms)</option>
-            <option value="google-smooth">Tự nhiên (AI / Dịch máy)</option>
+            <option value="vietphrase">Lớp 1: Engine Offline (0ms)</option>
+            <option value="google-smooth">Lớp 1 + Lớp 2: AI (Pro+Key)</option>
           </select>
         </div>
         <div class="field">
-          <div class="field-label">Ngôn ngữ gốc</div>
+          <div class="field-label">Ưu tiên ngôn ngữ</div>
           <select id="select-lang" class="select">
-            <option value="auto">Tự nhận diện</option>
-            <option value="zh">Tiếng Trung</option>
-            <option value="ja">Tiếng Nhật</option>
-            <option value="ko">Tiếng Hàn</option>
-            <option value="en">Tiếng Anh</option>
+            <option value="auto">Trung → Nhật → Anh (Auto)</option>
+            <option value="zh">Tiếng Trung (Chính)</option>
+            <option value="ja">Tiếng Nhật (Phụ)</option>
+            <option value="en">Tiếng Anh (Cơ bản)</option>
           </select>
         </div>
       </div>
@@ -74,6 +73,13 @@
         <div class="section-head">
           <span class="field-label">Dịch ảnh truyện tranh 2.0</span>
           <span class="hint-shortcut">Alt+M</span>
+        </div>
+
+        <div id="image-quota-info" class="micro-note">
+          Miễn phí: 10 ảnh/ngày (dịch thô Lớp 1 Offline). Pro: Mở khóa Lớp 2 AI.
+        </div>
+        <div id="offline-caps-info" class="micro-note">
+          Đang kiểm tra từ điển Trung · Nhật · Anh &amp; OCR offline...
         </div>
 
         <div class="field">
@@ -168,7 +174,7 @@
             <input id="input-license-key" type="text" placeholder="VL-XXXX-XXXX-XXXX-XXXX" />
             <button id="btn-verify-license" type="button" class="btn-small">Kích hoạt</button>
           </div>
-          <div id="license-info" class="micro-note">Chưa kích hoạt License Key (đang dùng bản Miễn phí dịch web).</div>
+          <div id="license-info" class="micro-note">Chưa kích hoạt License Key (Free: dịch web không giới hạn + 10 ảnh/ngày dịch thô Lớp 1).</div>
           <div class="context-row">
             <span id="device-id-label" class="micro-note mono">ID: ...</span>
             <button id="btn-reset-devices" type="button" class="btn-small btn-muted">Reset thiết bị (1 lần/tháng)</button>
