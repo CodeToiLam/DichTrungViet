@@ -5,7 +5,8 @@
 
   var SKIP_TAGS = new Set([
     "SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "TEXTAREA", "INPUT",
-    "SELECT", "OPTION", "CODE", "PRE", "SVG", "MATH", "IFRAME", "OBJECT", "CANVAS"
+    "SELECT", "OPTION", "CODE", "PRE", "KBD", "SAMP", "VAR", "TIME",
+    "SVG", "MATH", "IFRAME", "OBJECT", "CANVAS"
   ]);
 
   var BLOCK_TAGS = new Set([
@@ -13,9 +14,18 @@
     "BLOCKQUOTE", "FIGCAPTION", "ARTICLE", "SECTION", "MAIN", "HEADER", "FOOTER", "TD", "TH"
   ]);
 
+  var INLINE_GROUP_TAGS = new Set([
+    "SPAN", "B", "STRONG", "I", "EM", "U", "S", "MARK", "SMALL", "FONT", "RUBY", "ABBR", "CITE", "Q", "SUB", "SUP"
+  ]);
+
+  var TOOLTIP_ATTRS = ["title", "aria-label", "data-tooltip", "data-original-title", "data-title"];
+
   var VIETNAMESE_DIACRITIC_RE = /[ăâđêôơưĂÂĐÊÔƠƯàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]/;
+  var HANZI_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+  var KANA_RE = /[\u3040-\u30ff]/;
   var CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
   var LATIN_WORD_RE = /[A-Za-z]{2,}/;
+  var TOOLTIP_HINT_RE = /tooltip|popover|hovercard|tippy|popper|floating|title-?popup/i;
 
   var settings = {
     displayMode: "replace",
@@ -33,12 +43,120 @@
   var pageActive = false;
   var originalTitle = document.title || "";
   var translatedTitle = "";
+  var isApplyingTranslation = 0;
 
-  // DOM Text Translation state
+  // Smart Cache: Bounded Memory LRU + Async IndexedDB Persistence
+  var LOCAL_CACHE_MAX = 4000;
   var localCache = new Map();
+  var IDB_NAME = "VietLensTranslationCache";
+  var IDB_STORE = "entries";
+  var IDB_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  var idbInstance = null;
+  var idbUnavailable = false;
+
+  function openCacheDb() {
+    if (idbUnavailable || typeof indexedDB === "undefined") return Promise.resolve(null);
+    if (idbInstance) return Promise.resolve(idbInstance);
+    return new Promise(function (resolve) {
+      try {
+        var req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = function () {
+          var db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.createObjectStore(IDB_STORE, { keyPath: "k" });
+          }
+        };
+        req.onsuccess = function () {
+          idbInstance = req.result;
+          resolve(idbInstance);
+        };
+        req.onerror = function () {
+          idbUnavailable = true;
+          resolve(null);
+        };
+      } catch {
+        idbUnavailable = true;
+        resolve(null);
+      }
+    });
+  }
+
+  function cacheGetMemory(key) {
+    if (!localCache.has(key)) return null;
+    var val = localCache.get(key);
+    localCache.delete(key);
+    localCache.set(key, val);
+    return val;
+  }
+
+  function cacheSetMemory(key, val) {
+    if (localCache.has(key)) localCache.delete(key);
+    if (localCache.size >= LOCAL_CACHE_MAX) {
+      var oldest = localCache.keys().next().value;
+      if (oldest !== undefined) localCache.delete(oldest);
+    }
+    localCache.set(key, val);
+  }
+
+  function cachePersistIdb(key, val) {
+    openCacheDb().then(function (db) {
+      if (!db) return;
+      try {
+        var tx = db.transaction(IDB_STORE, "readwrite");
+        tx.objectStore(IDB_STORE).put({ k: key, v: val, ts: Date.now() });
+      } catch {
+        // Ignore quota / incognito errors
+      }
+    });
+  }
+
+  function hydrateMemoryCacheFromIdb() {
+    openCacheDb().then(function (db) {
+      if (!db) return;
+      try {
+        var tx = db.transaction(IDB_STORE, "readonly");
+        var store = tx.objectStore(IDB_STORE);
+        var req = store.openCursor();
+        var now = Date.now();
+        var loaded = 0;
+        req.onsuccess = function () {
+          var cursor = req.result;
+          if (!cursor || loaded >= 1500) return;
+          var rec = cursor.value;
+          if (rec && rec.k && rec.v && now - (rec.ts || 0) < IDB_TTL_MS) {
+            if (!localCache.has(rec.k)) {
+              cacheSetMemory(rec.k, rec.v);
+              loaded++;
+            }
+          }
+          cursor.continue();
+        };
+      } catch {
+        // Ignore
+      }
+    });
+  }
+
+  function clearAllCaches() {
+    localCache.clear();
+    openCacheDb().then(function (db) {
+      if (!db) return;
+      try {
+        var tx = db.transaction(IDB_STORE, "readwrite");
+        tx.objectStore(IDB_STORE).clear();
+      } catch {
+        // Ignore
+      }
+    });
+  }
+
+  // DOM Text & Tooltip Translation state
   var entriesByElement = new Map();
   var allEntries = [];
   var trackedNodes = new WeakSet();
+  var trackedAttrEntries = new WeakMap(); // el -> Map<attrName, entry>
+  var entryByTextNode = new WeakMap(); // textNode -> entry (for characterData updates)
+  var observedShadowRoots = new WeakSet();
   var pendingBySource = new Map();
   var inFlightSources = new Set();
   var activeRequests = 0;
@@ -56,6 +174,7 @@
   var toastTimer = null;
   var mangaQueue = [];
   var mangaQueueRunning = false;
+  var activePeekKey = false;
 
   function showToast(msg, durationMs) {
     var toast = document.getElementById("vl-ext-toast");
@@ -74,12 +193,28 @@
   }
 
   function shouldSkipText(raw) {
-    var text = raw.replace(/\s+/g, " ").trim();
+    var text = String(raw || "").replace(/\s+/g, " ").trim();
     if (!text) return true;
+    var hasHanzi = HANZI_RE.test(text);
+    var hasKana = KANA_RE.test(text);
     var hasCjk = CJK_RE.test(text);
-    if (!hasCjk && text.length < 2) return true;
-    if (/^https?:\/\/\S+$/i.test(text)) return true;
+
+    // Ignore URLs, emails, @usernames, pure symbols/numbers, and Latin-only hashtags
+    if (/^(?:https?:\/\/|www\.)\S+$/i.test(text)) return true;
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text)) return true;
+    if (/^@[\w.\-]+$/.test(text)) return true;
+    if (/^#[\w.\-]+$/.test(text)) return true;
     if (/^[\d\s.,:/\-–—|+()[\]{}%$€£¥#@!?*~•·"'`<>_=\\]+$/.test(text)) return true;
+
+    // Strict Chinese mode (e.g., Pixiv Chinese-to-Vietnamese):
+    // Skip strings without Hanzi, and skip Japanese strings containing Hiragana/Katakana so Kanji isn't mistranslated!
+    if (settings.sourceLang === "zh") {
+      if (!hasHanzi) return true;
+      if (hasKana) return true;
+      return false;
+    }
+
+    if (!hasCjk && text.length < 2) return true;
     if (!hasCjk && VIETNAMESE_DIACRITIC_RE.test(text)) return true;
     if (!hasCjk && !LATIN_WORD_RE.test(text)) return true;
     return false;
@@ -99,6 +234,7 @@
     var cur = el;
     while (cur && cur.nodeType === 1) {
       if (SKIP_TAGS.has(cur.tagName)) return true;
+      if (cur.isContentEditable || cur.getAttribute("contenteditable") === "true") return true;
       if (cur.hasAttribute("data-vl-skip")) return true;
       if (cur.id === "vl-ext-overlay-portal" || cur.id === "vl-ext-toast") return true;
       if (
@@ -113,6 +249,42 @@
     return false;
   }
 
+  function isFloatingTooltipElement(el) {
+    var cur = el;
+    var depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 5) {
+      var role = cur.getAttribute("role");
+      if (role === "tooltip" || role === "dialog" || role === "status") return true;
+      if (
+        cur.hasAttribute("data-popper-placement") ||
+        cur.hasAttribute("data-floating-ui-portal") ||
+        cur.hasAttribute("data-tippy-root")
+      ) {
+        return true;
+      }
+      var cls = typeof cur.className === "string" ? cur.className : "";
+      if (TOOLTIP_HINT_RE.test(cls) || TOOLTIP_HINT_RE.test(cur.id || "")) return true;
+      if (cur.parentElement === document.body) {
+        try {
+          var cs = window.getComputedStyle(cur);
+          if ((cs.position === "fixed" || cs.position === "absolute") && Number(cs.zIndex || 0) >= 10) {
+            return true;
+          }
+        } catch {
+          // Ignore
+        }
+      }
+      cur = cur.parentElement;
+      depth++;
+    }
+    return false;
+  }
+
+  function getOrigAttrStorageName(attrName) {
+    if (attrName === "title") return "data-orig-title";
+    return "data-orig-" + attrName;
+  }
+
   function removeBilingualNode(entry) {
     if (entry.bilingualNode && entry.bilingualNode.parentNode) {
       entry.bilingualNode.parentNode.removeChild(entry.bilingualNode);
@@ -121,52 +293,128 @@
   }
 
   function applyEntryDisplay(entry) {
-    if (!entry.node || !entry.node.parentNode) return;
-
-    if (!pageActive || settings.displayMode === "original" || !entry.translated) {
-      removeBilingualNode(entry);
-      if (entry.node.nodeValue !== entry.originalRaw) {
-        entry.node.nodeValue = entry.originalRaw;
-      }
-      return;
-    }
-
-    if (settings.displayMode === "replace") {
-      removeBilingualNode(entry);
-      var replaced = entry.lead + entry.translated + entry.trail;
-      if (entry.node.nodeValue !== replaced) {
-        entry.node.nodeValue = replaced;
-      }
-      return;
-    }
-
-    if (settings.displayMode === "bilingual") {
-      if (entry.node.nodeValue !== entry.originalRaw) {
-        entry.node.nodeValue = entry.originalRaw;
-      }
-      var parentTag = entry.parentEl ? entry.parentEl.tagName : "";
-      var insideHeading = Boolean(
-        entry.parentEl && entry.parentEl.closest && entry.parentEl.closest("h1,h2,h3,h4,h5,h6")
-      );
-      var isShortInline = entry.core.length < 32 && !BLOCK_TAGS.has(parentTag) && !insideHeading;
-      var bilingualText = isShortInline ? "(" + entry.translated + ")" : entry.translated;
-      var bilingualClass = isShortInline ? "vl-ext-bilingual-inline" : "vl-ext-bilingual-block";
-
-      if (!entry.bilingualNode) {
-        var span = document.createElement("span");
-        span.className = bilingualClass;
-        span.setAttribute("data-vl-skip", "1");
-        span.textContent = bilingualText;
-        entry.bilingualNode = span;
-        if (entry.node.nextSibling) {
-          entry.node.parentNode.insertBefore(span, entry.node.nextSibling);
-        } else {
-          entry.node.parentNode.appendChild(span);
+    isApplyingTranslation++;
+    try {
+      // Attribute tooltip entry (title, aria-label, data-tooltip, data-original-title, data-title)
+      if (entry.kind === "attr") {
+        if (!entry.el || !entry.el.isConnected) return;
+        var nextAttrVal =
+          !pageActive || settings.displayMode === "original" || !entry.translated
+            ? entry.originalRaw
+            : entry.translated;
+        if (entry.el.getAttribute(entry.attrName) !== nextAttrVal) {
+          entry.el.setAttribute(entry.attrName, nextAttrVal);
         }
-      } else {
-        entry.bilingualNode.className = bilingualClass;
-        entry.bilingualNode.textContent = bilingualText;
+        return;
       }
+
+      // Grouped inline sentence entry (keeps LuatNhan & compound phrases intact across <span>/<b>/<i>)
+      if (entry.kind === "group") {
+        if (!entry.parentEl || !entry.parentEl.isConnected || !entry.nodes || entry.nodes.length === 0) {
+          return;
+        }
+        if (!pageActive || settings.displayMode === "original" || !entry.translated) {
+          removeBilingualNode(entry);
+          for (var g = 0; g < entry.nodes.length; g++) {
+            var gn = entry.nodes[g];
+            if (gn.node && gn.node.parentNode && gn.node.nodeValue !== gn.originalRaw) {
+              gn.node.nodeValue = gn.originalRaw;
+            }
+          }
+          return;
+        }
+
+        if (settings.displayMode === "replace") {
+          removeBilingualNode(entry);
+          var firstNode = entry.nodes[0];
+          var replacedGroup = entry.lead + entry.translated + entry.trail;
+          if (firstNode.node && firstNode.node.parentNode && firstNode.node.nodeValue !== replacedGroup) {
+            firstNode.node.nodeValue = replacedGroup;
+          }
+          for (var g2 = 1; g2 < entry.nodes.length; g2++) {
+            var trailNode = entry.nodes[g2];
+            if (trailNode.node && trailNode.node.parentNode && trailNode.node.nodeValue !== "") {
+              trailNode.node.nodeValue = "";
+            }
+          }
+          return;
+        }
+
+        if (settings.displayMode === "bilingual") {
+          for (var g3 = 0; g3 < entry.nodes.length; g3++) {
+            var bn = entry.nodes[g3];
+            if (bn.node && bn.node.parentNode && bn.node.nodeValue !== bn.originalRaw) {
+              bn.node.nodeValue = bn.originalRaw;
+            }
+          }
+          var isInlineHost = entry.parentEl.tagName === "A" || !BLOCK_TAGS.has(entry.parentEl.tagName);
+          var bText = isInlineHost && entry.core.length < 32 ? "(" + entry.translated + ")" : entry.translated;
+          var bClass = isInlineHost && entry.core.length < 32 ? "vl-ext-bilingual-inline" : "vl-ext-bilingual-block";
+          if (!entry.bilingualNode) {
+            var gSpan = document.createElement("span");
+            gSpan.className = bClass;
+            gSpan.setAttribute("data-vl-skip", "1");
+            gSpan.textContent = bText;
+            entry.bilingualNode = gSpan;
+            entry.parentEl.appendChild(gSpan);
+          } else {
+            entry.bilingualNode.className = bClass;
+            entry.bilingualNode.textContent = bText;
+          }
+        }
+        return;
+      }
+
+      // Standard single TextNode entry (proven original flow)
+      if (!entry.node || !entry.node.parentNode) return;
+
+      if (!pageActive || settings.displayMode === "original" || !entry.translated) {
+        removeBilingualNode(entry);
+        if (entry.node.nodeValue !== entry.originalRaw) {
+          entry.node.nodeValue = entry.originalRaw;
+        }
+        return;
+      }
+
+      if (settings.displayMode === "replace") {
+        removeBilingualNode(entry);
+        var replaced = entry.lead + entry.translated + entry.trail;
+        if (entry.node.nodeValue !== replaced) {
+          entry.node.nodeValue = replaced;
+        }
+        return;
+      }
+
+      if (settings.displayMode === "bilingual") {
+        if (entry.node.nodeValue !== entry.originalRaw) {
+          entry.node.nodeValue = entry.originalRaw;
+        }
+        var parentTag = entry.parentEl ? entry.parentEl.tagName : "";
+        var insideHeading = Boolean(
+          entry.parentEl && entry.parentEl.closest && entry.parentEl.closest("h1,h2,h3,h4,h5,h6")
+        );
+        var isShortInline = entry.core.length < 32 && !BLOCK_TAGS.has(parentTag) && !insideHeading;
+        var bilingualText = isShortInline ? "(" + entry.translated + ")" : entry.translated;
+        var bilingualClass = isShortInline ? "vl-ext-bilingual-inline" : "vl-ext-bilingual-block";
+
+        if (!entry.bilingualNode) {
+          var span = document.createElement("span");
+          span.className = bilingualClass;
+          span.setAttribute("data-vl-skip", "1");
+          span.textContent = bilingualText;
+          entry.bilingualNode = span;
+          if (entry.node.nextSibling) {
+            entry.node.parentNode.insertBefore(span, entry.node.nextSibling);
+          } else {
+            entry.node.parentNode.appendChild(span);
+          }
+        } else {
+          entry.bilingualNode.className = bilingualClass;
+          entry.bilingualNode.textContent = bilingualText;
+        }
+      }
+    } finally {
+      isApplyingTranslation = Math.max(0, isApplyingTranslation - 1);
     }
   }
 
@@ -180,11 +428,12 @@
     }
   }
 
-  function enqueueEntry(entry) {
+  function enqueueEntry(entry, urgent) {
     if (!pageActive || !entry || !entry.core) return;
     var key = makeCacheKey(entry.core);
-    if (localCache.has(key)) {
-      entry.translated = localCache.get(key);
+    var cached = cacheGetMemory(key);
+    if (cached) {
+      entry.translated = cached;
       applyEntryDisplay(entry);
       return;
     }
@@ -198,18 +447,26 @@
 
     if (inFlightSources.has(entry.core)) return;
 
-    if (entry.parentEl) {
+    if (entry.parentEl && entry.kind !== "attr") {
       entry.parentEl.classList.add("vl-ext-translating");
     }
-    scheduleFlush();
+    scheduleFlush(urgent ? 10 : 65);
   }
 
-  function scheduleFlush() {
-    if (flushTimer) return;
+  function scheduleFlush(delayMs) {
+    var wait = typeof delayMs === "number" ? delayMs : 65;
+    if (flushTimer) {
+      if (wait <= 15) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      } else {
+        return;
+      }
+    }
     flushTimer = setTimeout(function () {
       flushTimer = null;
       drainQueue();
-    }, 65);
+    }, wait);
   }
 
   function drainQueue() {
@@ -277,7 +534,9 @@
           var src = batchTexts[i];
           var tr = typeof translations[i] === "string" ? translations[i].trim() : "";
           if (tr) {
-            localCache.set(makeCacheKey(src), tr);
+            var ck = makeCacheKey(src);
+            cacheSetMemory(ck, tr);
+            cachePersistIdb(ck, tr);
             if (src === originalTitle.trim()) {
               translatedTitle = tr;
               if (pageActive && settings.displayMode !== "original") {
@@ -330,7 +589,7 @@
             var entry = list[j];
             if (!entry.queued) {
               entry.queued = true;
-              enqueueEntry(entry);
+              enqueueEntry(entry, false);
             }
           }
         }
@@ -340,7 +599,209 @@
     { rootMargin: "320px 0px 420px 0px", threshold: 0.01 }
   );
 
-  function registerTextNode(textNode) {
+  function registerTooltipAttributes(el, urgent) {
+    if (!el || el.nodeType !== 1 || isSkippedElement(el)) return;
+    var elMap = trackedAttrEntries.get(el);
+
+    for (var i = 0; i < TOOLTIP_ATTRS.length; i++) {
+      var attrName = TOOLTIP_ATTRS[i];
+      if (!el.hasAttribute(attrName)) continue;
+      var curVal = el.getAttribute(attrName) || "";
+      var origStorageAttr = getOrigAttrStorageName(attrName);
+      var savedOrig = el.getAttribute(origStorageAttr);
+
+      // Determine the true untranslated source string
+      var existingEntry = elMap ? elMap.get(attrName) : null;
+      if (existingEntry) {
+        // Already translated to current value -> skip
+        if (curVal === existingEntry.translated || curVal === existingEntry.originalRaw) {
+          if (urgent && pageActive && !existingEntry.translated) {
+            existingEntry.queued = true;
+            enqueueEntry(existingEntry, true);
+          }
+          continue;
+        }
+        // Host page dynamically changed the tooltip attribute to a new string -> re-translate!
+        if (!shouldSkipText(curVal)) {
+          el.setAttribute(origStorageAttr, curVal);
+          existingEntry.originalRaw = curVal;
+          existingEntry.core = curVal.replace(/\s+/g, " ").trim();
+          existingEntry.translated = "";
+          existingEntry.queued = false;
+          if (pageActive) {
+            existingEntry.queued = true;
+            enqueueEntry(existingEntry, true);
+          }
+        }
+        continue;
+      }
+
+      var rawSource = savedOrig || curVal;
+      if (shouldSkipText(rawSource)) continue;
+      var core = rawSource.replace(/\s+/g, " ").trim();
+      if (!core || shouldSkipText(core)) continue;
+
+      if (!savedOrig) {
+        isApplyingTranslation++;
+        try {
+          el.setAttribute(origStorageAttr, rawSource);
+        } finally {
+          isApplyingTranslation = Math.max(0, isApplyingTranslation - 1);
+        }
+      }
+
+      var entry = {
+        kind: "attr",
+        el: el,
+        parentEl: el,
+        attrName: attrName,
+        originalRaw: rawSource,
+        lead: "",
+        core: core,
+        trail: "",
+        translated: "",
+        bilingualNode: null,
+        queued: false
+      };
+
+      if (!elMap) {
+        elMap = new Map();
+        trackedAttrEntries.set(el, elMap);
+      }
+      elMap.set(attrName, entry);
+      allEntries.push(entry);
+
+      var arr = entriesByElement.get(el);
+      if (!arr) {
+        arr = [];
+        entriesByElement.set(el, arr);
+        if (pageActive && !urgent) textObserver.observe(el);
+      }
+      arr.push(entry);
+
+      if (pageActive) {
+        if (urgent || isFloatingTooltipElement(el)) {
+          entry.queued = true;
+          enqueueEntry(entry, true);
+        } else {
+          var rect = el.getBoundingClientRect();
+          if (
+            rect.width > 0 &&
+            rect.height > 0 &&
+            rect.top < window.innerHeight + 350 &&
+            rect.bottom > -250
+          ) {
+            entry.queued = true;
+            enqueueEntry(entry, false);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Attempts to group multiple adjacent inline Chinese TextNodes inside a single block/link
+   * (e.g. <p>他对着<b>林风</b>说</p> or <a><span>第十二章</span><span> 新的开始</span></a>)
+   * so LuatNhan & compound phrases match across inline tag boundaries cleanly.
+   */
+  function tryRegisterInlineBlockGroup(containerEl, urgent) {
+    if (!containerEl || containerEl.nodeType !== 1 || isSkippedElement(containerEl)) return false;
+    var tag = containerEl.tagName;
+    if (!BLOCK_TAGS.has(tag) && tag !== "A") return false;
+    if (containerEl.childNodes.length < 2 || containerEl.childNodes.length > 24) return false;
+
+    var textNodes = [];
+    var hasInlineChild = false;
+    var stack = [];
+    for (var c = containerEl.childNodes.length - 1; c >= 0; c--) {
+      stack.push(containerEl.childNodes[c]);
+    }
+
+    while (stack.length > 0) {
+      var cur = stack.pop();
+      if (cur.nodeType === 3) {
+        if (trackedNodes.has(cur)) return false;
+        if ((cur.nodeValue || "").trim()) {
+          textNodes.push(cur);
+        }
+      } else if (cur.nodeType === 1) {
+        if (isSkippedElement(cur)) return false;
+        // Never flatten across nested blocks, links (unless container itself is <a>), or media/controls
+        if (!INLINE_GROUP_TAGS.has(cur.tagName)) return false;
+        hasInlineChild = true;
+        for (var k = cur.childNodes.length - 1; k >= 0; k--) {
+          stack.push(cur.childNodes[k]);
+        }
+      }
+    }
+
+    if (!hasInlineChild || textNodes.length < 2) return false;
+
+    var combinedRaw = "";
+    for (var i = 0; i < textNodes.length; i++) {
+      combinedRaw += textNodes[i].nodeValue || "";
+    }
+    // Only group inline sentences that actually contain Hanzi (prevents disrupting multi-span English/icon UI widgets)
+    if (!HANZI_RE.test(combinedRaw)) return false;
+    if (shouldSkipText(combinedRaw)) return false;
+
+    var parts = splitWhitespace(combinedRaw);
+    if (!parts.core || shouldSkipText(parts.core)) return false;
+
+    var nodeSnapshots = [];
+    for (var j = 0; j < textNodes.length; j++) {
+      trackedNodes.add(textNodes[j]);
+      nodeSnapshots.push({ node: textNodes[j], originalRaw: textNodes[j].nodeValue || "" });
+    }
+
+    var entry = {
+      kind: "group",
+      node: textNodes[0],
+      nodes: nodeSnapshots,
+      parentEl: containerEl,
+      originalRaw: combinedRaw,
+      lead: parts.lead,
+      core: parts.core,
+      trail: parts.trail,
+      translated: "",
+      bilingualNode: null,
+      queued: false
+    };
+
+    for (var m = 0; m < textNodes.length; m++) {
+      entryByTextNode.set(textNodes[m], entry);
+    }
+    allEntries.push(entry);
+
+    var arr = entriesByElement.get(containerEl);
+    if (!arr) {
+      arr = [];
+      entriesByElement.set(containerEl, arr);
+      if (pageActive && !urgent) textObserver.observe(containerEl);
+    }
+    arr.push(entry);
+
+    if (pageActive) {
+      if (urgent || isFloatingTooltipElement(containerEl)) {
+        entry.queued = true;
+        enqueueEntry(entry, true);
+      } else {
+        var rect = containerEl.getBoundingClientRect();
+        if (
+          rect.width > 0 &&
+          rect.height > 0 &&
+          rect.top < window.innerHeight + 350 &&
+          rect.bottom > -250
+        ) {
+          entry.queued = true;
+          enqueueEntry(entry, false);
+        }
+      }
+    }
+    return true;
+  }
+
+  function registerTextNode(textNode, urgent) {
     if (trackedNodes.has(textNode)) return;
     var parentEl = textNode.parentElement;
     if (!parentEl || isSkippedElement(parentEl)) return;
@@ -353,6 +814,7 @@
 
     trackedNodes.add(textNode);
     var entry = {
+      kind: "text",
       node: textNode,
       parentEl: parentEl,
       originalRaw: raw,
@@ -363,59 +825,140 @@
       bilingualNode: null,
       queued: false
     };
+    entryByTextNode.set(textNode, entry);
     allEntries.push(entry);
 
     var arr = entriesByElement.get(parentEl);
     if (!arr) {
       arr = [];
       entriesByElement.set(parentEl, arr);
-      if (pageActive) textObserver.observe(parentEl);
+      if (pageActive && !urgent) textObserver.observe(parentEl);
     }
     arr.push(entry);
 
     if (pageActive) {
-      var rect = parentEl.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0 && parentEl.parentElement) {
-        rect = parentEl.parentElement.getBoundingClientRect();
-      }
-      if (
-        rect.width > 0 &&
-        rect.height > 0 &&
-        rect.top < window.innerHeight + 350 &&
-        rect.bottom > -250
-      ) {
+      var isTooltip = Boolean(urgent || isFloatingTooltipElement(parentEl));
+      if (isTooltip) {
         entry.queued = true;
-        enqueueEntry(entry);
+        enqueueEntry(entry, true);
+      } else {
+        var rect = parentEl.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0 && parentEl.parentElement) {
+          rect = parentEl.parentElement.getBoundingClientRect();
+        }
+        if (
+          rect.width > 0 &&
+          rect.height > 0 &&
+          rect.top < window.innerHeight + 350 &&
+          rect.bottom > -250
+        ) {
+          entry.queued = true;
+          enqueueEntry(entry, false);
+        }
       }
     }
   }
 
-  function scanTextRoot(root) {
+  function observeShadowRoot(shadowRoot) {
+    if (!shadowRoot || observedShadowRoots.has(shadowRoot)) return;
+    observedShadowRoots.add(shadowRoot);
+    try {
+      var obs = new MutationObserver(handleMutations);
+      obs.observe(shadowRoot, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: [
+          "src", "srcset", "data-src",
+          "title", "aria-label", "data-tooltip", "data-original-title", "data-title",
+          "aria-hidden", "style", "class"
+        ]
+      });
+    } catch {
+      // Ignore closed/restricted shadow roots
+    }
+  }
+
+  function scanTextRoot(root, urgent) {
     if (!root) return;
+    var isUrgent = Boolean(urgent || (root.nodeType === 1 && isFloatingTooltipElement(root)));
+
+    // 1. Scan element tooltip attributes, inline block groups, and open Shadow DOM roots
+    if (root.nodeType === 1) {
+      registerTooltipAttributes(root, isUrgent);
+      tryRegisterInlineBlockGroup(root, isUrgent);
+      if (root.shadowRoot) {
+        observeShadowRoot(root.shadowRoot);
+        scanTextRoot(root.shadowRoot, isUrgent);
+      }
+    }
+
+    var elWalker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, null);
+    var el;
+    while ((el = elWalker.nextNode())) {
+      if (isSkippedElement(el)) continue;
+      registerTooltipAttributes(el, isUrgent);
+      if (BLOCK_TAGS.has(el.tagName) || el.tagName === "A") {
+        tryRegisterInlineBlockGroup(el, isUrgent);
+      }
+      if (el.shadowRoot) {
+        observeShadowRoot(el.shadowRoot);
+        scanTextRoot(el.shadowRoot, isUrgent);
+      }
+    }
+
+    // 2. Scan remaining standard TextNodes (skips nodes already claimed by inline groups)
     var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
     var node;
     while ((node = walker.nextNode())) {
-      registerTextNode(node);
+      registerTextNode(node, isUrgent);
+    }
+  }
+
+  function scanFloatingPortalsUrgent() {
+    if (!pageActive || !document.body) return;
+    var tooltipNodes = document.querySelectorAll(
+      '[role="tooltip"], [data-popper-placement], [data-floating-ui-portal], [data-tippy-root]'
+    );
+    for (var i = 0; i < tooltipNodes.length; i++) {
+      if (!isSkippedElement(tooltipNodes[i])) {
+        scanTextRoot(tooltipNodes[i], true);
+      }
+    }
+    // Check trailing direct children of document.body (React Portal / Pixiv floating title popups)
+    var children = document.body.children;
+    var start = Math.max(0, children.length - 8);
+    for (var j = start; j < children.length; j++) {
+      var child = children[j];
+      if (!isSkippedElement(child) && isFloatingTooltipElement(child)) {
+        scanTextRoot(child, true);
+      }
     }
   }
 
   function startPageTranslation() {
     pageActive = true;
+    hydrateMemoryCacheFromIdb();
     if (originalTitle && !shouldSkipText(originalTitle)) {
-      enqueueEntry({
-        node: null,
-        parentEl: null,
-        originalRaw: originalTitle,
-        lead: "",
-        core: originalTitle.trim(),
-        trail: "",
-        translated: "",
-        bilingualNode: null,
-        queued: true
-      });
+      enqueueEntry(
+        {
+          kind: "title",
+          node: null,
+          parentEl: null,
+          originalRaw: originalTitle,
+          lead: "",
+          core: originalTitle.trim(),
+          trail: "",
+          translated: "",
+          bilingualNode: null,
+          queued: true
+        },
+        false
+      );
     }
 
-    scanTextRoot(document.body);
+    scanTextRoot(document.body, false);
 
     for (var i = 0; i < allEntries.length; i++) {
       var entry = allEntries[i];
@@ -434,11 +977,19 @@
     applyAllDisplayModes();
   }
 
+  function retranslateTranslatedImages() {
+    trackedImages.forEach(function (st, img) {
+      if (st && st.translated && !st.loading) {
+        translateSingleImage(img, true);
+      }
+    });
+  }
+
   function retranslatePage() {
     currentEpoch++;
     pendingBySource.clear();
     inFlightSources.clear();
-    localCache.clear();
+    clearAllCaches();
     for (var i = 0; i < allEntries.length; i++) {
       var entry = allEntries[i];
       entry.translated = "";
@@ -448,11 +999,12 @@
         textObserver.observe(entry.parentEl);
       }
     }
+    retranslateTranslatedImages();
   }
 
   // =========================================================================
-  // MANGA / MANHUA IMAGE TRANSLATION OVERLAY 2.0
-  // Adaptive colors + organic bubble shapes + real DOM auto-fit (zero clipping)
+  // MANGA / MANHUA IMAGE TRANSLATION OVERLAY 2.1
+  // Adaptive colors + organic bubble shapes + auto-fit (zero overflow) + Hold-to-Peek
   // =========================================================================
 
   function ensurePortal() {
@@ -492,62 +1044,158 @@
     state.layer.style.height = rect.height + "px";
   }
 
+  function setLayerPeeking(state, peeking) {
+    if (!state || !state.layer) return;
+    state.peeking = Boolean(peeking);
+    state.layer.classList.toggle("vl-peeking-original", state.peeking);
+  }
+
+  var cachedMeasureCtx = null;
+
+  function getMeasureTextContext() {
+    if (cachedMeasureCtx) return cachedMeasureCtx;
+    try {
+      var c = document.createElement("canvas");
+      cachedMeasureCtx = c.getContext("2d");
+    } catch (_e) {
+      cachedMeasureCtx = null;
+    }
+    return cachedMeasureCtx;
+  }
+
   /**
-   * Real DOM auto-fit typography loop: ensures 100% of Vietnamese text fits inside
-   * the bubble without clipping. Gently expands height/width slightly if needed at min font size.
+   * Word-based Vietnamese text wrapper (`text.split(' ')`) so words are never cut mid-character.
    */
-  function fitBubbleTypography(div, innerSpan, boxW, boxH, initialFontPx) {
-    var minFont = 9.5;
-    var maxFont = Math.max(minFont, Math.min(22, initialFontPx));
+  function wrapTextByWords(ctx, text, maxWidth) {
+    var utils = globalThis.VietLensMangaUtils;
+    if (utils && typeof utils.wrapText === "function") {
+      return utils.wrapText(ctx, text, maxWidth);
+    }
+    var raw = String(text || "").replace(/\r\n?/g, "\n").trim();
+    if (!raw) return [];
+    var limit = Math.max(1, Number(maxWidth) || 1);
+    var paragraphs = raw.split("\n");
+    var lines = [];
+    for (var p = 0; p < paragraphs.length; p++) {
+      var words = paragraphs[p].trim().split(" ").filter(Boolean);
+      var currentLine = "";
+      for (var w = 0; w < words.length; w++) {
+        var word = words[w];
+        var candidate = currentLine ? currentLine + " " + word : word;
+        var width = ctx && typeof ctx.measureText === "function" ? ctx.measureText(candidate).width : candidate.length * 8;
+        if (!currentLine || width <= limit) {
+          currentLine = candidate;
+        } else {
+          lines.push(currentLine);
+          currentLine = word;
+        }
+      }
+      if (currentLine) lines.push(currentLine);
+    }
+    return lines;
+  }
+
+  /**
+   * Auto-fit typography with 8% (6–10%) safe padding, word-based wrapText,
+   * and bottom descender clearance so Vietnamese text never splits mid-word or clips.
+   */
+  function fitBubbleTypography(div, innerSpan, boxW, boxH, initialFontPx, rawText) {
+    var text = String(rawText != null ? rawText : innerSpan.textContent || "").trim();
+    if (!text) return text;
+
+    var isTinyBox = boxW < 48 || boxH < 40;
+    var isSmallBox = boxW < 76 || boxH < 56;
+    var minFont = isTinyBox ? 4.5 : isSmallBox ? 4.8 : 5.5;
+    var maxCap = Math.max(14, Math.min(22, boxH * 0.26));
+    var maxFont = Math.max(minFont, Math.min(maxCap, initialFontPx));
+    var paddingRatio = isSmallBox ? 0.08 : 0.06;
+    var minPadPx = isTinyBox ? 1 : 2;
+    var padX = Math.max(minPadPx, Math.round(boxW * paddingRatio));
+    var padY = Math.max(minPadPx, Math.round(boxH * paddingRatio));
+    div.style.padding = padY + "px " + padX + "px";
+
+    var ctx = getMeasureTextContext();
+    var cs = window.getComputedStyle ? window.getComputedStyle(div) : null;
+    var fontFamily = (cs && cs.fontFamily) || '"Be Vietnam Pro", "Segoe UI", system-ui, sans-serif';
+    var fontWeight = (cs && cs.fontWeight) || "600";
+
+    var applyCandidate = function (fontPx) {
+      var lh = fontPx <= 10.5 ? 1.2 : 1.24;
+      div.style.fontSize = fontPx.toFixed(1) + "px";
+      div.style.lineHeight = String(lh);
+      var availW = Math.max(8, (div.clientWidth || boxW) - padX * 2);
+      if (ctx) {
+        ctx.font = fontWeight + " " + fontPx.toFixed(1) + "px " + fontFamily;
+      }
+      var lines = wrapTextByWords(ctx, text, availW);
+      var wrapped = lines.join("\n");
+      innerSpan.textContent = wrapped;
+      return wrapped;
+    };
+
+    var fitsBox = function (fontPx) {
+      var descenderBuffer = Math.max(2, Math.ceil(fontPx * 0.16));
+      var availH = Math.max(6, (div.clientHeight || boxH) - padY * 2 - descenderBuffer);
+      var availW = Math.max(8, (div.clientWidth || boxW) - padX * 2);
+      return innerSpan.scrollHeight <= availH + 0.5 && innerSpan.scrollWidth <= availW + 0.5;
+    };
+
+    var utils = globalThis.VietLensMangaUtils;
+    var best = minFont;
+    if (ctx && utils && typeof utils.fitTextInBox === "function") {
+      var prefit = utils.fitTextInBox(ctx, text, boxW, boxH, {
+        paddingRatio: paddingRatio,
+        minFont: minFont,
+        maxFont: maxFont,
+        fontFamily: fontFamily,
+        fontWeight: fontWeight
+      });
+      best = prefit.fontSize;
+    }
+
+    // Verify & fine-tune against real DOM line metrics
     var lo = minFont;
     var hi = maxFont;
-    var best = minFont;
-
-    // Binary search for largest font size that fits cleanly inside inner padded area
-    // (.vl-ext-img-bubble has padding: 4px 6px with border-box sizing => 8px V, 12px H)
-    for (var step = 0; step < 8; step++) {
-      var mid = (lo + hi) / 2;
-      div.style.fontSize = mid.toFixed(1) + "px";
-      var availH = Math.max(8, div.clientHeight - 8);
-      var availW = Math.max(12, div.clientWidth - 12);
-      var fitsH = innerSpan.scrollHeight <= availH;
-      var fitsW = innerSpan.scrollWidth <= availW;
-      if (fitsH && fitsW) {
-        best = mid;
-        lo = mid;
-      } else {
-        hi = mid;
-      }
-    }
-
-    div.style.fontSize = best.toFixed(1) + "px";
-
-    // If text is still taller than the box at minimum readable size, gently expand width (+14%)
-    // and height (+35%) centered so zero words are ever truncated
-    if (innerSpan.scrollHeight > Math.max(8, div.clientHeight - 8) && boxH > 0) {
-      var parentW = div.parentElement ? div.parentElement.clientWidth || 1 : 1;
-      var parentH = div.parentElement ? div.parentElement.clientHeight || 1 : 1;
-      if (boxW > 0) {
-        var neededW = Math.min(boxW * 1.14, boxW + 26);
-        var deltaW = neededW - boxW;
-        if (deltaW > 1) {
-          var curLeftPct = parseFloat(div.style.left) || 0;
-          var deltaWPct = (deltaW / parentW) * 100;
-          div.style.left = Math.max(0.5, curLeftPct - deltaWPct / 2).toFixed(2) + "%";
-          div.style.width = ((neededW / parentW) * 100).toFixed(2) + "%";
+    var bestWrapped = applyCandidate(best);
+    if (!fitsBox(best)) {
+      hi = best;
+      best = minFont;
+      for (var step = 0; step < 9; step++) {
+        var mid = (lo + hi) / 2;
+        var candWrap = applyCandidate(mid);
+        if (fitsBox(mid)) {
+          best = mid;
+          bestWrapped = candWrap;
+          lo = mid;
+        } else {
+          hi = mid;
         }
       }
-      if (innerSpan.scrollHeight > Math.max(8, div.clientHeight - 8)) {
-        var neededH = Math.min(boxH * 1.35, innerSpan.scrollHeight + 12);
-        var deltaH = neededH - boxH;
-        if (deltaH > 1) {
-          var curTopPct = parseFloat(div.style.top) || 0;
-          var deltaHPct = (deltaH / parentH) * 100;
-          div.style.top = Math.max(0.5, curTopPct - deltaHPct / 2).toFixed(2) + "%";
-          div.style.height = ((neededH / parentH) * 100).toFixed(2) + "%";
+      bestWrapped = applyCandidate(best);
+    } else if (best < maxFont) {
+      lo = best;
+      for (var upStep = 0; upStep < 6; upStep++) {
+        var upMid = (lo + hi) / 2;
+        var upWrap = applyCandidate(upMid);
+        if (fitsBox(upMid)) {
+          best = upMid;
+          bestWrapped = upWrap;
+          lo = upMid;
+        } else {
+          hi = upMid;
         }
       }
+      bestWrapped = applyCandidate(best);
     }
+
+    // Never expand overlay box outside original text/bubble bounds; tighten line-height if very dense
+    if (!fitsBox(best)) {
+      bestWrapped = applyCandidate(minFont);
+      div.style.fontSize = minFont.toFixed(1) + "px";
+      div.style.lineHeight = "1.12";
+    }
+
+    return bestWrapped;
   }
 
   function renderImageBubbles(img, state) {
@@ -576,8 +1224,8 @@
         x2 = b.bbox[3];
       var leftPct = Math.max(0, x1 / 10);
       var topPct = Math.max(0, y1 / 10);
-      var widthPct = Math.max(5.5, (x2 - x1) / 10);
-      var heightPct = Math.max(2.6, (y2 - y1) / 10);
+      var widthPct = Math.max(1.4, (x2 - x1) / 10);
+      var heightPct = Math.max(1.4, (y2 - y1) / 10);
 
       var boxW = (widthPct / 100) * imgW;
       var boxH = (heightPct / 100) * imgH;
@@ -590,6 +1238,8 @@
           ? "vl-bubble-sfx"
           : b.boxType === "narration" || blockType === "narration"
           ? "vl-bubble-narration"
+          : b.boxType === "banner"
+          ? "vl-bubble-banner"
           : "vl-bubble-dialogue";
       div.className = "vl-ext-img-bubble " + shapeClass;
       div.setAttribute("data-vl-skip", "1");
@@ -598,28 +1248,36 @@
       div.style.width = widthPct.toFixed(2) + "%";
       div.style.height = heightPct.toFixed(2) + "%";
 
-      // Adaptive sampled background & ink colors (falls back to clean paper white)
       var bgColor =
         settings.adaptiveBubbleColors && b.bgColor ? b.bgColor : "rgb(255, 255, 255)";
+      var bgCss =
+        settings.adaptiveBubbleColors && b.bgGradient ? b.bgGradient : bgColor;
       var fgColor =
         settings.adaptiveBubbleColors && b.textColor ? b.textColor : "#111827";
       div.style.setProperty("--vl-bubble-bg", bgColor);
+      div.style.setProperty("--vl-bubble-bg-css", bgCss);
       div.style.setProperty("--vl-bubble-fg", fgColor);
 
-      // Soft organic corner radius proportional to bubble height for dialogue bubbles
       if (shapeClass === "vl-bubble-dialogue") {
-        var radiusPx = Math.max(12, Math.min(22, Math.round(Math.min(boxW, boxH) * 0.24)));
+        var radiusPx = Math.max(10, Math.round(Math.min(boxW, boxH) * 0.34));
         div.style.borderRadius = radiusPx + "px";
       }
 
       div.title = b.sourceText
-        ? "Gốc: " + b.sourceText + " (bấm để đổi gốc/dịch)"
-        : "";
+        ? "Gốc: " + b.sourceText + " (bấm để đổi gốc/dịch · giữ Alt để xem ảnh gốc)"
+        : "Giữ Alt để xem ảnh gốc";
 
       var inner = document.createElement("span");
       inner.className = "vl-ext-bubble-inner";
       inner.textContent = text;
       div.appendChild(inner);
+      state.layer.appendChild(div);
+
+      var lineCount = Math.max(1, Number(b.lineCount) || 1);
+      var sourceLineH = boxH / lineCount;
+      var areaEst = Math.sqrt((boxW * boxH) / Math.max(10, text.length * 0.95));
+      var initialFont = Math.max(10.5, Math.min(28, Math.max(sourceLineH * 0.72, areaEst)));
+      var wrappedText = fitBubbleTypography(div, inner, boxW, boxH, initialFont, text);
       if (b.sourceText) {
         (function (bubbleEl, spanEl, origTxt, trTxt) {
           var showingOrig = false;
@@ -628,15 +1286,8 @@
             showingOrig = !showingOrig;
             spanEl.textContent = showingOrig ? origTxt : trTxt;
           });
-        })(div, inner, b.sourceText, text);
+        })(div, inner, b.sourceText, wrappedText || text);
       }
-      state.layer.appendChild(div);
-
-      var lineCount = Math.max(1, Number(b.lineCount) || 1);
-      var sourceLineH = boxH / lineCount;
-      var areaEst = Math.sqrt((boxW * boxH) / Math.max(10, text.length * 0.95));
-      var initialFont = Math.max(11, Math.min(21, Math.max(sourceLineH * 0.72, areaEst)));
-      fitBubbleTypography(div, inner, boxW, boxH, initialFont);
     }
   }
 
@@ -659,7 +1310,7 @@
       if (!state.hovering) {
         state.toolbar.classList.remove("vl-visible");
       }
-      mainBtn.textContent = state.showOverlay ? "Xem ảnh gốc" : "Hiện bản dịch";
+      mainBtn.textContent = state.showOverlay ? "Ẩn dịch" : "Hiện dịch";
       mainBtn.addEventListener("click", function (ev) {
         ev.preventDefault();
         ev.stopPropagation();
@@ -667,6 +1318,26 @@
         renderImageBubbles(state.img, state);
         updateImageToolbar(state);
       });
+
+      // Press-and-hold button to peek at original raw image instantly
+      var peekBtn = document.createElement("button");
+      peekBtn.type = "button";
+      peekBtn.className = "vl-ext-img-btn";
+      peekBtn.textContent = "Giữ xem gốc";
+      peekBtn.title = "Nhấn giữ chuột (hoặc giữ phím Alt) để đối chiếu ảnh gốc";
+      var startPeek = function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setLayerPeeking(state, true);
+      };
+      var endPeek = function (ev) {
+        if (ev) ev.stopPropagation();
+        setLayerPeeking(state, false);
+      };
+      peekBtn.addEventListener("pointerdown", startPeek);
+      peekBtn.addEventListener("pointerup", endPeek);
+      peekBtn.addEventListener("pointerleave", endPeek);
+      peekBtn.addEventListener("pointercancel", endPeek);
 
       var retryBtn = document.createElement("button");
       retryBtn.type = "button";
@@ -685,6 +1356,7 @@
         badge.textContent = state.layerTag;
         state.toolbar.appendChild(badge);
       }
+      state.toolbar.appendChild(peekBtn);
       state.toolbar.appendChild(mainBtn);
       state.toolbar.appendChild(retryBtn);
       return;
@@ -754,6 +1426,7 @@
       blocks: [],
       translated: false,
       showOverlay: true,
+      peeking: false,
       loading: false,
       queued: false,
       progressText: "",
@@ -769,9 +1442,13 @@
       state.hovering = true;
       syncImageLayerPosition(img, state);
       toolbar.classList.add("vl-visible");
+      if (activePeekKey && state.translated) {
+        setLayerPeeking(state, true);
+      }
     };
     var hideHover = function () {
       state.hovering = false;
+      setLayerPeeking(state, false);
       if (!state.loading && !state.queued) {
         toolbar.classList.remove("vl-visible");
       }
@@ -804,7 +1481,6 @@
     st.queued = true;
     updateImageToolbar(st);
     mangaQueue.push(img);
-    // Keep queue ordered top-to-bottom (and LTR/RTL tie-breaker) so Page 1 feeds Chapter Context into Page 2!
     mangaQueue.sort(function (a, b) {
       var ra = a.getBoundingClientRect();
       var rb = b.getBoundingClientRect();
@@ -835,11 +1511,6 @@
     });
   }
 
-  /**
-   * Captures the already-loaded <img> pixels to a clean JPEG base64 string via <canvas>.
-   * Defeats hotlink Referer blocks, handles blob: URLs, and normalizes WebP/AVIF.
-   * Returns null silently if canvas is tainted by cross-origin CORS restrictions.
-   */
   function captureImageAsJpegBase64(img) {
     try {
       if (!img || !img.complete || !img.naturalWidth || !img.naturalHeight) return null;
@@ -916,8 +1587,8 @@
     };
 
     var watchdog = setTimeout(function () {
-      finishWithError("Dịch ảnh quá thời gian phản hồi (60s). Hãy kiểm tra kết nối hoặc bấm thử lại.");
-    }, 60000);
+      finishWithError("Dịch ảnh quá thời gian phản hồi (75s). Hãy kiểm tra kết nối hoặc bấm thử lại.");
+    }, 75000);
 
     try {
       chrome.runtime.sendMessage(
@@ -945,19 +1616,30 @@
               (chrome.runtime.lastError
                 ? "Kết nối dịch ảnh bị ngắt hoặc quá thời gian, hãy bấm thử lại."
                 : "Không thể dịch ảnh lúc này.");
-            showToast(errMsg, 3800);
+            showToast(errMsg, 4200);
             updateImageToolbar(state);
             if (onDone) onDone();
             return;
           }
           state.blocks = Array.isArray(resp.blocks) ? resp.blocks : [];
-          state.layerTag = resp.layer === 2 ? "Lớp 2 · AI" : "Lớp 1 · Offline";
+          state.layerTag = resp.fallbackFromLayer2
+            ? "Lớp 1 · Fallback"
+            : resp.layer === 2
+            ? "Lớp 2 · AI"
+            : "Lớp 1 · Offline";
           state.translated = true;
           state.showOverlay = true;
           syncImageLayerPosition(img, state);
           renderImageBubbles(img, state);
           updateImageToolbar(state);
-          if (state.blocks.length === 0) {
+          if (resp.fallbackFromLayer2) {
+            showToast("AI Lớp 2 tạm lỗi/mất mạng — đã giữ bản dịch Lớp 1 Offline.", 3200);
+          } else if (resp.missingZhPack && state.blocks.length === 0) {
+            showToast(
+              "Windows chưa cài gói OCR tiếng Trung (zh-CN). Hãy chạy Add-WindowsCapability Language.OCR~~~zh-CN~0.0.1.0.",
+              4500
+            );
+          } else if (state.blocks.length === 0) {
             showToast("Không phát hiện thoại ngoại ngữ trong ảnh này.", 2500);
           } else if (resp.quota && typeof resp.quota.remaining === "number") {
             showToast(
@@ -1004,6 +1686,76 @@
     });
   }
 
+  function handleMutations(mutations) {
+    if (isApplyingTranslation > 0) return;
+    var foundImages = false;
+    for (var i = 0; i < mutations.length; i++) {
+      var m = mutations[i];
+      if (m.type === "attributes") {
+        var target = m.target;
+        if (!target || target.nodeType !== 1) continue;
+        if (target.tagName === "IMG") {
+          foundImages = true;
+          continue;
+        }
+        if (isSkippedElement(target)) continue;
+        var attr = m.attributeName;
+        if (TOOLTIP_ATTRS.indexOf(attr) >= 0) {
+          registerTooltipAttributes(target, true);
+        } else if (pageActive && (attr === "style" || attr === "class" || attr === "aria-hidden")) {
+          if (isFloatingTooltipElement(target)) {
+            scanTextRoot(target, true);
+          }
+        }
+        continue;
+      }
+
+      if (m.type === "characterData") {
+        var tNode = m.target;
+        if (!tNode || tNode.nodeType !== 3) continue;
+        var pEl = tNode.parentElement;
+        if (!pEl || isSkippedElement(pEl)) continue;
+        var existing = entryByTextNode.get(tNode);
+        var curRaw = tNode.nodeValue || "";
+        if (existing && existing.kind === "text") {
+          var expected = existing.lead + existing.translated + existing.trail;
+          if (curRaw !== expected && curRaw !== existing.originalRaw && !shouldSkipText(curRaw)) {
+            var parts = splitWhitespace(curRaw);
+            if (parts.core && !shouldSkipText(parts.core)) {
+              existing.originalRaw = curRaw;
+              existing.lead = parts.lead;
+              existing.core = parts.core;
+              existing.trail = parts.trail;
+              existing.translated = "";
+              existing.queued = true;
+              if (pageActive) enqueueEntry(existing, isFloatingTooltipElement(pEl));
+            }
+          }
+        } else if (!trackedNodes.has(tNode)) {
+          registerTextNode(tNode, isFloatingTooltipElement(pEl));
+        }
+        continue;
+      }
+
+      var added = m.addedNodes;
+      for (var j = 0; j < added.length; j++) {
+        var n = added[j];
+        if (n.nodeType === 3) {
+          var urgentText = Boolean(n.parentElement && isFloatingTooltipElement(n.parentElement));
+          registerTextNode(n, urgentText);
+        } else if (n.nodeType === 1 && !isSkippedElement(n)) {
+          if (n.tagName === "IMG") foundImages = true;
+          else if (n.querySelector && n.querySelector("img")) foundImages = true;
+          scanTextRoot(n, isFloatingTooltipElement(n));
+        }
+      }
+    }
+    if (foundImages) {
+      if (imgScanTimer) clearTimeout(imgScanTimer);
+      imgScanTimer = setTimeout(scanImages, 200);
+    }
+  }
+
   function setupObservers() {
     imgResizeObserver = new ResizeObserver(function () {
       syncAllImagePositions();
@@ -1042,6 +1794,57 @@
       { passive: true, capture: true }
     );
 
+    // Debounced hover listener for native HTML tooltips & delayed JS/React Portal tooltips (e.g. Pixiv)
+    var hoverTooltipTimer = null;
+    var hoverPortalTimer1 = null;
+    var hoverPortalTimer2 = null;
+    document.addEventListener(
+      "mouseover",
+      function (ev) {
+        if (!pageActive) return;
+        var target = ev.target;
+        if (!target || target.nodeType !== 1 || isSkippedElement(target)) return;
+        if (hoverTooltipTimer) clearTimeout(hoverTooltipTimer);
+        hoverTooltipTimer = setTimeout(function () {
+          var cur = target;
+          var steps = 0;
+          while (cur && cur.nodeType === 1 && steps < 4) {
+            registerTooltipAttributes(cur, true);
+            cur = cur.parentElement;
+            steps++;
+          }
+          if (hoverPortalTimer1) clearTimeout(hoverPortalTimer1);
+          if (hoverPortalTimer2) clearTimeout(hoverPortalTimer2);
+          hoverPortalTimer1 = setTimeout(scanFloatingPortalsUrgent, 90);
+          hoverPortalTimer2 = setTimeout(scanFloatingPortalsUrgent, 240);
+        }, 35);
+      },
+      { passive: true }
+    );
+
+    // Keyboard Hold-to-Peek original image: hold Alt while hovering any translated comic image
+    window.addEventListener("keydown", function (ev) {
+      if (ev.key === "Alt" && !activePeekKey) {
+        activePeekKey = true;
+        trackedImages.forEach(function (st) {
+          if (st.translated && st.hovering) {
+            setLayerPeeking(st, true);
+          }
+        });
+      }
+    });
+    var releasePeekKey = function () {
+      if (!activePeekKey) return;
+      activePeekKey = false;
+      trackedImages.forEach(function (st) {
+        if (st.peeking) setLayerPeeking(st, false);
+      });
+    };
+    window.addEventListener("keyup", function (ev) {
+      if (ev.key === "Alt") releasePeekKey();
+    });
+    window.addEventListener("blur", releasePeekKey);
+
     // Fallback hover hit-test so manga sites placing transparent click overlays above <img> still trigger toolbar
     var lastHoverCheckAt = 0;
     document.addEventListener(
@@ -1068,9 +1871,11 @@
               state.hovering = true;
               syncImageLayerPosition(img, state);
               state.toolbar.classList.add("vl-visible");
+              if (activePeekKey && state.translated) setLayerPeeking(state, true);
             }
           } else if (state.hovering && !state.layer.contains(ev.target)) {
             state.hovering = false;
+            setLayerPeeking(state, false);
             if (!state.loading && !state.queued) {
               state.toolbar.classList.remove("vl-visible");
             }
@@ -1081,36 +1886,17 @@
     );
 
     if (document.body) {
-      mutationObserver = new MutationObserver(function (mutations) {
-        var foundImages = false;
-        for (var i = 0; i < mutations.length; i++) {
-          var m = mutations[i];
-          if (m.type === "attributes" && m.target && m.target.tagName === "IMG") {
-            foundImages = true;
-            continue;
-          }
-          var added = m.addedNodes;
-          for (var j = 0; j < added.length; j++) {
-            var n = added[j];
-            if (n.nodeType === 3) {
-              registerTextNode(n);
-            } else if (n.nodeType === 1 && !isSkippedElement(n)) {
-              if (n.tagName === "IMG") foundImages = true;
-              else if (n.querySelector && n.querySelector("img")) foundImages = true;
-              scanTextRoot(n);
-            }
-          }
-        }
-        if (foundImages) {
-          if (imgScanTimer) clearTimeout(imgScanTimer);
-          imgScanTimer = setTimeout(scanImages, 200);
-        }
-      });
+      mutationObserver = new MutationObserver(handleMutations);
       mutationObserver.observe(document.body, {
         childList: true,
         subtree: true,
+        characterData: true,
         attributes: true,
-        attributeFilter: ["src", "srcset", "data-src"]
+        attributeFilter: [
+          "src", "srcset", "data-src",
+          "title", "aria-label", "data-tooltip", "data-original-title", "data-title",
+          "aria-hidden", "style", "class"
+        ]
       });
     }
   }
@@ -1260,8 +2046,13 @@
         prevLang !== settings.sourceLang ||
         prevGloss !== JSON.stringify(settings.glossary || []);
 
-      if (needRetranslate && pageActive) {
-        retranslatePage();
+      if (needRetranslate) {
+        if (pageActive) {
+          retranslatePage();
+        } else {
+          retranslateTranslatedImages();
+          applyAllDisplayModes();
+        }
       } else {
         applyAllDisplayModes();
       }
@@ -1272,6 +2063,7 @@
     if (msg.type === "vl:retranslate") {
       if (!pageActive) {
         startPageTranslation();
+        retranslateTranslatedImages();
       } else {
         retranslatePage();
       }

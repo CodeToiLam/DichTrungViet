@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
 export default defineConfig({
+  root: import.meta.dirname,
   plugins: [react(), tailwindcss()],
   server: {
     hmr: false

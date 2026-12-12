@@ -17,8 +17,11 @@ const { MultiLangEngine, detectLanguage, katakanaToRomaji } = mod;
 
 function loadMultiLangEngine() {
   const dictDir = path.resolve(import.meta.dirname, "../../VietLensExtension/dict");
-  const readGz = (name: string) =>
-    zlib.gunzipSync(fs.readFileSync(path.join(dictDir, name))).toString("utf8");
+  const readGz = (name: string) => {
+    const full = path.join(dictDir, name);
+    if (!fs.existsSync(full)) return "";
+    return zlib.gunzipSync(fs.readFileSync(full)).toString("utf8");
+  };
 
   const engine = new MultiLangEngine();
   engine.loadFromTexts({
@@ -26,6 +29,7 @@ function loadMultiLangEngine() {
     lnTsv: readGz("luatnhan.tsv.gz"),
     hvTsv: readGz("hanviet.tsv.gz"),
     namesTsv: readGz("names.tsv.gz"),
+    namesOverrideTsv: readGz("names_override.tsv.gz"),
     javiTsv: readGz("javi.tsv.gz"),
     enviTsv: readGz("envi.tsv.gz")
   });
@@ -38,6 +42,7 @@ test("MultiLangEngine loads all 3 language dictionaries (Chinese primary, Japane
   assert.equal(engine.stats.zh.loaded, true);
   assert.equal(engine.stats.ja.loaded, true);
   assert.equal(engine.stats.en.loaded, true);
+  assert.ok(engine.stats.zh.namesOverrideCount >= 500, "Expected Names Override entries");
   assert.ok(engine.stats.ja.count >= 800, "Expected rich Japanese offline dictionary");
   assert.ok(engine.stats.en.count >= 600, "Expected solid English offline dictionary");
 });
@@ -49,9 +54,13 @@ test("detectLanguage enforces priority: Chinese primary -> Japanese secondary ->
   // Pure Kanji respects explicit Japanese selection when user selects ja
   assert.equal(detectLanguage("魔王城", "ja"), "ja");
   assert.equal(detectLanguage("魔王城", "auto"), "zh");
+  // Pixiv Chinese-only mode NEVER misclassifies Japanese Kana+Kanji as Chinese
+  assert.equal(detectLanguage("異世界の冒険", "zh"), "ja");
+  // OCR mode tolerates a single stray Katakana noise mark inside >= 4 Hanzi
+  assert.equal(detectLanguage("師兄小心後面ー", "zh", { isOcr: true }), "zh");
 });
 
-test("Chinese primary engine handles Traditional Chinese fallback and manga dialogue overrides", () => {
+test("Chinese primary engine handles Traditional Chinese fallback, Pixiv Japanese skip, and OCR bubbles", () => {
   const engine = loadMultiLangEngine();
   const trad = engine.translate("師兄小心！這個人太強了！", "zh", []);
   assert.equal(trad.lang, "zh");
@@ -61,6 +70,16 @@ test("Chinese primary engine handles Traditional Chinese fallback and manga dial
   const slang = engine.translate("混蛋，怎么回事！", "zh", []);
   assert.match(slang.text, /khốn kiếp/i);
   assert.match(slang.text, /chuyện gì thế này/i);
+
+  // In explicit zh mode, Japanese Kana+Kanji text is skipped untouched instead of mangled
+  const jpOnPixiv = engine.translate("異世界の冒険", "zh", []);
+  assert.equal(jpOnPixiv.skipped, true);
+  assert.equal(jpOnPixiv.text, "異世界の冒険");
+
+  // OCR mode translates broken Chinese OCR bubbles cleanly via shared offline engine
+  const ocrBubble = engine.translate("美 杜\n莎", "zh", [], { isOcr: true });
+  assert.equal(ocrBubble.lang, "zh");
+  assert.equal(ocrBubble.text, "Medusa");
 });
 
 test("Japanese offline engine handles deconjugation, possessive swap, Shinjitai HanViet, and Katakana", () => {

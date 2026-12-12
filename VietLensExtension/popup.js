@@ -196,6 +196,11 @@ function renderQuotaAndCapabilities() {
   if (cachedCapabilities.browser && cachedCapabilities.browser.hasTextDetector) {
     ocrParts.push("TextDetector");
   }
+  if (cachedCapabilities.browser && cachedCapabilities.browser.hasPpocr) {
+    ocrParts.push("PP-OCRv4");
+  } else if (cachedCapabilities.browser && cachedCapabilities.browser.hasWasmOcr) {
+    ocrParts.push("WASM-OCR");
+  }
   if (cachedCapabilities.browser && cachedCapabilities.browser.hasTranslator) {
     ocrParts.push("ChromeAI");
   }
@@ -203,7 +208,7 @@ function renderQuotaAndCapabilities() {
   const ocrSummary =
     ocrParts.length > 0
       ? ocrParts.join(" + ")
-      : "Chưa bật WinOCR (chạy win-ocr-host/install-win-ocr.bat)";
+      : "Chưa sẵn sàng";
   elOfflineCapsInfo.textContent = `Offline [${parts.join(" · ") || "..."}] · OCR: ${ocrSummary}`;
 }
 

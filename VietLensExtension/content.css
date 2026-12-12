@@ -45,43 +45,54 @@
 /* Base comic overlay bubble — adaptive paper/ink colors & soft feathered edge */
 .vl-ext-img-bubble {
   --vl-bubble-bg: rgb(255, 255, 255);
+  --vl-bubble-bg-css: var(--vl-bubble-bg);
   --vl-bubble-fg: #111827;
   position: absolute;
   box-sizing: border-box;
-  background: var(--vl-bubble-bg);
+  background: var(--vl-bubble-bg-css, var(--vl-bubble-bg));
   color: var(--vl-bubble-fg);
   border: none;
-  border-radius: 16px;
-  padding: 4px 6px;
+  border-radius: 10px;
+  padding: 6%;
   display: flex;
   align-items: center;
   justify-content: center;
   text-align: center;
   font-family: "Be Vietnam Pro", "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
   font-weight: 600;
-  line-height: 1.24;
+  line-height: 1.22;
   letter-spacing: -0.01em;
-  word-break: break-word;
-  overflow-wrap: anywhere;
-  text-wrap: balance;
-  overflow: visible;
+  word-break: normal;
+  overflow-wrap: normal;
+  white-space: pre-line;
+  overflow: hidden;
   cursor: pointer;
-  /* Soft feathered glow matching sampled bubble color so it blends like clean redrawing */
-  box-shadow: 0 0 7px 3px var(--vl-bubble-bg);
+  /* Crisp 1px feathering matching bubble paper with zero outer cloud spillover */
+  box-shadow: 0 0 1px 0 var(--vl-bubble-bg);
   pointer-events: auto;
   user-select: text;
-  transition: opacity 140ms ease;
+  transition: opacity 130ms ease;
+}
+
+.vl-ext-img-layer.vl-peeking-original .vl-ext-img-bubble {
+  opacity: 0 !important;
+  pointer-events: none !important;
 }
 
 .vl-ext-img-bubble.vl-bubble-dialogue {
-  border-radius: 18px;
+  border-radius: 36% / 28%;
 }
 
 .vl-ext-img-bubble.vl-bubble-narration {
   border-radius: 4px;
-  padding: 5px 7px;
   font-weight: 500;
-  box-shadow: 0 0 3px 1.5px var(--vl-bubble-bg);
+  box-shadow: 0 0 1px 0 var(--vl-bubble-bg);
+}
+
+.vl-ext-img-bubble.vl-bubble-banner {
+  border-radius: 4px;
+  font-weight: 600;
+  box-shadow: 0 0 1px 0 var(--vl-bubble-bg);
 }
 
 .vl-ext-img-bubble.vl-bubble-sfx {

@@ -163,6 +163,8 @@ app.post("/api/reset-devices", async (req, res) => {
 
 if (!IS_PROD) {
   const vite = await createViteServer({
+    root: __dirname,
+    configFile: path.resolve(__dirname, "vite.config.ts"),
     server: { middlewareMode: true, hmr: false },
     appType: "spa"
   });
@@ -170,7 +172,7 @@ if (!IS_PROD) {
 } else {
   const distDir = path.resolve(__dirname, "dist");
   app.use(express.static(distDir));
-  app.get("*", (_req, res) => {
+  app.use((_req, res) => {
     res.sendFile(path.join(distDir, "index.html"));
   });
 }

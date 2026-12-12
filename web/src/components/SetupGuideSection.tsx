@@ -15,7 +15,7 @@ const STEPS = [
     title: "Lớp 1 Offline (Trung · Nhật · Anh) & 10 ảnh/ngày",
     items: [
       "Nhấn Alt + T để dịch trang web offline (ưu tiên Trung chính → Nhật phụ → Anh cơ bản).",
-      "Chạy VietLensExtension/win-ocr-host/install-win-ocr.bat (1 click) để bật Windows Native OCR cho 10 lượt dịch ảnh offline miễn phí/ngày."
+      "Dịch ảnh truyện miễn phí (10 ảnh/ngày) chạy ngay với bộ OCR WASM tích hợp sẵn trong tiện ích (tùy chọn chạy install-win-ocr.bat nếu muốn tăng tốc bằng Windows Native OCR)."
     ]
   },
   {

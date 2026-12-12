@@ -25,7 +25,16 @@
     throw new Error("VietPhraseEngine must be loaded before multi-lang-engine.js");
   }
 
-  const { VietPhraseEngine, containsHanzi, isChineseText, isHanziCode, parseChineseNumber, readGzipText } = vpMod;
+  const {
+    VietPhraseEngine,
+    containsHanzi,
+    isChineseText,
+    isHanziCode,
+    isLikelyJapaneseText,
+    preprocessChineseOcrText,
+    parseChineseNumber,
+    readGzipText
+  } = vpMod;
 
   const KANA_RE = /[\u3040-\u30ff]/;
   const HIRAGANA_RE = /[\u3040-\u309f]/;
@@ -177,13 +186,13 @@
    *   2. Japanese (ja) — Contains Hiragana/Katakana
    *   3. English (en) — Latin words without Vietnamese diacritics
    */
-  function detectLanguage(text, preferredLang) {
+  function detectLanguage(text, preferredLang, options) {
     const s = String(text || "").trim();
     if (!s) return "other";
 
-    if (KANA_RE.test(s)) return "ja";
+    if (isLikelyJapaneseText(s, options)) return "ja";
     if (HANGUL_RE.test(s)) return "other";
-    if (isChineseText(s)) {
+    if (isChineseText(s, options)) {
       // If user explicitly forced Japanese on an all-Kanji Japanese title/heading, respect "ja"
       if (preferredLang === "ja") return "ja";
       return "zh";
@@ -202,12 +211,12 @@
   // =========================================================================
 
   const JA_PARTICLES = new Map([
-    ["は", "thì"],
+    ["は", ""],
     ["が", ""],
     ["を", ""],
-    ["に", "tại"],
+    ["に", "vào"],
     ["へ", "tới"],
-    ["で", "ở"],
+    ["で", "bằng"],
     ["と", "và"],
     ["や", "và"],
     ["も", "cũng"],
@@ -228,7 +237,7 @@
     ["けれど", "nhưng"],
     ["のに", "thế mà"],
     ["ので", "vì"],
-    ["ため", "để"],
+    ["ため", "nên"],
     ["って", "rằng"],
     ["だけ", "chỉ"],
     ["しか", "chỉ"],
@@ -236,6 +245,99 @@
     ["ほど", "đến mức"],
     ["くらい", "khoảng"],
     ["ぐらい", "khoảng"]
+  ]);
+
+  const JA_DEMONSTRATIVES = new Map([
+    ["この", "này"],
+    ["その", "đó"],
+    ["あの", "kia"],
+    ["どの", "nào"]
+  ]);
+
+  const JA_MANGA_CORE_MAP = new Map([
+    ["こいつ", "tên này"],
+    ["そいつ", "tên đó"],
+    ["あいつ", "tên kia"],
+    ["どいつ", "tên nào"],
+    ["お前", "ngươi"],
+    ["おまえ", "ngươi"],
+    ["貴様", "ngươi"],
+    ["てめえ", "mày"],
+    ["俺", "ta"],
+    ["おれ", "ta"],
+    ["僕", "tôi"],
+    ["ぼく", "tôi"],
+    ["あたし", "tôi"],
+    ["わし", "ta"],
+    ["みんな", "mọi người"],
+    ["皆", "mọi người"],
+    ["まず", "trước hết"],
+    ["まずは", "trước tiên"],
+    ["なら", "nếu vậy"],
+    ["ならば", "nếu thế thì"],
+    ["しかし", "nhưng"],
+    ["だが", "nhưng mà"],
+    ["でも", "nhưng"],
+    ["だって", "tại vì"],
+    ["それに", "hơn nữa"],
+    ["しかも", "lại còn"],
+    ["つまり", "nghĩa là"],
+    ["さえ", "thậm chí"],
+    ["すら", "ngay cả"],
+    ["まだ", "vẫn"],
+    ["もう", "đã"],
+    ["ずっと", "suốt"],
+    ["もっと", "hơn nữa"],
+    ["少し", "một chút"],
+    ["ちょっと", "chút"],
+    ["ちゃんと", "đàng hoàng"],
+    ["しっかり", "thật kỹ"],
+    ["わざと", "cố tình"],
+    ["どうせ", "đằng nào cũng"],
+    ["せめて", "ít nhất"],
+    ["せっかく", "cất công"],
+    ["とにかく", "dù sao thì"],
+    ["とりあえず", "tạm thời"],
+    ["まさか", "không lẽ"],
+    ["やはり", "quả nhiên"],
+    ["やっぱり", "quả nhiên"],
+    ["本当", "thật"],
+    ["ほんと", "thật"],
+    ["嘘", "nói dối"],
+    ["うそ", "không đời nào"],
+    ["そうか", "vậy sao"],
+    ["なるほど", "ra vậy"],
+    ["残念", "tiếc thật"],
+    ["大変", "nguy rồi"],
+    ["無理", "không thể"],
+    ["絶対", "tuyệt đối"],
+    ["今", "bây giờ"],
+    ["いま", "bây giờ"],
+    ["さっき", "lúc nãy"],
+    ["踏む", "giẫm"],
+    ["離す", "buông ra"],
+    ["吐く", "khai ra"],
+    ["見ろ", "xem đi"],
+    ["見て", "nhìn đi"],
+    ["待て", "đứng lại"],
+    ["待って", "đợi đã"],
+    ["やめろ", "dừng lại"],
+    ["やめて", "dừng lại"],
+    ["動くな", "đứng yên"],
+    ["黙れ", "im đi"],
+    ["馬鹿", "đồ ngốc"],
+    ["バカ", "đồ ngốc"],
+    ["アホ", "đồ ngốc"],
+    ["くそ", "chết tiệt"],
+    ["ちくしょう", "khốn kiếp"],
+    ["おい", "này"],
+    ["ねえ", "này"],
+    ["あっ", "á"],
+    ["あぁ", "a..."],
+    ["んっ", "ư..."],
+    ["っっ", "hự!"],
+    ["くっ", "hừ"],
+    ["ぐっ", "khự"]
   ]);
 
   const JA_PUNCT_MAP = new Map([
@@ -314,6 +416,7 @@
       if (!term) return null;
       if (glossMap && glossMap.has(term)) return glossMap.get(term);
       if (this._dict.has(term)) return this._dict.get(term);
+      if (JA_MANGA_CORE_MAP.has(term)) return JA_MANGA_CORE_MAP.get(term);
       return null;
     }
 
@@ -325,7 +428,13 @@
         mapped += SHINJITAI_MAP[str[i]] || str[i];
       }
       if (this._vpEngine && this._vpEngine._loaded) {
+        if (this._vpEngine._namesOverride && this._vpEngine._namesOverride.has(mapped)) {
+          return this._vpEngine._namesOverride.get(mapped);
+        }
         if (this._vpEngine._names.has(mapped)) return this._vpEngine._names.get(mapped);
+        if (this._vpEngine._vpSmooth && this._vpEngine._vpSmooth.has(mapped)) {
+          return this._vpEngine._vpSmooth.get(mapped);
+        }
         if (this._vpEngine._vietPhrase.has(mapped)) return this._vpEngine._vietPhrase.get(mapped);
       }
 
@@ -364,10 +473,17 @@
         [/てしまった$/, ["", "る"], "đã ", " mất rồi"],
         [/ちゃう$/, ["", "る"], "", " mất"],
         [/ちゃった$/, ["", "る"], "đã ", " mất rồi"],
+        [/っている$/, ["う", "つ", "る"], "đang ", ""],
+        [/ってる$/, ["う", "つ", "る"], "đang ", ""],
+        [/いてる$/, ["く"], "đang ", ""],
+        [/いでる$/, ["ぐ"], "đang ", ""],
+        [/んでる$/, ["む", "ぶ", "ぬ"], "đang ", ""],
+        [/してる$/, ["す"], "đang ", ""],
         [/ている$/, ["", "る"], "đang ", ""],
         [/てる$/, ["", "る"], "đang ", ""],
         [/ていた$/, ["", "る"], "đã đang ", ""],
         [/てた$/, ["", "る"], "đã đang ", ""],
+        [/って$/, ["う", "つ", "る"], "", ""],
         [/て$/, ["", "る"], "", ""],
         [/で$/, ["", "る"], "", ""],
         [/なかった$/, ["", "る"], "đã không ", ""],
@@ -376,6 +492,12 @@
         [/だ$/, ["", "る"], "đã ", ""],
         [/られる$/, ["", "る"], "có thể ", ""],
         [/れる$/, ["", "る"], "bị ", ""],
+        [/ろ$/, ["る"], "", " đi"],
+        [/め$/, ["む"], "", " đi"],
+        [/け$/, ["く"], "", " đi"],
+        [/せ$/, ["す"], "", " đi"],
+        [/すりゃ$/, ["する"], "nếu ", ""],
+        [/すれば$/, ["する"], "nếu ", ""],
         [/くない$/, ["い"], "không ", ""],
         [/かった$/, ["い"], "đã ", ""],
         [/く$/, ["い"], "", ""]
@@ -446,16 +568,88 @@
       });
       s = s.replace(/([0-9]{4})年([0-9]{1,2})月([0-9]{1,2})日/g, "\u0001ngày $3 tháng $2 năm $1\u0002");
       s = s.replace(/([0-9]{1,3})歳/g, "\u0001$1 tuổi\u0002");
-      // Common Japanese multi-word grammar endings
+
+      // Common manga conversational expressions, idioms & loanwords
+      const mangaPhrases = [
+        [/あっ+やあ+…*/g, "Á á..."],
+        [/^(?:あ|あっ)[、,\s…]*$/g, "Á!"],
+        [/^っっ+$/g, "Hự!"],
+        [/どもっす/g, "chào ạ"],
+        [/^(?:お|おお)[、,\s]+/g, "Ồ, "],
+        [/せ[、,\s]+先生/g, "Th-thầy"],
+        [/これを見ろ/g, "Nhìn cái này xem"],
+        [/お前の足で踏め/g, "giẫm lên bằng chân của ngươi đi"],
+        [/手を離して/g, "buông tay ra"],
+        [/そうか[、,\s]*残念/g, "Vậy sao, tiếc thật"],
+        [/ならまずは/g, "Nếu vậy trước tiên là"],
+        [/くすぐり拷問/g, "tra tấn cù lét"],
+        [/くすぐり/g, "cù lét"],
+        [/拷問/g, "tra tấn"],
+        [/実践/g, "thực chiến"],
+        [/侮るな/g, "đừng coi thường"],
+        [/れっきとした/g, "chính hiệu"],
+        [/本来であれば/g, "Bình thường thì"],
+        [/媚薬ローション/g, "lotion kích dục"],
+        [/媚薬/g, "thuốc kích dục"],
+        [/ローション/g, "lotion"],
+        [/マニュアル/g, "sổ tay hướng dẫn"],
+        [/シナリオ/g, "kịch bản"],
+        [/スパイ役/g, "vai gián điệp"],
+        [/スパイ/g, "gián điệp"],
+        [/ちなみに/g, "nhân tiện"],
+        [/手を抜くような真似はするなよ/g, "đừng có giả vờ nương tay đấy"],
+        [/手を抜く/g, "nương tay"],
+        [/ぶ厚っ+/g, "dày cộm"],
+        [/どれどれ/g, "xem nào"],
+        [/入っているからな/g, "có trong đó đấy"],
+        [/しっかり(?:と)?/g, "thật kỹ"],
+        [/頭に叩き込んでおけ/g, "hãy ghi nhớ thật kỹ vào đầu"],
+        [/書いてある/g, "đã ghi sẵn"],
+        [/用いるが/g, "sẽ dùng nhưng"],
+        [/用いる/g, "dùng"],
+        [/がゆえに/g, "vì quá mạnh"],
+        [/ゆえに/g, "vì"],
+        [/強力(?:が)?ゆえに/g, "vì quá mạnh"],
+        [/扱い(?:が)?難しいため/g, "khó kiểm soát nên"],
+        [/今回は?/g, "lần này"],
+        [/未使用とする/g, "không dùng"],
+        [/あるんすか/g, "có tác dụng không"],
+        [/んすか/g, "phải không"],
+        [/詳しくはこのマニュアルに/g, "Chi tiết đã ghi trong sổ tay hướng dẫn này"],
+        [/詳しくは/g, "Chi tiết thì"],
+        [/相手だからと言って/g, "vì đối thủ là tôi mà"],
+        [/いいか[、,\s]*/g, "Nghe đây, "],
+        [/せ[、,\s]+先生/g, "Th-thầy"],
+        [/もちろん|当然だ/g, "Đương nhiên rồi"],
+        [/どうだ/g, "thế nào"]
+      ];
+      for (let i = 0; i < mangaPhrases.length; i++) {
+        s = s.replace(mangaPhrases[i][0], ` \u0001${mangaPhrases[i][1]}\u0002 `);
+      }
+
+      // Copula predicate pattern: "A は B だ" -> "A là B"
+      s = s.replace(
+        /([^。！？!?\n]+?)は([^。！？!?\n]+?)(?:なんだ|のだ|んだ|だ)(?=[。！？!?\s…,.]|$)/g,
+        "$1 \u0001là\u0002 $2"
+      );
+
+      // Common Japanese grammar endings & copulas
       s = s.replace(/ことができる/g, " \u0001có thể\u0002 ");
       s = s.replace(/かもしれない/g, " \u0001có lẽ\u0002 ");
       s = s.replace(/なければならない|なきゃ/g, " \u0001phải\u0002 ");
       s = s.replace(/じゃないか|ではないか/g, " \u0001chẳng phải sao?\u0002");
       s = s.replace(/じゃない|ではない/g, " \u0001không phải\u0002 ");
-      s = s.replace(/ですか/g, "\u0001phải không?\u0002");
-      s = s.replace(/ですね/g, "\u0001nhỉ\u0002");
-      s = s.replace(/ですよ/g, "\u0001đấy\u0002");
+      s = s.replace(/っすか/g, " \u0001phải không?\u0002");
+      s = s.replace(/っす/g, " \u0001ạ\u0002");
+      s = s.replace(/ですか/g, " \u0001phải không?\u0002");
+      s = s.replace(/ですね/g, " \u0001nhỉ\u0002");
+      s = s.replace(/ですよ/g, " \u0001đấy\u0002");
       s = s.replace(/です/g, "");
+      s = s.replace(/(?:なんだ|のだ|んだ|だ)(?=[。！？!?\s…,.]|$)/g, "");
+      s = s.replace(/(?:っ\s*て|って)/g, " ");
+      s = s.replace(/(?:…|\.\.\.)\s*て(?=\s|$|[このそのあの])/g, "… ý là ");
+      s = s.replace(/え(?=[？?])/g, " \u0001hả\u0002");
+      s = s.replace(/[っ]+(?=[。！？!?\s…,.]|$)/g, "");
       return s;
     }
 
@@ -564,6 +758,10 @@
           items.push({ kind: "no", text: "của" });
           continue;
         }
+        if (JA_DEMONSTRATIVES.has(raw)) {
+          items.push({ kind: "dem", text: JA_DEMONSTRATIVES.get(raw) });
+          continue;
+        }
         if (JA_PARTICLES.has(raw)) {
           const p = JA_PARTICLES.get(raw);
           if (p) items.push({ kind: "particle", text: p });
@@ -606,11 +804,15 @@
           continue;
         }
 
+        // Drop isolated 1-char Hiragana noise that has no dictionary or particle meaning
+        if (/^[ぁ-ん]$/.test(raw)) {
+          continue;
+        }
         items.push({ kind: "word", text: raw });
       }
 
-      // Light syntactic swap for "A の B" -> "B của A" when A and B are adjacent words
-      const reordered = [];
+      // 1) Swap "A の B" -> "B của A" when A and B are adjacent words
+      const noSwapped = [];
       for (let i = 0; i < items.length; i++) {
         if (
           i + 2 < items.length &&
@@ -618,11 +820,33 @@
           items[i + 1].kind === "no" &&
           items[i + 2].kind === "word"
         ) {
-          reordered.push({ kind: "word", text: `${items[i + 2].text} của ${items[i].text}` });
+          const leftTxt = items[i].text;
+          const rightTxt = items[i + 2].text;
+          if (/^của\s/i.test(rightTxt) || /\bcủa$/i.test(leftTxt)) {
+            noSwapped.push({ kind: "word", text: `${rightTxt} ${leftTxt}` });
+          } else {
+            noSwapped.push({ kind: "word", text: `${rightTxt} của ${leftTxt}` });
+          }
           i += 2;
         } else {
-          reordered.push(items[i]);
+          noSwapped.push(items[i]);
         }
+      }
+
+      // 2) Swap Japanese demonstratives ("この/その/あの/どの + Noun" -> "Noun + này/đó/kia/nào")
+      const reordered = [];
+      for (let i = 0; i < noSwapped.length; i++) {
+        const cur = noSwapped[i];
+        if (cur.kind === "dem") {
+          let nextIdx = i + 1;
+          while (nextIdx < noSwapped.length && noSwapped[nextIdx].kind === "space") nextIdx++;
+          if (nextIdx < noSwapped.length && noSwapped[nextIdx].kind === "word") {
+            reordered.push({ kind: "word", text: `${noSwapped[nextIdx].text} ${cur.text}` });
+            i = nextIdx;
+            continue;
+          }
+        }
+        reordered.push(cur);
       }
 
       let out = "";
@@ -642,12 +866,13 @@
       }
 
       out = out
+        .replace(/\bcủa\s+của\b/gi, "của")
+        .replace(/(^|[^\p{L}])([\p{L}]+)\s+\2(?=$|[^\p{L}])/giu, "$1$2")
         .replace(/\s{2,}/g, " ")
         .replace(/\s+([,.!?;:])/g, "$1")
+        .replace(/([?!.])\s*([?!.])/g, "$1")
         .trim();
-      if (out.length > 0 && /\p{L}/u.test(out[0])) {
-        out = out[0].toUpperCase() + out.slice(1);
-      }
+      out = out.replace(/(^|[.!?]\s+)(\p{Ll})/gu, (_m, prefix, ch) => prefix + ch.toUpperCase());
       return out || line;
     }
 
@@ -1003,8 +1228,8 @@
       };
     }
 
-    loadFromTexts({ vpTsv, lnTsv, hvTsv, namesTsv, javiTsv, enviTsv }) {
-      this.zh.loadFromTexts(vpTsv, lnTsv, hvTsv, namesTsv);
+    loadFromTexts({ vpTsv, lnTsv, hvTsv, namesTsv, namesOverrideTsv, vpSmoothTsv, javiTsv, enviTsv }) {
+      this.zh.loadFromTexts(vpTsv, lnTsv, hvTsv, namesTsv, { namesOverrideTsv, vpSmoothTsv });
       if (javiTsv) this.ja.loadFromText(javiTsv);
       if (enviTsv) this.en.loadFromText(enviTsv);
       this._loaded = this.zh.stats.loaded || this.ja.stats.loaded || this.en.stats.loaded;
@@ -1014,15 +1239,32 @@
       if (this._loaded) return;
       if (!this._loadPromise) {
         this._loadPromise = Promise.all([
-          readGzipText("dict/vietphrase.tsv.gz"),
-          readGzipText("dict/luatnhan.tsv.gz"),
-          readGzipText("dict/hanviet.tsv.gz"),
+          readGzipText("dict/vietphrase.tsv.gz").catch((err) => {
+            console.warn(
+              "[VietLens][MultiLang] Không tìm thấy dict/vietphrase.tsv.gz, dùng Smooth + Names + LuatNhan + HanViet:",
+              err && err.message
+            );
+            return "";
+          }),
+          readGzipText("dict/luatnhan.tsv.gz").catch(() => ""),
+          readGzipText("dict/hanviet.tsv.gz").catch(() => ""),
           readGzipText("dict/names.tsv.gz").catch(() => ""),
+          readGzipText("dict/names_override.tsv.gz").catch(() => ""),
+          readGzipText("dict/vietphrase_smooth.tsv.gz").catch(() => ""),
           readGzipText("dict/javi.tsv.gz").catch(() => ""),
           readGzipText("dict/envi.tsv.gz").catch(() => "")
         ])
-          .then(([vpTsv, lnTsv, hvTsv, namesTsv, javiTsv, enviTsv]) => {
-            this.loadFromTexts({ vpTsv, lnTsv, hvTsv, namesTsv, javiTsv, enviTsv });
+          .then(([vpTsv, lnTsv, hvTsv, namesTsv, namesOverrideTsv, vpSmoothTsv, javiTsv, enviTsv]) => {
+            this.loadFromTexts({
+              vpTsv,
+              lnTsv,
+              hvTsv,
+              namesTsv,
+              namesOverrideTsv,
+              vpSmoothTsv,
+              javiTsv,
+              enviTsv
+            });
           })
           .catch((err) => {
             this._loadPromise = null;
@@ -1032,27 +1274,35 @@
       await this._loadPromise;
     }
 
-    translate(text, preferredLang, glossary) {
-      const s = String(text || "").trim();
-      if (!s) return { text: "", lang: "other" };
-      const lang = detectLanguage(s, preferredLang || "auto");
+    translate(text, preferredLang, glossary, options) {
+      const raw = String(text || "").trim();
+      if (!raw) return { text: "", lang: "other" };
+      const isOcr = Boolean(options && options.isOcr);
+      const lang = detectLanguage(raw, preferredLang || "auto", options);
+
+      // Pixiv Japanese protection: if user explicitly chose Chinese ("zh") and text is Japanese (Kana), skip!
+      if (preferredLang === "zh" && lang === "ja") {
+        return { text: raw, lang: "ja", skipped: true };
+      }
+
       if (lang === "zh") {
-        return { text: this.zh.translate(s, glossary) || s, lang: "zh" };
+        const prepared = isOcr ? preprocessChineseOcrText(raw) : raw;
+        return { text: this.zh.translate(prepared, glossary, options) || raw, lang: "zh", normalizedSource: prepared };
       }
       if (lang === "ja") {
-        return { text: this.ja.translate(s, glossary) || s, lang: "ja" };
+        return { text: this.ja.translate(raw, glossary) || raw, lang: "ja" };
       }
       if (lang === "en") {
-        return { text: this.en.translate(s, glossary) || s, lang: "en" };
+        return { text: this.en.translate(raw, glossary) || raw, lang: "en" };
       }
-      return { text: s, lang };
+      return { text: raw, lang };
     }
 
-    translateBatch(texts, preferredLang, glossary) {
+    translateBatch(texts, preferredLang, glossary, options) {
       const out = new Array(texts.length);
       const langs = new Array(texts.length);
       for (let i = 0; i < texts.length; i++) {
-        const res = this.translate(texts[i], preferredLang, glossary);
+        const res = this.translate(texts[i], preferredLang, glossary, options);
         out[i] = res.text;
         langs[i] = res.lang;
       }

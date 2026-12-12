@@ -12,33 +12,52 @@ const vpMod =
     ? loaded
     : (globalThis as Record<string, any>).VietLensVietPhrase;
 
-const { VietPhraseEngine, isChineseText } = vpMod;
+const {
+  VietPhraseEngine,
+  isChineseText,
+  toSimplifiedChinese,
+  preprocessChineseOcrText,
+  postProcessVietnamese,
+  isLikelyJapaneseText
+} = vpMod;
+
+function readOptionalGz(dictDir: string, fileName: string): string {
+  const fullPath = path.join(dictDir, fileName);
+  if (!fs.existsSync(fullPath)) return "";
+  return zlib.gunzipSync(fs.readFileSync(fullPath)).toString("utf8");
+}
 
 function loadRealEngine() {
   const dictDir = path.resolve(import.meta.dirname, "../../VietLensExtension/dict");
-  const vpTsv = zlib.gunzipSync(fs.readFileSync(path.join(dictDir, "vietphrase.tsv.gz"))).toString("utf8");
-  const lnTsv = zlib.gunzipSync(fs.readFileSync(path.join(dictDir, "luatnhan.tsv.gz"))).toString("utf8");
-  const hvTsv = zlib.gunzipSync(fs.readFileSync(path.join(dictDir, "hanviet.tsv.gz"))).toString("utf8");
-  const namesTsv = zlib.gunzipSync(fs.readFileSync(path.join(dictDir, "names.tsv.gz"))).toString("utf8");
+  const hasFullVp = fs.existsSync(path.join(dictDir, "vietphrase.tsv.gz"));
+  const vpTsv = readOptionalGz(dictDir, "vietphrase.tsv.gz");
+  const lnTsv = readOptionalGz(dictDir, "luatnhan.tsv.gz");
+  const hvTsv = readOptionalGz(dictDir, "hanviet.tsv.gz");
+  const namesTsv = readOptionalGz(dictDir, "names.tsv.gz");
+  const namesOverrideTsv = readOptionalGz(dictDir, "names_override.tsv.gz");
   const engine = new VietPhraseEngine();
-  engine.loadFromTexts(vpTsv, lnTsv, hvTsv, namesTsv);
-  return engine;
+  engine.loadFromTexts(vpTsv, lnTsv, hvTsv, namesTsv, { namesOverrideTsv });
+  return { engine, hasFullVp };
 }
 
-test("VietPhraseEngine loads compressed full dictionaries cleanly and rapidly", () => {
+test("VietPhraseEngine loads compressed dictionaries cleanly and rapidly", () => {
   const t0 = performance.now();
-  const engine = loadRealEngine();
+  const { engine, hasFullVp } = loadRealEngine();
   const elapsed = performance.now() - t0;
 
   assert.equal(engine.stats.loaded, true);
+  assert.ok(engine.stats.namesOverrideCount >= 500, "Expected 500+ Names Override entries");
   assert.ok(engine.stats.namesCount > 100_000, "Expected 100k+ Names entries");
-  assert.ok(engine.stats.vietPhraseCount > 1_000_000, "Expected 1M+ VietPhrase entries");
+  assert.ok(engine.stats.vpSmoothCount >= 200, "Expected 200+ VietPhrase Smooth entries");
+  if (hasFullVp) {
+    assert.ok(engine.stats.vietPhraseCount > 1_000_000, "Expected 1M+ VietPhrase entries");
+  }
   assert.ok(engine.stats.hanVietCount > 10_000, "Expected 10k+ Han-Viet entries");
   assert.ok(elapsed < 4000, `Dictionary load took too long: ${elapsed}ms`);
 });
 
 test("VietPhraseEngine translates Chinese web & novel text offline with Glossary & LuatNhan", () => {
-  const engine = loadRealEngine();
+  const { engine } = loadRealEngine();
   const glossary = [
     { source: "宗门", target: "Tông Môn" },
     { source: "林风", target: "Lâm Phong" }
@@ -60,16 +79,87 @@ test("VietPhraseEngine translates Chinese web & novel text offline with Glossary
   assert.equal(batch[2], "Login");
 });
 
-test("isChineseText distinguishes Chinese Hanzi from Japanese Kana and Korean Hangul", () => {
+test("isChineseText and isLikelyJapaneseText distinguish Chinese Hanzi from Japanese Kana and Korean Hangul", () => {
   assert.equal(isChineseText("凡人修仙传"), true);
   assert.equal(isChineseText("第1章"), true);
   assert.equal(isChineseText("異世界の冒険"), false);
   assert.equal(isChineseText("안녕하세요"), false);
   assert.equal(isChineseText("Hello world"), false);
+
+  // Japanese titles on Pixiv must NOT be mangled by Chinese engine
+  assert.equal(isLikelyJapaneseText("異世界の冒険"), true);
+  assert.equal(isLikelyJapaneseText("魔法少女リリカル"), true);
+  // OCR mode tolerates a single stray Katakana noise mark inside >= 4 Hanzi characters
+  assert.equal(isLikelyJapaneseText("師兄小心後面ー", { isOcr: true }), false);
+  assert.equal(isChineseText("師兄小心後面ー", { isOcr: true }), true);
+});
+
+test("VietPhraseEngine enforces strict priority: Glossary > Names Override > Names > VietPhrase Smooth > VietPhrase > HanViet", () => {
+  const engine = new VietPhraseEngine();
+  engine.loadFromTexts(
+    "美杜莎\tMỹ Đỗ Toa VP\n测试词\tBản VP gốc\n",
+    "",
+    "美\tmỹ\n杜\tđỗ\n莎\ttoa\n测\ttrắc\n试\tthí\n词\ttừ\n",
+    "美杜莎\tMỹ Đỗ Toa Names\n",
+    {
+      namesOverrideTsv: "美杜莎\tMedusa\n",
+      vpSmoothTsv: "测试词\tTừ thử mượt\n"
+    }
+  );
+
+  // Tier 1 (Names Override) beats Tier 2 (Names) & Tier 4 (VietPhrase)
+  assert.equal(engine.translate("美杜莎", []), "Medusa");
+  // Tier 0 (User Glossary) beats Tier 1 (Names Override)
+  assert.equal(engine.translate("美杜莎", [{ source: "美杜莎", target: "Nữ Vương Medusa" }]), "Nữ Vương Medusa");
+  // Tier 3 (VietPhrase Smooth) beats Tier 4 (VietPhrase)
+  assert.equal(engine.translate("测试词", []), "Từ thử mượt");
+});
+
+test("VietPhraseEngine converts Traditional Chinese -> Simplified BEFORE lookup without corrupting Simplified chars", () => {
+  assert.equal(toSimplifiedChinese("這個人是師兄"), "这个人是师兄");
+  assert.equal(toSimplifiedChinese("異世界漫畫推薦"), "异世界漫画推荐");
+  assert.equal(toSimplifiedChinese("愛麗絲與美杜莎"), "爱丽丝与美杜莎");
+  assert.equal(toSimplifiedChinese("第十二話"), "第十二话");
+  assert.equal(toSimplifiedChinese("對不起請問怎麼走"), "对不起请问怎么走");
+  assert.equal(toSimplifiedChinese("凡人修仙傳"), "凡人修仙传");
+  // Simplified Chinese text stays completely untouched
+  const simplifiedSample = "的一是在不了有和人这中大为上个国我以要他时来用们生到作地于出就分对成会可";
+  assert.equal(toSimplifiedChinese(simplifiedSample), simplifiedSample);
+
+  const { engine } = loadRealEngine();
+  assert.match(engine.translate("凡人修仙傳", []), /Phàm Nhân Tu Tiên Truyện/);
+  assert.match(engine.translate("愛麗絲與美杜莎", []), /Alice/);
+  assert.match(engine.translate("愛麗絲與美杜莎", []), /Medusa/);
+  assert.match(engine.translate("師兄小心！這個人太強了！", []), /Sư huynh cẩn thận! Người này quá mạnh rồi!/i);
+  assert.match(engine.translate("第十二話", []), /Chap 12/i);
+  // Japanese Kana titles stay untouched
+  assert.equal(engine.translate("異世界の冒険", []), "異世界の冒険");
+});
+
+test("preprocessChineseOcrText merges broken CJK OCR spaces/newlines and normalizes Traditional chars", () => {
+  assert.equal(preprocessChineseOcrText("美 杜\n莎"), "美杜莎");
+  assert.equal(preprocessChineseOcrText("師 兄\n小 心 ！"), "师兄小心！");
+  assert.equal(preprocessChineseOcrText("  愛 麗 絲\r\n與 美 杜 莎  "), "爱丽丝与美杜莎");
+
+  const { engine } = loadRealEngine();
+  assert.equal(engine.translate(preprocessChineseOcrText("美 杜\n莎"), []), "Medusa");
+  assert.match(engine.translate(preprocessChineseOcrText("師 兄\n小 心 ！"), []), /Sư huynh cẩn thận!/i);
+});
+
+test("postProcessVietnamese cleans classic convert interjections, fillers, spacing, and capitalization safely", () => {
+  const s1 = postProcessVietnamese("Ân, ta chỉ là muốn nhìn xuống phía dưới, nhưng là hắn cười đứng lên.");
+  assert.equal(s1, "Ừ, ta chỉ muốn nhìn xuống dưới, nhưng hắn bật cười.");
+
+  const s2 = postProcessVietnamese("Nga! Di? Uy, Ách... đến tột cùng là nghĩ muốn làm gì?");
+  assert.equal(s2, "Ồ! Ủa? Này, Ặc... Rốt cuộc là muốn làm gì?");
+
+  // Proper nouns & regular Vietnamese words MUST NOT be altered
+  const s3 = postProcessVietnamese("Ân oán Nga Mi tại Di tích uy lực vô song.");
+  assert.equal(s3, "Ân oán Nga Mi tại Di tích uy lực vô song.");
 });
 
 test("VietPhraseEngine handles natural pronouns, particle skipping, chapters, and dates", () => {
-  const engine = loadRealEngine();
+  const { engine } = loadRealEngine();
 
   // Natural pronouns and no raw "đích" / "liễu"
   const sentence = engine.translate("他拿着我的剑走了", []);
@@ -84,7 +174,7 @@ test("VietPhraseEngine handles natural pronouns, particle skipping, chapters, an
 });
 
 test("VietPhraseEngine translates phrases without leaking English and applies tu dien.txt Western names", () => {
-  const engine = loadRealEngine();
+  const { engine } = loadRealEngine();
 
   const love = engine.translate("我爱你，虽然很晚了，不过第二天再说吧。", []);
   assert.doesNotMatch(love, /\bi love you\b/i);
@@ -109,4 +199,31 @@ test("VietPhraseEngine translates phrases without leaking English and applies tu
   const noBraces = engine.translate("我岂不是白当你的师姐了？为我定为第一。", []);
   assert.doesNotMatch(noBraces, /[{}|]/);
   assert.doesNotMatch(noBraces, /\(\*/);
+});
+
+test("VietPhraseEngine translates manhua dialogue, e-commerce UI, and conditional story clauses naturally", () => {
+  const { engine } = loadRealEngine();
+
+  const manhua1 = engine.translate("我说……", []);
+  const manhua2 = engine.translate("能不能别打扰我？", []);
+  assert.match(manhua1, /ta nói này/i);
+  assert.match(manhua2, /đừng làm phiền ta được không/i);
+  assert.doesNotMatch(manhua2, /có thể hay không|quấy rầy/i);
+
+  const promo1 = engine.translate("1天 3天 7天", []);
+  assert.match(promo1, /1 ngày 3 ngày 7 ngày/i);
+  assert.doesNotMatch(promo1, /thiên/i);
+
+  const promo2 = engine.translate("自动发货 支持 电脑/手机版/平板 柔感系列", []);
+  assert.match(promo2, /giao tự động/i);
+  assert.match(promo2, /máy tính/i);
+  assert.match(promo2, /máy tính bảng/i);
+  assert.match(promo2, /dòng/i);
+  assert.doesNotMatch(promo2, /computer|cứng nhắc|sê-ri/i);
+
+  const story = engine.translate("如果连圣剑里的力量都未曾动用，仅凭这一年的努力就能打败我的话，我岂不是白当你的师姐了？", []);
+  assert.match(story, /ngay cả sức mạnh trong thánh kiếm cũng/i);
+  assert.match(story, /thì,/i);
+  assert.doesNotMatch(story, /lời của ta/i);
+  assert.doesNotMatch(story, /[{}|]/);
 });

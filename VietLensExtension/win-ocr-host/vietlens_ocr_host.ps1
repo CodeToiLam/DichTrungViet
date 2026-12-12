@@ -137,10 +137,19 @@ function Invoke-OcrOnBase64 {
 
   $bestLines = @()
   $bestTag = $engines[0].Tag
+  $bestScore = -1
+  $testedJa = $false
 
   foreach ($item in $engines) {
+    # When auto-detecting, if we already have a strong zh-Hans result, still probe ja (once) to catch Japanese manga Kana
+    if ($SourceLang -eq "auto" -and $bestScore -ge 6 -and $item.Tag -notlike "ja*") {
+      if ($testedJa) { break }
+      continue
+    }
     $ocrRes = Await-WinRtOp ($item.Engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
     $linesOut = @()
+    $kanaCount = 0
+    $hanziCount = 0
     foreach ($line in $ocrRes.Lines) {
       $words = $line.Words
       if ($words.Count -eq 0) { continue }
@@ -162,6 +171,11 @@ function Invoke-OcrOnBase64 {
         $txt = $txt.Trim()
       }
       if (-not $txt) { continue }
+      $kanaMatches = [regex]::Matches($txt, '[\u3040-\u30FF]')
+      $hanziMatches = [regex]::Matches($txt, '[\u4E00-\u9FFF]')
+      $kanaCount += $kanaMatches.Count
+      $hanziCount += $hanziMatches.Count
+
       $y1 = [Math]::Round([Math]::Max(0, [Math]::Min(1000, ($minY / $imgH) * 1000)), 1)
       $x1 = [Math]::Round([Math]::Max(0, [Math]::Min(1000, ($minX / $imgW) * 1000)), 1)
       $y2 = [Math]::Round([Math]::Max($y1 + 2, [Math]::Min(1000, ($maxY / $imgH) * 1000)), 1)
@@ -172,16 +186,29 @@ function Invoke-OcrOnBase64 {
       }
     }
 
-    if ($linesOut.Count -gt $bestLines.Count) {
+    if ($item.Tag -like "ja*") {
+      $testedJa = $true
+    }
+
+    $score = $hanziCount + ($kanaCount * 2) + $linesOut.Count
+    if ($item.Tag -like "ja*" -and $kanaCount -ge 4) {
+      # Genuine Japanese text has Hiragana/Katakana that zh-Hans OCR drops/corrupts
+      $score += 200
+    }
+
+    if ($score -gt $bestScore -and $linesOut.Count -gt 0) {
       $bestLines = $linesOut
       $bestTag = $item.Tag
+      $bestScore = $score
     }
     $charCount = 0
     foreach ($ln in $linesOut) {
       if ($ln.text) { $charCount += $ln.text.Length }
     }
-    # If the user forced a specific language or primary pass found substantial text, return immediately
-    if ($SourceLang -ne "auto" -or $linesOut.Count -ge 2 -or ($linesOut.Count -ge 1 -and $charCount -ge 3)) {
+    if ($SourceLang -ne "auto") {
+      break
+    }
+    if ($item.Tag -like "ja*" -and $kanaCount -ge 4) {
       break
     }
   }
@@ -189,10 +216,16 @@ function Invoke-OcrOnBase64 {
   $bitmap.Dispose()
   $stream.Dispose()
 
+  $hasZhPack = $false
+  foreach ($t in $availTags) {
+    if ($t -like "zh*") { $hasZhPack = $true; break }
+  }
+
   return @{
     ok = $true
     language = $bestTag
     availableLanguages = @($availTags)
+    hasChinesePack = $hasZhPack
     width = [int]$imgW
     height = [int]$imgH
     lines = @($bestLines)

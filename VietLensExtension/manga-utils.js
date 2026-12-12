@@ -12,9 +12,92 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function () {
   "use strict";
 
-  const DEFAULT_TILE_TRIGGER_HEIGHT = 1600;
-  const DEFAULT_TILE_HEIGHT = 1320;
-  const DEFAULT_TILE_OVERLAP = 140;
+  const DEFAULT_TILE_TRIGGER_HEIGHT = 2400;
+  const DEFAULT_TILE_HEIGHT = 1600;
+  const DEFAULT_TILE_OVERLAP = 160;
+  const MIN_OCR_CONFIDENCE = 0.75;
+
+  const HANZI_RE = /[\u4E00-\u9FFF]/;
+  const CJK_OR_KANA_RE = /[\u3040-\u30FF\u4E00-\u9FFF]/;
+  const DIMENSION_ONLY_RE = /\b\d+(?:\.\d+)?\s*[xX×*]\s*\d+(?:\.\d+)?(?:\s*[xX×*]\s*\d+(?:\.\d+)?)?\b/g;
+
+  /**
+   * Returns true only when OCR text actually needs translation.
+   * For Chinese/Auto (e.g. Taobao product images), text without Hanzi/Kana
+   * (pure numbers, Latin codes, dimensions, currency, punctuation like "1000", "3X3", "24", "DOU")
+   * is preserved untouched (never erased, never translated).
+   */
+  function shouldTranslateOcrText(text, sourceLang) {
+    const s = String(text || "").trim();
+    if (!s) return false;
+    const lang = String(sourceLang || "auto").toLowerCase();
+    if (lang === "zh") {
+      return HANZI_RE.test(s);
+    }
+    if (lang === "ja") {
+      return CJK_OR_KANA_RE.test(s);
+    }
+    if (lang === "en") {
+      const withoutDims = s.replace(DIMENSION_ONLY_RE, "").trim();
+      return /[A-Za-z]{2,}/.test(withoutDims);
+    }
+    return CJK_OR_KANA_RE.test(s);
+  }
+
+  /**
+   * Normalizes OCR confidence/score to [0..1] when present, or returns null
+   * for engines that do not report per-line confidence.
+   */
+  function normalizeOcrConfidence(item) {
+    if (!item || typeof item !== "object") return null;
+    const raw =
+      item.score != null
+        ? item.score
+        : item.confidence != null
+        ? item.confidence
+        : item.conf != null
+        ? item.conf
+        : item.mean;
+    if (raw == null || raw === "") return null;
+    const num = Number(raw);
+    if (!Number.isFinite(num)) return null;
+    return num > 1.05 ? Math.max(0, Math.min(1, num / 100)) : Math.max(0, Math.min(1, num));
+  }
+
+  /**
+   * Filters OCR lines by confidence >= minConfidence (default 0.75) and
+   * skips non-Hanzi numbers/Latin/currency/punctuation (e.g. 1000, 3X3, 24, DOU).
+   */
+  function filterOcrLines(lines, options) {
+    if (!Array.isArray(lines)) return [];
+    const opts = options || {};
+    const minConfidence =
+      opts.minConfidence != null && Number.isFinite(Number(opts.minConfidence))
+        ? Number(opts.minConfidence)
+        : MIN_OCR_CONFIDENCE;
+    const sourceLang = opts.sourceLang || "auto";
+
+    return lines.filter((line) => {
+      if (!line || typeof line.text !== "string") return false;
+      if (!Array.isArray(line.bbox) || line.bbox.length < 4) return false;
+      const y1 = Number(line.bbox[0]);
+      const x1 = Number(line.bbox[1]);
+      const y2 = Number(line.bbox[2]);
+      const x2 = Number(line.bbox[3]);
+      if (![y1, x1, y2, x2].every(Number.isFinite)) return false;
+      if (y2 <= y1 || x2 <= x1) return false;
+
+      const conf = normalizeOcrConfidence(line);
+      if (conf !== null) {
+        const cjkMatches = line.text.match(/[\u3040-\u30ff\u4e00-\u9fff]/g);
+        const cjkCount = cjkMatches ? cjkMatches.length : 0;
+        const effectiveMin = line.inBubble && cjkCount >= 2 ? Math.min(minConfidence, 0.55) : minConfidence;
+        if (conf < effectiveMin) return false;
+      }
+
+      return shouldTranslateOcrText(line.text, sourceLang);
+    });
+  }
 
   /**
    * Computes vertical tile slices for tall webtoon/manhua strips so AI models
@@ -197,7 +280,7 @@
             normalizeTextForCompare(existing.sourceText) &&
           normalizeTextForCompare(candidate.sourceText).length > 0;
 
-        if (iou >= 0.34 || containment >= 0.58 || (sameText && (iou >= 0.12 || containment >= 0.25))) {
+        if (iou > 0.3 || containment >= 0.58 || (sameText && (iou >= 0.12 || containment >= 0.25))) {
           duplicateIdx = j;
           break;
         }
@@ -241,13 +324,13 @@
     const visualW = w;
     const visualAspect = visualH / Math.max(1, visualW);
 
-    // Only widen boxes that are noticeably vertical (tall & skinny)
-    if (visualAspect <= 1.75 || w >= 240) {
+    // Only widen ultra-skinny single-column boxes slightly without ever spilling out of speech bubbles
+    if (visualAspect <= 2.2 || w >= 95) {
       return bbox.slice();
     }
 
-    const targetW = Math.min(260, Math.max(w * 1.38, visualH / 1.45));
-    const maxExpandEachSide = Math.min(55, (targetW - w) / 2);
+    const targetW = Math.min(125, Math.max(w * 1.18, visualH / 2.2));
+    const maxExpandEachSide = Math.min(14, (targetW - w) / 2);
     if (maxExpandEachSide <= 2) return bbox.slice();
 
     let nextX1 = Math.max(4, x1 - maxExpandEachSide);
@@ -330,14 +413,18 @@
   }
 
   /**
-   * Samples pixels along an inner ring (9% inset) + interior grid of a bubble bbox
-   * from raw RGBA image data, ignoring ink strokes to estimate true bubble paper color
-   * and guaranteeing WCAG >= 4.5 contrast for foreground ink.
+   * Color-Thief style quantized dominant-color extractor from raw RGBA pixels:
+   * - For free/banner text (`boxType === "banner"`): samples an exterior halo ring (outside the bbox)
+   *   so interior text glyphs and product logos never skew the background color.
+   * - For speech bubbles / narration boxes: samples an inner perimeter rim (filtering out dark ink specks).
+   * Also tracks separate top vs bottom dominant colors to emit seamless linear gradients (`bgGradient`)
+   * when a box sits on a smooth vertical color gradient.
    */
-  function sampleBubbleColorsFromRgba(rgba, imgW, imgH, bbox) {
+  function sampleBubbleColorsFromRgba(rgba, imgW, imgH, bbox, opts) {
     const fallback = {
       bgColor: "rgba(255, 255, 255, 0.96)",
       bgHex: "#ffffff",
+      bgGradient: "",
       textColor: "#111827",
       isDarkBg: false
     };
@@ -352,15 +439,10 @@
 
     const w = x2 - x1;
     const h = y2 - y1;
-    const insetX = Math.max(1, Math.round(w * 0.09));
-    const insetY = Math.max(1, Math.round(h * 0.09));
-
-    const innerX1 = Math.min(x2, x1 + insetX);
-    const innerX2 = Math.max(x1, x2 - insetX);
-    const innerY1 = Math.min(y2, y1 + insetY);
-    const innerY2 = Math.max(y1, y2 - insetY);
-
+    const isBanner = Boolean(opts && opts.boxType === "banner");
     const samples = [];
+    const midY = (y1 + y2) / 2;
+
     const pushPx = (px, py) => {
       const cx = Math.max(0, Math.min(imgW - 1, Math.round(px)));
       const cy = Math.max(0, Math.min(imgH - 1, Math.round(py)));
@@ -371,69 +453,107 @@
       const r = rgba[offset];
       const g = rgba[offset + 1];
       const b = rgba[offset + 2];
-      samples.push({ r, g, b, lum: relativeLuminance(r, g, b) });
+      samples.push({ r, g, b, lum: relativeLuminance(r, g, b), isTop: cy <= midY });
     };
 
-    const steps = 10;
-    for (let i = 0; i <= steps; i++) {
-      const t = i / steps;
-      const sx = innerX1 + (innerX2 - innerX1) * t;
-      const sy = innerY1 + (innerY2 - innerY1) * t;
-      pushPx(sx, innerY1);
-      pushPx(sx, innerY2);
-      pushPx(innerX1, sy);
-      pushPx(innerX2, sy);
+    const steps = 16;
+    if (isBanner) {
+      // Sample 2..4px halo right OUTSIDE the text bbox so zero interior glyph ink gets sampled
+      const pad = 3;
+      const hx1 = Math.max(0, x1 - pad);
+      const hx2 = Math.min(imgW - 1, x2 + pad);
+      const hy1 = Math.max(0, y1 - pad);
+      const hy2 = Math.min(imgH - 1, y2 + pad);
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const sx = hx1 + (hx2 - hx1) * t;
+        const sy = hy1 + (hy2 - hy1) * t;
+        pushPx(sx, hy1);
+        pushPx(sx, hy2);
+        pushPx(hx1, sy);
+        pushPx(hx2, sy);
+      }
+    } else {
+      const insetX = Math.max(1, Math.round(w * 0.04));
+      const insetY = Math.max(1, Math.round(h * 0.04));
+      const innerX1 = Math.min(x2, x1 + insetX);
+      const innerX2 = Math.max(x1, x2 - insetX);
+      const innerY1 = Math.min(y2, y1 + insetY);
+      const innerY2 = Math.max(y1, y2 - insetY);
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const sx = innerX1 + (innerX2 - innerX1) * t;
+        const sy = innerY1 + (innerY2 - innerY1) * t;
+        pushPx(sx, innerY1);
+        pushPx(sx, innerY2);
+        pushPx(innerX1, sy);
+        pushPx(innerX2, sy);
+      }
     }
-    // Also sample a few interior corner-quadrant points for solid paper estimation
-    pushPx(x1 + w * 0.25, y1 + h * 0.25);
-    pushPx(x1 + w * 0.75, y1 + h * 0.25);
-    pushPx(x1 + w * 0.25, y1 + h * 0.75);
-    pushPx(x1 + w * 0.75, y1 + h * 0.75);
 
     if (samples.length === 0) return fallback;
 
-    const buckets = new Map();
-    for (let i = 0; i < samples.length; i++) {
-      const s = samples[i];
-      const key = `${Math.floor(s.r / 24)}-${Math.floor(s.g / 24)}-${Math.floor(s.b / 24)}`;
-      let entry = buckets.get(key);
-      if (!entry) {
-        entry = { count: 0, rSum: 0, gSum: 0, bSum: 0 };
-        buckets.set(key, entry);
+    const findDominant = (list) => {
+      if (!list || list.length === 0) return null;
+      const buckets = new Map();
+      for (let i = 0; i < list.length; i++) {
+        const s = list[i];
+        const key = `${Math.floor(s.r / 16)}-${Math.floor(s.g / 16)}-${Math.floor(s.b / 16)}`;
+        let entry = buckets.get(key);
+        if (!entry) {
+          entry = { count: 0, rSum: 0, gSum: 0, bSum: 0 };
+          buckets.set(key, entry);
+        }
+        entry.count++;
+        entry.rSum += s.r;
+        entry.gSum += s.g;
+        entry.bSum += s.b;
       }
-      entry.count++;
-      entry.rSum += s.r;
-      entry.gSum += s.g;
-      entry.bSum += s.b;
-    }
-
-    let best = null;
-    for (const entry of buckets.values()) {
-      if (!best || entry.count > best.count) {
-        best = entry;
+      let best = null;
+      for (const entry of buckets.values()) {
+        if (!best || entry.count > best.count) best = entry;
       }
-    }
+      return {
+        r: Math.round(best.rSum / best.count),
+        g: Math.round(best.gSum / best.count),
+        b: Math.round(best.bSum / best.count),
+        count: best.count
+      };
+    };
 
-    const r = Math.round(best.rSum / best.count);
-    const g = Math.round(best.gSum / best.count);
-    const b = Math.round(best.bSum / best.count);
+    const domAll = findDominant(samples);
+    const r = domAll.r;
+    const g = domAll.g;
+    const b = domAll.b;
     const lum = relativeLuminance(r, g, b);
     const darkContrast = wcagContrastRatio(lum, relativeLuminance(17, 24, 39)); // #111827
     const lightContrast = wcagContrastRatio(lum, relativeLuminance(248, 250, 252)); // #f8fafc
     const isDarkBg = lightContrast > darkContrast;
 
+    let bgGradient = "";
+    const topDom = findDominant(samples.filter((s) => s.isTop));
+    const botDom = findDominant(samples.filter((s) => !s.isTop));
+    if (topDom && botDom) {
+      const dist = Math.hypot(topDom.r - botDom.r, topDom.g - botDom.g, topDom.b - botDom.b);
+      if (dist >= 16 && dist <= 135) {
+        bgGradient = `linear-gradient(180deg, rgb(${topDom.r}, ${topDom.g}, ${topDom.b}), rgb(${botDom.r}, ${botDom.g}, ${botDom.b}))`;
+      }
+    }
+
     const toHex = (n) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, "0");
     return {
       bgColor: `rgb(${r}, ${g}, ${b})`,
       bgHex: `#${toHex(r)}${toHex(g)}${toHex(b)}`,
+      bgGradient,
       textColor: isDarkBg ? "#f8fafc" : "#111827",
       isDarkBg
     };
   }
 
   /**
-   * Resolves post-expansion overlaps between sibling dialogue/narration bubbles
-   * by gently nudging colliding boxes apart within [2..998] normalized bounds.
+   * Resolves overlaps between sibling dialogue/narration bubbles by trimming ONLY
+   * their touching inner edges toward the overlap midpoint, never pushing outer
+   * edges outward into panel artwork or bubble outlines.
    */
   function resolveBubbleOverlaps(blocks) {
     if (!Array.isArray(blocks) || blocks.length <= 1) return Array.isArray(blocks) ? blocks : [];
@@ -441,7 +561,7 @@
       b && Array.isArray(b.bbox) ? Object.assign({}, b, { bbox: b.bbox.slice() }) : b
     );
 
-    const minGap = 4;
+    const halfGap = 1.5;
     for (let pass = 0; pass < 3; pass++) {
       let moved = false;
       for (let i = 0; i < out.length; i++) {
@@ -451,38 +571,32 @@
           const b = out[j];
           if (!b || !Array.isArray(b.bbox) || b.blockType === "sfx") continue;
 
-          const overlapX = Math.min(a.bbox[3], b.bbox[3]) - Math.max(a.bbox[1], b.bbox[1]);
-          const overlapY = Math.min(a.bbox[2], b.bbox[2]) - Math.max(a.bbox[0], b.bbox[0]);
+          const interX1 = Math.max(a.bbox[1], b.bbox[1]);
+          const interX2 = Math.min(a.bbox[3], b.bbox[3]);
+          const interY1 = Math.max(a.bbox[0], b.bbox[0]);
+          const interY2 = Math.min(a.bbox[2], b.bbox[2]);
+          const overlapX = interX2 - interX1;
+          const overlapY = interY2 - interY1;
           if (overlapX <= 0 || overlapY <= 0) continue;
 
           moved = true;
           if (overlapX < overlapY) {
-            const shift = (overlapX + minGap) / 2;
-            const aLeft = a.bbox[1] <= b.bbox[1];
-            if (aLeft) {
-              a.bbox[1] = Math.max(2, a.bbox[1] - shift);
-              a.bbox[3] = Math.max(a.bbox[1] + 20, a.bbox[3] - shift);
-              b.bbox[3] = Math.min(998, b.bbox[3] + shift);
-              b.bbox[1] = Math.min(b.bbox[3] - 20, b.bbox[1] + shift);
+            const midX = (interX1 + interX2) / 2;
+            if (a.bbox[1] <= b.bbox[1]) {
+              a.bbox[3] = Math.max(a.bbox[1] + 18, Math.min(a.bbox[3], midX - halfGap));
+              b.bbox[1] = Math.min(b.bbox[3] - 18, Math.max(b.bbox[1], midX + halfGap));
             } else {
-              b.bbox[1] = Math.max(2, b.bbox[1] - shift);
-              b.bbox[3] = Math.max(b.bbox[1] + 20, b.bbox[3] - shift);
-              a.bbox[3] = Math.min(998, a.bbox[3] + shift);
-              a.bbox[1] = Math.min(a.bbox[3] - 20, a.bbox[1] + shift);
+              b.bbox[3] = Math.max(b.bbox[1] + 18, Math.min(b.bbox[3], midX - halfGap));
+              a.bbox[1] = Math.min(a.bbox[3] - 18, Math.max(a.bbox[1], midX + halfGap));
             }
           } else {
-            const shift = (overlapY + minGap) / 2;
-            const aTop = a.bbox[0] <= b.bbox[0];
-            if (aTop) {
-              a.bbox[0] = Math.max(2, a.bbox[0] - shift);
-              a.bbox[2] = Math.max(a.bbox[0] + 14, a.bbox[2] - shift);
-              b.bbox[2] = Math.min(998, b.bbox[2] + shift);
-              b.bbox[0] = Math.min(b.bbox[2] - 14, b.bbox[0] + shift);
+            const midY = (interY1 + interY2) / 2;
+            if (a.bbox[0] <= b.bbox[0]) {
+              a.bbox[2] = Math.max(a.bbox[0] + 14, Math.min(a.bbox[2], midY - halfGap));
+              b.bbox[0] = Math.min(b.bbox[2] - 14, Math.max(b.bbox[0], midY + halfGap));
             } else {
-              b.bbox[0] = Math.max(2, b.bbox[0] - shift);
-              b.bbox[2] = Math.max(b.bbox[0] + 14, b.bbox[2] - shift);
-              a.bbox[2] = Math.min(998, a.bbox[2] + shift);
-              a.bbox[0] = Math.min(a.bbox[2] - 14, a.bbox[0] + shift);
+              b.bbox[2] = Math.max(b.bbox[0] + 14, Math.min(b.bbox[2], midY - halfGap));
+              a.bbox[0] = Math.min(a.bbox[2] - 14, Math.max(a.bbox[0], midY + halfGap));
             }
           }
         }
@@ -525,9 +639,9 @@
         const sat = maxC - minC;
         const lum = relativeLuminance(r, g, b);
 
-        if (lum >= 0.85 && sat <= 42) {
+        if (lum >= 0.87 && sat <= 32) {
           mask[gy * gridW + gx] = 1;
-        } else if (lum <= 0.16 && sat <= 32) {
+        } else if (lum <= 0.14 && sat <= 26) {
           mask[gy * gridW + gx] = 2;
         }
       }
@@ -581,10 +695,12 @@
       const areaRatio = tail / total;
       const boxFill = tail / Math.max(1, bw * bh);
 
-      // Ignore tiny speckles, outer page margins, or full-page backgrounds
-      if (touchesBorder && areaRatio > 0.18) continue;
-      if (areaRatio < 0.004 || areaRatio > 0.35) continue;
-      if (bw < 4 || bh < 4 || boxFill < 0.35) continue;
+      // Ignore tiny speckles, outer page margins/gutters, or full-page backgrounds
+      if (touchesBorder && (areaRatio > 0.06 || bw > gridW * 0.45 || bh > gridH * 0.45)) continue;
+      if (areaRatio < 0.004 || areaRatio > 0.26) continue;
+      if (bw < 4 || bh < 4 || boxFill < 0.52) continue;
+      // Dark narration boxes must be solid rectangular cards (not dark hair/coats/shadows)
+      if (kind === 2 && (boxFill < 0.86 || touchesBorder || areaRatio > 0.12 || bw > gridW * 0.55 || bh > gridH * 0.55)) continue;
 
       const bbox = [
         Math.round((minY / gridH) * 1000),
@@ -593,7 +709,7 @@
         Math.round(((maxX + 1) / gridW) * 1000)
       ];
       const boxType = kind === 2 || boxFill > 0.86 ? "narration" : "bubble";
-      bubbles.push({ bbox, boxType, fillRatio: boxFill, isDark: kind === 2 });
+      bubbles.push({ bbox, boxType, fillRatio: boxFill, isDark: kind === 2, touchesBorder });
     }
 
     return bubbles;
@@ -629,95 +745,500 @@
     });
   }
 
+  const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/;
+  const CJK_GAP_RE = /([\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef])[\s\u3000]+([\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef])/g;
+
   /**
-   * Clusters raw OCR lines (from Windows OCR or browser TextDetector) into unified
-   * speech bubbles, snapping to detected bubble contours when available.
+   * Joins ordered OCR lines inside a single speech bubble:
+   * - For CJK bubbles (Chinese/Japanese): collapses spurious spaces and newlines
+   *   between Hanzi/Kana (e.g. "美 杜\n莎" -> "美杜莎") so dictionary lookup succeeds.
+   * - For Latin/English bubbles: preserves single space between words/lines.
+   */
+  function joinClusterOcrLines(orderedLines) {
+    if (!Array.isArray(orderedLines) || orderedLines.length === 0) return "";
+    const parts = orderedLines.map((l) => String(l.text || "").trim()).filter(Boolean);
+    if (parts.length === 0) return "";
+    const combined = parts.join(" ");
+    if (!CJK_RE.test(combined)) {
+      return combined.replace(/\s+/g, " ").trim();
+    }
+    let clean = parts.join("").replace(/[\u200b-\u200d\ufeff]/g, "");
+    clean = clean.replace(CJK_GAP_RE, "$1$2");
+    clean = clean.replace(CJK_GAP_RE, "$1$2");
+    clean = clean
+      .replace(/([\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff])\s+([,.;:!?~…\-，。！？；：、])/g, "$1$2")
+      .replace(/([,.;:!?~…\-，。！？；：、])\s+([\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff])/g, "$1$2")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+    return clean;
+  }
+
+  /**
+   * Word-based Vietnamese text wrapper (splits strictly on spaces via text.split(/\s+/)).
+   * Never cuts inside a word (e.g. "Từng" will never become "Từn" / "g").
+   */
+  function wrapText(ctx, text, maxWidth) {
+    const raw = String(text || "").replace(/\r\n?/g, "\n").trim();
+    if (!raw) return [];
+    const limit = Math.max(1, Number(maxWidth) || 1);
+    const measure = (str) => {
+      if (ctx && typeof ctx.measureText === "function") {
+        return ctx.measureText(str).width;
+      }
+      return str.length * 8;
+    };
+
+    const paragraphs = raw.split("\n");
+    const lines = [];
+
+    for (let p = 0; p < paragraphs.length; p++) {
+      const words = paragraphs[p].trim().split(" ").filter(Boolean);
+      if (words.length === 0) continue;
+
+      let currentLine = "";
+      for (let w = 0; w < words.length; w++) {
+        const word = words[w];
+        const candidate = currentLine ? `${currentLine} ${word}` : word;
+        if (!currentLine || measure(candidate) <= limit) {
+          currentLine = candidate;
+        } else {
+          lines.push(currentLine);
+          currentLine = word;
+        }
+      }
+      if (currentLine) {
+        lines.push(currentLine);
+      }
+    }
+
+    return lines;
+  }
+
+  /**
+   * Auto-fits Vietnamese text inside a bounding box with 6–10% safe padding
+   * (default 8%), word-based wrapping, and descender clearance on the last line.
+   */
+  function fitTextInBox(ctx, text, boxW, boxH, options) {
+    const opts = options || {};
+    const safeW = Math.max(12, Number(boxW) || 12);
+    const safeH = Math.max(12, Number(boxH) || 12);
+    const paddingRatio = Math.max(0.06, Math.min(0.1, Number(opts.paddingRatio) || 0.08));
+    const minFont = Math.max(6, Number(opts.minFont) || 6.5);
+    const maxFontCap = Math.max(minFont, Number(opts.maxFont) || 28);
+    const fontFamily = opts.fontFamily || '"Be Vietnam Pro", "Segoe UI", system-ui, sans-serif';
+    const fontWeight = opts.fontWeight || 600;
+
+    const padX = Math.max(3, Math.round(safeW * paddingRatio));
+    const padY = Math.max(3, Math.round(safeH * paddingRatio));
+    const availW = Math.max(8, safeW - padX * 2);
+    const availH = Math.max(8, safeH - padY * 2);
+
+    const measure = (str) => {
+      if (ctx && typeof ctx.measureText === "function") {
+        return ctx.measureText(str).width;
+      }
+      return str.length * 8;
+    };
+
+    const evaluate = (fontSize) => {
+      const lineHeightRatio = fontSize <= 10.5 ? 1.2 : 1.24;
+      if (ctx) {
+        ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
+      }
+      const lines = wrapText(ctx, text, availW);
+      let maxLineW = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const lw = measure(lines[i]);
+        if (lw > maxLineW) maxLineW = lw;
+      }
+      const descenderPad = Math.max(2, Math.ceil(fontSize * 0.16));
+      const totalH = lines.length * fontSize * lineHeightRatio + descenderPad;
+      const fits = maxLineW <= availW + 0.5 && totalH <= availH + 0.5;
+      return { fontSize, lineHeightRatio, lines, fits, maxLineW, totalH };
+    };
+
+    let lo = minFont;
+    let hi = maxFontCap;
+    let best = null;
+
+    for (let step = 0; step < 10; step++) {
+      const mid = (lo + hi) / 2;
+      const res = evaluate(mid);
+      if (res.fits) {
+        best = res;
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+
+    if (!best) {
+      best = evaluate(minFont);
+    }
+
+    return {
+      fontSize: Math.round(best.fontSize * 10) / 10,
+      lineHeightRatio: best.lineHeightRatio,
+      lines: best.lines,
+      text: best.lines.join("\n"),
+      padX,
+      padY,
+      availW,
+      availH,
+      fits: best.fits
+    };
+  }
+
+  /**
+   * Merges overlapping boxes (IoU > 0.3 or high containment) and adjacent boxes
+   * on the same row/block into a single unified box so text is never translated
+   * or rendered twice on top of itself.
+   */
+  function mergeOverlappingAndAdjacentBoxes(boxes, options) {
+    if (!Array.isArray(boxes) || boxes.length <= 1) {
+      return Array.isArray(boxes) ? boxes.slice() : [];
+    }
+    const opts = options || {};
+    const iouThreshold = opts.iouThreshold != null ? Number(opts.iouThreshold) : 0.3;
+    const containmentThreshold = opts.containmentThreshold != null ? Number(opts.containmentThreshold) : 0.6;
+    const mergeAdjacentSameRow = opts.mergeAdjacentSameRow !== false;
+
+    const items = boxes
+      .filter((b) => b && Array.isArray(b.bbox) && b.bbox.length >= 4)
+      .map((b) => Object.assign({}, b, { bbox: b.bbox.slice(0, 4).map(Number) }));
+
+    const mergeTextPair = (first, second, isBlock) => {
+      const key = isBlock ? "sourceText" : "text";
+      const tA = String(first[key] || "").trim();
+      const tB = String(second[key] || "").trim();
+      const nA = normalizeTextForCompare(tA);
+      const nB = normalizeTextForCompare(tB);
+      if (!nA) return tB;
+      if (!nB) return tA;
+      if (nA === nB || nA.includes(nB)) return tA;
+      if (nB.includes(nA)) return tB;
+
+      const ordered = sortLinesInsideBubble([
+        { text: tA, bbox: first.bbox },
+        { text: tB, bbox: second.bbox }
+      ]);
+      return joinClusterOcrLines(ordered);
+    };
+
+    const mergeTranslatedPair = (first, second) => {
+      const tA = String(first.translatedText || "").trim();
+      const tB = String(second.translatedText || "").trim();
+      const nA = normalizeTextForCompare(tA);
+      const nB = normalizeTextForCompare(tB);
+      if (!nA) return tB;
+      if (!nB) return tA;
+      if (nA === nB || nA.includes(nB)) return tA;
+      if (nB.includes(nA)) return tB;
+      const ordered = sortLinesInsideBubble([
+        { text: tA, bbox: first.bbox },
+        { text: tB, bbox: second.bbox }
+      ]);
+      return ordered.map((x) => x.text).join(" ").replace(/\s+/g, " ").trim();
+    };
+
+    let mergedAny = true;
+    while (mergedAny) {
+      mergedAny = false;
+      for (let i = 0; i < items.length; i++) {
+        const a = items[i];
+        if (!a) continue;
+        for (let j = i + 1; j < items.length; j++) {
+          const b = items[j];
+          if (!b) continue;
+
+          // Keep distinct detected bubbles separated if explicitly tagged with different bubble indices
+          if (
+            a._bubbleIdx != null &&
+            b._bubbleIdx != null &&
+            (a._bubbleIdx >= 0 || b._bubbleIdx >= 0) &&
+            a._bubbleIdx !== b._bubbleIdx
+          ) {
+            continue;
+          }
+
+          const { iou, containment } = computeBoxOverlapMetrics(a.bbox, b.bbox);
+          const hA = Math.max(1, a.bbox[2] - a.bbox[0]);
+          const hB = Math.max(1, b.bbox[2] - b.bbox[0]);
+          const vOv = Math.min(a.bbox[2], b.bbox[2]) - Math.max(a.bbox[0], b.bbox[0]);
+          const hGap = Math.max(0, Math.max(a.bbox[1] - b.bbox[3], b.bbox[1] - a.bbox[3]));
+
+          const sameKindCompatible =
+            (!a.boxType && !b.boxType) ||
+            (a.boxType === "banner" && b.boxType === "banner") ||
+            (!a.boxType && b.boxType === "banner") ||
+            (a.boxType === "banner" && !b.boxType);
+
+          const isSameRowAdjacent =
+            mergeAdjacentSameRow &&
+            sameKindCompatible &&
+            vOv > Math.min(hA, hB) * 0.55 &&
+            hGap <= Math.max(14, Math.min(hA, hB) * 0.55) &&
+            Math.abs(hA - hB) <= Math.max(hA, hB) * 0.45;
+
+          const normA = normalizeTextForCompare(a.sourceText || a.text);
+          const normB = normalizeTextForCompare(b.sourceText || b.text);
+          const textRedundant =
+            Boolean(normA && normB) &&
+            (normA === normB || normA.includes(normB) || normB.includes(normA));
+
+          const isBubblePair = a.boxType === "bubble" || b.boxType === "bubble";
+          const bothLocked = Boolean(a.lockedRegion && b.lockedRegion);
+          const effIouThresh =
+            bothLocked && !textRedundant
+              ? Math.max(iouThreshold, 0.55)
+              : isBubblePair && !textRedundant
+              ? Math.max(iouThreshold, 0.45)
+              : iouThreshold;
+          const effContThresh =
+            bothLocked && !textRedundant
+              ? Math.max(containmentThreshold, 0.78)
+              : isBubblePair && !textRedundant
+              ? Math.max(containmentThreshold, 0.72)
+              : containmentThreshold;
+
+          const shouldMerge =
+            iou > effIouThresh ||
+            containment >= effContThresh ||
+            isSameRowAdjacent ||
+            (textRedundant && (iou >= 0.12 || containment >= 0.3));
+
+          if (!shouldMerge) continue;
+
+          const isBlock = a.sourceText != null || b.sourceText != null;
+          const unionBox = [
+            Math.round(Math.min(a.bbox[0], b.bbox[0]) * 10) / 10,
+            Math.round(Math.min(a.bbox[1], b.bbox[1]) * 10) / 10,
+            Math.round(Math.max(a.bbox[2], b.bbox[2]) * 10) / 10,
+            Math.round(Math.max(a.bbox[3], b.bbox[3]) * 10) / 10
+          ];
+
+          const merged = Object.assign({}, a, {
+            bbox: unionBox
+          });
+          if (isBlock) {
+            merged.sourceText = mergeTextPair(a, b, true);
+            if (a.translatedText != null || b.translatedText != null) {
+              merged.translatedText = mergeTranslatedPair(a, b);
+            }
+          } else {
+            merged.text = mergeTextPair(a, b, false);
+          }
+
+          const confA = normalizeOcrConfidence(a);
+          const confB = normalizeOcrConfidence(b);
+          if (confA !== null || confB !== null) {
+            merged.score = Math.max(confA || 0, confB || 0);
+          }
+          if (a.edgeMarginScore != null || b.edgeMarginScore != null) {
+            merged.edgeMarginScore = Math.max(Number(a.edgeMarginScore) || 0, Number(b.edgeMarginScore) || 0);
+          }
+          if (a.lineCount != null || b.lineCount != null) {
+            merged.lineCount = Math.max(Number(a.lineCount) || 1, Number(b.lineCount) || 1);
+          }
+
+          items[i] = merged;
+          items.splice(j, 1);
+          mergedAny = true;
+          break;
+        }
+        if (mergedAny) break;
+      }
+    }
+
+    return items;
+  }
+
+  /**
+   * Clusters raw OCR lines (from Windows OCR, WASM OCR, or TextDetector) into unified
+   * speech bubbles by spatial proximity FIRST so touching speech bubbles don't swallow
+   * adjacent dialogue into one giant rectangle, then snaps cleanly within bubble bounds.
    */
   function clusterOcrLinesToBubbles(ocrLines, detectedBubbles, sourceLang) {
     if (!Array.isArray(ocrLines) || ocrLines.length === 0) return [];
 
-    const validLines = ocrLines
-      .filter((l) => l && typeof l.text === "string" && l.text.trim() && Array.isArray(l.bbox) && l.bbox.length >= 4)
-      .map((l) => ({
-        text: l.text.trim(),
-        bbox: [Number(l.bbox[0]), Number(l.bbox[1]), Number(l.bbox[2]), Number(l.bbox[3])]
-      }));
+    const filteredLines = filterOcrLines(ocrLines, {
+      minConfidence: MIN_OCR_CONFIDENCE,
+      sourceLang: sourceLang || "auto"
+    });
+    if (filteredLines.length === 0) return [];
+
+    const rawMapped = filteredLines.map((l) => ({
+      text: l.text.trim(),
+      bbox: [Number(l.bbox[0]), Number(l.bbox[1]), Number(l.bbox[2]), Number(l.bbox[3])],
+      score: normalizeOcrConfidence(l),
+      lockedRegion: Boolean(l.lockedRegion)
+    }));
+    const preMergedLines = rawMapped.some((l) => l.lockedRegion)
+      ? rawMapped
+      : mergeOverlappingAndAdjacentBoxes(rawMapped, {
+          iouThreshold: 0.3,
+          containmentThreshold: 0.6,
+          mergeAdjacentSameRow: false
+        });
+
+    const validLines = preMergedLines.map((l) => ({
+      text: l.text.trim(),
+      bbox: l.bbox.slice(),
+      lockedRegion: Boolean(l.lockedRegion)
+    }));
 
     if (validLines.length === 0) return [];
 
-    const bubbleBuckets = new Map();
-    const looseLines = [];
-
-    // First assign OCR lines whose centers fall inside a detected speech bubble
-    for (let i = 0; i < validLines.length; i++) {
-      const line = validLines[i];
-      const cy = (line.bbox[0] + line.bbox[2]) / 2;
-      const cx = (line.bbox[1] + line.bbox[3]) / 2;
-
-      let matchedBubbleIdx = -1;
+    function findBubbleIdxForCenter(cy, cx, lineBox) {
+      if (!Array.isArray(detectedBubbles)) return -1;
+      let matchedIdx = -1;
       let smallestArea = Infinity;
-      if (Array.isArray(detectedBubbles)) {
-        for (let b = 0; b < detectedBubbles.length; b++) {
-          const db = detectedBubbles[b];
-          const bb = db.bbox;
-          if (cy >= bb[0] - 8 && cy <= bb[2] + 8 && cx >= bb[1] - 8 && cx <= bb[3] + 8) {
-            const area = (bb[2] - bb[0]) * (bb[3] - bb[1]);
-            if (area < smallestArea) {
-              smallestArea = area;
-              matchedBubbleIdx = b;
-            }
+      for (let b = 0; b < detectedBubbles.length; b++) {
+        const db = detectedBubbles[b];
+        const bb = db.bbox;
+        const tol = db.isDark ? 0 : 3;
+        if (cy >= bb[0] - tol && cy <= bb[2] + tol && cx >= bb[1] - tol && cx <= bb[3] + tol) {
+          if (db.isDark && Array.isArray(lineBox)) {
+            const ov = computeBoxOverlapMetrics(lineBox, bb);
+            if (ov.containment < 0.72) continue;
+          }
+          const area = (bb[2] - bb[0]) * (bb[3] - bb[1]);
+          if (area < smallestArea) {
+            smallestArea = area;
+            matchedIdx = b;
           }
         }
       }
+      return matchedIdx;
+    }
 
-      if (matchedBubbleIdx >= 0) {
-        let bucket = bubbleBuckets.get(matchedBubbleIdx);
-        if (!bucket) {
-          bucket = {
-            bubble: detectedBubbles[matchedBubbleIdx],
-            lines: []
-          };
-          bubbleBuckets.set(matchedBubbleIdx, bucket);
-        }
-        bucket.lines.push(line);
-      } else {
-        looseLines.push(line);
-      }
+    // Tag each OCR line with its enclosing detected bubble index (if any)
+    for (let i = 0; i < validLines.length; i++) {
+      const bb = validLines[i].bbox;
+      validLines[i]._bubbleIdx = findBubbleIdxForCenter((bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2, bb);
     }
 
     const clusters = [];
+    const used = new Array(validLines.length).fill(false);
 
-    for (const bucket of bubbleBuckets.values()) {
-      const ordered = sortLinesInsideBubble(bucket.lines);
-      clusters.push({
-        sourceText: ordered.map((l) => l.text).join(" ").trim(),
-        bbox: bucket.bubble.bbox.slice(),
-        boxType: bucket.bubble.boxType || "bubble",
-        blockType: bucket.bubble.boxType === "narration" ? "narration" : "dialogue",
-        lineCount: ordered.length
-      });
-    }
-
-    // Group remaining loose OCR lines by spatial proximity
-    const used = new Array(looseLines.length).fill(false);
-    for (let i = 0; i < looseLines.length; i++) {
+    // 1) Group OCR lines by spatial proximity first (splitting separated bubbles even inside a merged flood-fill)
+    for (let i = 0; i < validLines.length; i++) {
       if (used[i]) continue;
       used[i] = true;
-      const group = [looseLines[i]];
-      let union = looseLines[i].bbox.slice();
+      const group = [validLines[i]];
+      let union = validLines[i].bbox.slice();
+      const seedBubbleIdx = validLines[i]._bubbleIdx;
 
-      let added = true;
+      const isLocked = Boolean(validLines[i].lockedRegion);
+
+      let added = !isLocked;
       while (added) {
         added = false;
-        for (let j = 0; j < looseLines.length; j++) {
+        let sumH = 0;
+        let sumW = 0;
+        let vertCols = 0;
+        for (let g = 0; g < group.length; g++) {
+          const gb = group[g].bbox;
+          const gh = Math.max(4, gb[2] - gb[0]);
+          const gw = Math.max(4, gb[3] - gb[1]);
+          sumH += gh;
+          sumW += gw;
+          if (gh > gw * 1.35) vertCols++;
+        }
+        const avgLineH = sumH / group.length;
+        const avgColW = sumW / group.length;
+        const isVertGroup = vertCols * 2 >= group.length;
+
+        for (let j = 0; j < validLines.length; j++) {
           if (used[j]) continue;
-          const b = looseLines[j].bbox;
-          const horizOverlap = Math.min(union[3], b[3]) - Math.max(union[1], b[1]);
-          const vertGap = Math.max(0, Math.max(b[0] - union[2], union[0] - b[2]));
-          const horizGap = Math.max(0, Math.max(b[1] - union[3], union[1] - b[3]));
-          if ((horizOverlap > -20 && vertGap <= 28) || (vertGap <= 10 && horizGap <= 24)) {
+          const cand = validLines[j];
+          if (cand.lockedRegion) continue;
+          // Never merge lines from two different speech bubbles or mix bubble with free banner text
+          if (seedBubbleIdx >= 0 && cand._bubbleIdx !== seedBubbleIdx) continue;
+          if (seedBubbleIdx < 0 && cand._bubbleIdx >= 0) continue;
+
+          const b = cand.bbox;
+          const candH = Math.max(4, b[2] - b[0]);
+          const candW = Math.max(4, b[3] - b[1]);
+          const candCx = (b[1] + b[3]) / 2;
+
+          let shouldMerge = false;
+          if (seedBubbleIdx >= 0) {
+            const horizOverlap = Math.min(union[3], b[3]) - Math.max(union[1], b[1]);
+            const vertOverlap = Math.min(union[2], b[2]) - Math.max(union[0], b[0]);
+            const vertGap = Math.max(0, Math.max(b[0] - union[2], union[0] - b[2]));
+            const horizGap = Math.max(0, Math.max(b[1] - union[3], union[1] - b[3]));
+            if (isVertGroup) {
+              const unionH = Math.max(4, union[2] - union[0]);
+              const maxHorizGap = Math.max(12, Math.min(22, avgColW * 0.6));
+              const alignedTop = Math.abs(union[0] - b[0]) <= Math.max(unionH, candH) * 0.38;
+              if (
+                (alignedTop && vertOverlap > Math.min(unionH, candH) * 0.45 && horizGap <= maxHorizGap) ||
+                (horizOverlap > Math.min(avgColW, candW) * 0.45 && vertGap <= 18)
+              ) {
+                shouldMerge = true;
+              }
+            } else {
+              const maxVertGap = Math.max(24, avgLineH * 1.05);
+              const maxSameLineGap = Math.max(20, avgLineH * 0.95);
+              if ((horizOverlap > Math.min(avgColW, candW) * 0.25 && vertGap <= maxVertGap) || (vertOverlap > 4 && horizGap <= maxSameLineGap)) {
+                shouldMerge = true;
+              }
+            }
+          } else {
+            const nextH = Math.max(union[2], b[2]) - Math.min(union[0], b[0]);
+            const nextW = Math.max(union[3], b[3]) - Math.min(union[1], b[1]);
+            const bothVertCols = isVertGroup && candH > candW * 1.2;
+            const maxGroupH = bothVertCols ? 460 : 240;
+            const maxGroupW = bothVertCols ? 460 : 540;
+            if (nextH <= maxGroupH && nextW <= maxGroupW) {
+              for (let g = 0; g < group.length; g++) {
+                const gb = group[g].bbox;
+                const gh = Math.max(4, gb[2] - gb[0]);
+                const gw = Math.max(4, gb[3] - gb[1]);
+                const gbCx = (gb[1] + gb[3]) / 2;
+                const pairBothVert = gh > gw * 1.2 && candH > candW * 1.2;
+                if (pairBothVert) {
+                  if (Math.abs(candW - gw) > Math.max(gw, candW) * 0.7) continue;
+                } else {
+                  if (Math.abs(candH - gh) > Math.max(gh, candH) * 0.45) continue;
+                }
+
+                const hOv = Math.min(gb[3], b[3]) - Math.max(gb[1], b[1]);
+                const vOv = Math.min(gb[2], b[2]) - Math.max(gb[0], b[0]);
+                const vGap = Math.max(0, Math.max(b[0] - gb[2], gb[0] - b[2]));
+                const hGap = Math.max(0, Math.max(b[1] - gb[3], gb[1] - b[3]));
+
+                if (pairBothVert) {
+                  const maxColGap = Math.max(22, Math.max(gw, candW) * 0.95);
+                  const vertColMatch = vOv > Math.min(gh, candH) * 0.25 && hGap <= maxColGap;
+                  const sameColMatch = hOv > Math.min(gw, candW) * 0.4 && vGap <= Math.max(22, Math.max(gw, candW) * 0.8);
+                  if (vertColMatch || sameColMatch) {
+                    shouldMerge = true;
+                    break;
+                  }
+                } else {
+                  const stackedMatch =
+                    hOv > Math.min(gw, candW) * 0.3 &&
+                    vGap <= Math.min(28, avgLineH * 0.65) &&
+                    Math.abs(candCx - gbCx) <= Math.max(gw, candW) * 0.55;
+                  const inlineMatch =
+                    vOv > Math.min(gh, candH) * 0.5 &&
+                    hGap <= Math.max(16, avgLineH * 0.65);
+
+                  const { iou: pairIou, containment: pairCont } = computeBoxOverlapMetrics(gb, b);
+                  if (stackedMatch || inlineMatch || pairIou > 0.3 || pairCont >= 0.6) {
+                    shouldMerge = true;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+
+          if (shouldMerge) {
             used[j] = true;
-            group.push(looseLines[j]);
+            group.push(cand);
             union = [
               Math.min(union[0], b[0]),
               Math.min(union[1], b[1]),
@@ -730,23 +1251,142 @@
       }
 
       const ordered = sortLinesInsideBubble(group);
-      // Pad tight OCR text bounds slightly so overlay sits cleanly like a bubble
-      const padded = [
-        Math.max(0, union[0] - 8),
-        Math.max(0, union[1] - 10),
-        Math.min(1000, union[2] + 8),
-        Math.min(1000, union[3] + 10)
+      let lineHSum = 0;
+      for (let g = 0; g < group.length; g++) {
+        lineHSum += Math.max(8, group[g].bbox[2] - group[g].bbox[0]);
+      }
+      const meanLineH = lineHSum / Math.max(1, group.length);
+      const clampedLineScale = Math.min(meanLineH, 32);
+      const padFreeY = isLocked ? 1.5 : Math.min(3, Math.max(1, Math.round(clampedLineScale * 0.08)));
+      const padFreeX = isLocked ? 1.5 : Math.min(4, Math.max(2, Math.round(clampedLineScale * 0.1)));
+      const tight = [
+        Math.max(0, Math.round((union[0] - padFreeY) * 10) / 10),
+        Math.max(0, Math.round((union[1] - padFreeX) * 10) / 10),
+        Math.min(1000, Math.round((union[2] + padFreeY) * 10) / 10),
+        Math.min(1000, Math.round((union[3] + padFreeX) * 10) / 10)
       ];
+
+      let finalBbox = tight;
+      let boxType = isLocked && seedBubbleIdx >= 0 ? "bubble" : "banner";
+      let blockType = "dialogue";
+
+      const clusterBubbleIdx = findBubbleIdxForCenter((union[0] + union[2]) / 2, (union[1] + union[3]) / 2, union);
       clusters.push({
-        sourceText: ordered.map((l) => l.text).join(" ").trim(),
-        bbox: padded,
-        boxType: "bubble",
-        blockType: "dialogue",
-        lineCount: ordered.length
+        sourceText: joinClusterOcrLines(ordered),
+        bbox: finalBbox,
+        union: union.slice(),
+        tight,
+        boxType,
+        blockType,
+        lineCount: ordered.length,
+        lockedRegion: isLocked,
+        _bubbleIdx: clusterBubbleIdx
       });
     }
 
-    return normalizeReadingOrder(clusters, sourceLang);
+    // Count how many distinct text clusters share each detected bubble contour
+    const bubbleClusterCounts = new Map();
+    for (let i = 0; i < clusters.length; i++) {
+      const idx = clusters[i]._bubbleIdx;
+      if (idx >= 0) {
+        bubbleClusterCounts.set(idx, (bubbleClusterCounts.get(idx) || 0) + 1);
+      }
+    }
+
+    const finalized = clusters.map((c) => {
+      if (c.lockedRegion) {
+        const db = c._bubbleIdx >= 0 && Array.isArray(detectedBubbles) ? detectedBubbles[c._bubbleIdx] : null;
+        const resolvedBoxType = (db && db.boxType) || "bubble";
+        return {
+          sourceText: c.sourceText,
+          bbox: c.tight,
+          boxType: resolvedBoxType,
+          blockType: resolvedBoxType === "narration" ? "narration" : "dialogue",
+          lineCount: c.lineCount,
+          lockedRegion: true,
+          _bubbleIdx: c._bubbleIdx
+        };
+      }
+      const idx = c._bubbleIdx;
+      if (idx >= 0 && Array.isArray(detectedBubbles) && detectedBubbles[idx]) {
+        const db = detectedBubbles[idx];
+        const dbBox = db.bbox;
+        const uw = Math.max(10, c.union[3] - c.union[1]);
+        const uh = Math.max(10, c.union[2] - c.union[0]);
+        const countInDb = bubbleClusterCounts.get(idx) || 1;
+        const dbArea = (dbBox[2] - dbBox[0]) * (dbBox[3] - dbBox[1]);
+        const tightArea = Math.max(100, (c.tight[2] - c.tight[0]) * (c.tight[3] - c.tight[1]));
+
+        const dbW = dbBox[3] - dbBox[1];
+        const dbH = dbBox[2] - dbBox[0];
+        let finalBbox;
+        if (
+          countInDb === 1 &&
+          !db.touchesBorder &&
+          (!db.isDark || (db.fillRatio != null && db.fillRatio >= 0.86)) &&
+          c.lineCount === 1 &&
+          String(c.sourceText || "").length <= 3 &&
+          /[…・.]/.test(String(c.sourceText || "")) &&
+          dbArea > tightArea * 2.5 &&
+          dbH <= 200 &&
+          dbW <= 280
+        ) {
+          // Tiny 1-2 char snippet inside a small enclosed bubble ("啊……", "吃……"): expand to cover missed glyphs
+          const inY = Math.round(dbH * 0.08);
+          const inX = Math.round(dbW * 0.08);
+          finalBbox = [
+            Math.min(c.tight[0], dbBox[0] + inY),
+            Math.min(c.tight[1], dbBox[1] + inX),
+            Math.max(c.tight[2], dbBox[2] - inY),
+            Math.max(c.tight[3], dbBox[3] - inX)
+          ];
+        } else {
+          // Hug the original text footprint tightly and stay strictly inside the speech bubble interior (inset 3%)
+          const safeInY = Math.round(dbH * 0.03);
+          const safeInX = Math.round(dbW * 0.03);
+          finalBbox = [
+            Math.max(dbBox[0] + safeInY, c.tight[0]),
+            Math.max(dbBox[1] + safeInX, c.tight[1]),
+            Math.min(dbBox[2] - safeInY, c.tight[2]),
+            Math.min(dbBox[3] - safeInX, c.tight[3])
+          ];
+          if (finalBbox[2] <= finalBbox[0] + 6 || finalBbox[3] <= finalBbox[1] + 6) {
+            finalBbox = c.tight.slice();
+          }
+        }
+        const resolvedBoxType = db.boxType || "bubble";
+        return {
+          sourceText: c.sourceText,
+          bbox: finalBbox,
+          boxType: resolvedBoxType,
+          blockType: resolvedBoxType === "narration" ? "narration" : "dialogue",
+          lineCount: c.lineCount,
+          lockedRegion: Boolean(c.lockedRegion),
+          _bubbleIdx: idx
+        };
+      }
+      return {
+        sourceText: c.sourceText,
+        bbox: c.bbox,
+        boxType: c.boxType,
+        blockType: c.blockType,
+        lineCount: c.lineCount,
+        lockedRegion: Boolean(c.lockedRegion),
+        _bubbleIdx: -1
+      };
+    });
+
+    const mergedFinalized = mergeOverlappingAndAdjacentBoxes(finalized, {
+      iouThreshold: 0.3,
+      containmentThreshold: 0.6,
+      mergeAdjacentSameRow: true
+    }).map((b) => {
+      const cleaned = Object.assign({}, b);
+      delete cleaned._bubbleIdx;
+      return cleaned;
+    });
+
+    return normalizeReadingOrder(mergedFinalized, sourceLang);
   }
 
   /**
@@ -878,13 +1518,21 @@
     DEFAULT_TILE_TRIGGER_HEIGHT,
     DEFAULT_TILE_HEIGHT,
     DEFAULT_TILE_OVERLAP,
+    MIN_OCR_CONFIDENCE,
+    shouldTranslateOcrText,
+    normalizeOcrConfidence,
+    filterOcrLines,
     computeVerticalTiles,
     remapTileBboxToFull,
     computeBoxOverlapMetrics,
     deduplicateTiledBlocks,
+    mergeOverlappingAndAdjacentBoxes,
+    wrapText,
+    fitTextInBox,
     expandVerticalBubbleBox,
     resolveBubbleOverlaps,
     detectSpeechBubblesFromRgba,
+    joinClusterOcrLines,
     clusterOcrLinesToBubbles,
     isLikelySfxText,
     filterBlocksBySfx,
