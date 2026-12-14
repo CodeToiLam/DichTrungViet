@@ -18,28 +18,59 @@
   const MIN_OCR_CONFIDENCE = 0.75;
 
   const HANZI_RE = /[\u4E00-\u9FFF]/;
+  const KANA_RE = /[\u3040-\u30FF]/;
   const CJK_OR_KANA_RE = /[\u3040-\u30FF\u4E00-\u9FFF]/;
   const DIMENSION_ONLY_RE = /\b\d+(?:\.\d+)?\s*[xX×*]\s*\d+(?:\.\d+)?(?:\s*[xX×*]\s*\d+(?:\.\d+)?)?\b/g;
+
+  const ECOMMERCE_HOST_RE = /(?:^|\.)(taobao\.com|1688\.com|tmall\.com|tmall\.hk|alicdn\.com|jd\.com|pinduoduo\.com|aliexpress\.com|alibaba\.com)$/i;
+  const COMIC_HOST_RE = /(?:^|\.)(pixiv\.net|pximg\.net|mangadex\.org|webtoons\.com|bato\.to|manhuagui\.com|ac\.qq\.com|kuaikanmanhua\.com|colamanga\.com|shonenjumpplus\.com|comic-walker\.com|tonarinoyj\.jp|nicovideo\.jp|fanbox\.cc|x\.com|twitter\.com)$/i;
+  const COMIC_HOST_KEYWORD_RE = /(?:manga|manhua|manhwa|webtoon|comic|nettruyen|truyenqq|cmanga|pixiv)/i;
+
+  function resolveImageSceneMode(imageMode, pageUrl, sourceLang, readingMode) {
+    const mode = String(imageMode || "auto").toLowerCase();
+    if (mode === "ecommerce" || mode === "comic") return mode;
+
+    let host = "";
+    if (pageUrl) {
+      try {
+        host = new URL(String(pageUrl)).hostname.toLowerCase();
+      } catch {
+        host = String(pageUrl).toLowerCase();
+      }
+    }
+    if (host) {
+      if (ECOMMERCE_HOST_RE.test(host)) return "ecommerce";
+      if (COMIC_HOST_RE.test(host) || COMIC_HOST_KEYWORD_RE.test(host)) return "comic";
+    }
+    if (String(sourceLang || "").toLowerCase() === "ja") return "comic";
+    if (String(readingMode || "").toLowerCase() === "novel") return "comic";
+    return "ecommerce";
+  }
 
   /**
    * Returns true only when OCR text actually needs translation.
    * For Chinese/Auto (e.g. Taobao product images), text without Hanzi/Kana
    * (pure numbers, Latin codes, dimensions, currency, punctuation like "1000", "3X3", "24", "DOU")
    * is preserved untouched (never erased, never translated).
+   * Always allows Japanese Kana (Hiragana/Katakana) even if sourceLang was left on "zh"
+   * so Japanese comic/Pixiv speech bubbles are routed to Japanese->Vietnamese instead of dropped.
    */
   function shouldTranslateOcrText(text, sourceLang) {
     const s = String(text || "").trim();
     if (!s) return false;
     const lang = String(sourceLang || "auto").toLowerCase();
+    if (lang === "en") {
+      const withoutDims = s.replace(DIMENSION_ONLY_RE, "").trim();
+      return /[A-Za-z]{2,}/.test(withoutDims);
+    }
+    if (KANA_RE.test(s)) {
+      return true;
+    }
     if (lang === "zh") {
       return HANZI_RE.test(s);
     }
     if (lang === "ja") {
       return CJK_OR_KANA_RE.test(s);
-    }
-    if (lang === "en") {
-      const withoutDims = s.replace(DIMENSION_ONLY_RE, "").trim();
-      return /[A-Za-z]{2,}/.test(withoutDims);
     }
     return CJK_OR_KANA_RE.test(s);
   }
@@ -91,7 +122,15 @@
       if (conf !== null) {
         const cjkMatches = line.text.match(/[\u3040-\u30ff\u4e00-\u9fff]/g);
         const cjkCount = cjkMatches ? cjkMatches.length : 0;
-        const effectiveMin = line.inBubble && cjkCount >= 2 ? Math.min(minConfidence, 0.55) : minConfidence;
+        const compact = line.text.replace(/\s+/g, "");
+        const noiseMatches = compact.match(/[?？ヽゝ々・_|~^\\/]/g);
+        const noiseRatio = (noiseMatches ? noiseMatches.length : 0) / Math.max(1, compact.length);
+        let effectiveMin = minConfidence;
+        if (cjkCount >= 4 && noiseRatio < 0.25 && (KANA_RE.test(line.text) || line.lockedRegion)) {
+          effectiveMin = Math.min(minConfidence, 0.45);
+        } else if (line.inBubble && cjkCount >= 2) {
+          effectiveMin = Math.min(minConfidence, 0.55);
+        }
         if (conf < effectiveMin) return false;
       }
 
@@ -233,6 +272,20 @@
     };
   }
 
+  function remapContourToFull(contour, tile, fullHeight) {
+    if (!Array.isArray(contour) || contour.length === 0) return undefined;
+    const safeFullH = Math.max(1, Number(fullHeight) || (tile && tile.height) || 1);
+    const tileY = tile && Number.isFinite(Number(tile.y)) ? Number(tile.y) : 0;
+    const tileH = tile && Number.isFinite(Number(tile.height)) ? Number(tile.height) : safeFullH;
+    return contour.map((pt) => {
+      const py = Math.max(0, Math.min(1000, Number(pt[0]) || 0));
+      const px = Math.max(0, Math.min(1000, Number(pt[1]) || 0));
+      const fullYPx = tileY + (py / 1000) * tileH;
+      const normY = Math.max(0, Math.min(1000, (fullYPx / safeFullH) * 1000));
+      return [Math.round(normY * 10) / 10, Math.round(px * 10) / 10];
+    });
+  }
+
   function computeBoxOverlapMetrics(a, b) {
     const interY1 = Math.max(a[0], b[0]);
     const interX1 = Math.max(a[1], b[1]);
@@ -310,31 +363,88 @@
    * so horizontal Vietnamese text sits naturally inside oval speech bubbles
    * without spilling into neighboring bubbles.
    */
-  function expandVerticalBubbleBox(bbox, boxType, allBboxes, selfIndex, aspectRatio) {
+  function expandVerticalBubbleBox(bbox, boxType, allBboxes, selfIndex, aspectRatio, blockMeta) {
     if (!Array.isArray(bbox) || bbox.length < 4) return bbox;
-    if (boxType === "narration" || boxType === "sfx") return bbox.slice();
+    if (boxType === "narration" || boxType === "sfx" || boxType === "skip") return bbox.slice();
 
     const [y1, x1, y2, x2] = bbox;
     const h = Math.max(1, y2 - y1);
     const w = Math.max(1, x2 - x1);
 
-    // Account for image aspect ratio (imgH / imgW) when estimating real visual proportions
-    const imgRatio = Number(aspectRatio) > 0 ? Number(aspectRatio) : 1.4;
-    const visualH = h * imgRatio;
-    const visualW = w;
-    const visualAspect = visualH / Math.max(1, visualW);
+    let nextY1 = y1;
+    let nextY2 = y2;
+    let nextX1 = x1;
+    let nextX2 = x2;
 
-    // Only widen ultra-skinny single-column boxes slightly without ever spilling out of speech bubbles
-    if (visualAspect <= 2.2 || w >= 95) {
-      return bbox.slice();
+    if (
+      blockMeta &&
+      blockMeta.inBubble &&
+      Array.isArray(blockMeta.bubbleBbox) &&
+      blockMeta.bubbleBbox.length >= 4 &&
+      !blockMeta.isDarkBubble
+    ) {
+      const [by1, bx1, by2, bx2] = blockMeta.bubbleBbox;
+      const bw = Math.max(10, bx2 - bx1);
+      const bh = Math.max(10, by2 - by1);
+
+      const safeLeft = bx1 + bw * 0.14;
+      const safeRight = bx2 - bw * 0.14;
+      const safeTop = by1 + bh * 0.045;
+      const safeBottom = by2 - bh * 0.045;
+
+      const padY = Math.min(bh * 0.025, Math.max(4, h * 0.025));
+      const padX = Math.max(bw * 0.045, w * 0.05);
+
+      if (safeBottom > safeTop + 6) {
+        nextY1 = Math.min(y1, Math.max(safeTop, y1 - padY));
+        nextY2 = Math.max(y2, Math.min(safeBottom, y2 + padY));
+      }
+
+      if ((Number(blockMeta.bubbleClusterCount) || 1) === 1 && safeRight > safeLeft + 10) {
+        // Widen to ~68% (64-72%) of the enclosing bubble width while anchoring near original text center
+        // and NEVER shrinking/shifting away from the original source text span [x1..x2]
+        const bubbleCenter = (bx1 + bx2) / 2;
+        const textCenter = (x1 + x2) / 2;
+        const anchorCenter =
+          textCenter >= safeLeft && textCenter <= safeRight
+            ? textCenter * 0.45 + bubbleCenter * 0.55
+            : bubbleCenter;
+        const halfTarget = (bw * 0.68) / 2;
+        let targetX1 = anchorCenter - halfTarget;
+        let targetX2 = anchorCenter + halfTarget;
+        if (targetX1 < safeLeft) {
+          targetX2 = Math.min(safeRight, targetX2 + (safeLeft - targetX1));
+          targetX1 = safeLeft;
+        }
+        if (targetX2 > safeRight) {
+          targetX1 = Math.max(safeLeft, targetX1 - (targetX2 - safeRight));
+          targetX2 = safeRight;
+        }
+        nextX1 = Math.min(x1, Math.max(safeLeft, Math.min(targetX1, x1 - padX)));
+        nextX2 = Math.max(x2, Math.min(safeRight, Math.max(targetX2, x2 + padX)));
+      } else if (safeRight > safeLeft + 10) {
+        nextX1 = Math.min(x1, Math.max(safeLeft, x1 - padX));
+        nextX2 = Math.max(x2, Math.min(safeRight, x2 + padX));
+      }
+    } else {
+      // Account for image aspect ratio (imgH / imgW) when estimating real visual proportions
+      const imgRatio = Number(aspectRatio) > 0 ? Number(aspectRatio) : 1.4;
+      const visualH = h * imgRatio;
+      const visualW = w;
+      const visualAspect = visualH / Math.max(1, visualW);
+
+      // Only widen ultra-skinny single-column boxes slightly without ever spilling out of speech bubbles
+      if (visualAspect <= 2.2 || w >= 95) {
+        return bbox.slice();
+      }
+
+      const targetW = Math.min(125, Math.max(w * 1.18, visualH / 2.2));
+      const maxExpandEachSide = Math.min(14, (targetW - w) / 2);
+      if (maxExpandEachSide <= 2) return bbox.slice();
+
+      nextX1 = Math.max(4, x1 - maxExpandEachSide);
+      nextX2 = Math.min(996, x2 + maxExpandEachSide);
     }
-
-    const targetW = Math.min(125, Math.max(w * 1.18, visualH / 2.2));
-    const maxExpandEachSide = Math.min(14, (targetW - w) / 2);
-    if (maxExpandEachSide <= 2) return bbox.slice();
-
-    let nextX1 = Math.max(4, x1 - maxExpandEachSide);
-    let nextX2 = Math.min(996, x2 + maxExpandEachSide);
 
     // Prevent colliding with horizontally adjacent bubbles at the same vertical band
     if (Array.isArray(allBboxes)) {
@@ -342,7 +452,7 @@
         if (i === selfIndex) continue;
         const other = allBboxes[i];
         if (!Array.isArray(other) || other.length < 4) continue;
-        const vertOverlap = Math.min(y2, other[2]) - Math.max(y1, other[0]);
+        const vertOverlap = Math.min(nextY2, other[2]) - Math.max(nextY1, other[0]);
         if (vertOverlap <= 0) continue;
 
         if (other[3] <= x1 && other[3] + 8 > nextX1) {
@@ -355,46 +465,264 @@
     }
 
     return [
-      Math.round(y1 * 10) / 10,
+      Math.round(nextY1 * 10) / 10,
       Math.round(nextX1 * 10) / 10,
-      Math.round(y2 * 10) / 10,
+      Math.round(nextY2 * 10) / 10,
       Math.round(nextX2 * 10) / 10
     ];
   }
 
   const VIETNAMESE_SFX_RE =
-    /^(?:a{3,}h*!*|ư{2,}a*!*|hự+!*|á{2,}!*|ố{2,}!*|ơ{2,}!*|uỳ?nh+|rầm+|ầm+|bùm+|đùng+|xoẹt+|vút+|vù+|phập+|bốp+|chát+|cộp+|keng+|choang+|cạch+|rắc+|ào+|xào\s*xạc|hahaha+|huhu+|khặc+|khụ+)[\s!?.~…]*$/i;
+    /^(?:a{3,}h*!*|u{2,}a*!*|hu+!*|o{2,}!*|e{2,}!*|uỳ?nh+|ram+|am+|bum+|dung+|xoet+|vut+|vu+|phap+|bop+|chat+|cop+|keng+|choang+|cach+|rac+|ao+|xao\s*xac|hahaha+|huhu+|khac+|khu+)[\s!?.~…]*$/i;
 
   const CJK_SFX_ONLY_RE =
-    /^[\u30a0-\u30ff\u30fc\u3001-\u3003!！?？…~～\s]{1,8}$|^(.)\1{2,}[\s!！?？~～]*$|^[轰砰嘭咚哐咔嚓刷唰嗖咻啪哒嗡呜啊呀呃哼呵哈]{1,4}[!！~～…\s]*$/;
+    /^[\u30a0-\u30ff\u30fc\u3001-\u3003!！?？…~～\s]{1,12}$|^(.)\1{2,}[\s!！?？~～]*$|^[轰砰嘭咚哐咔嚓刷唰嗖咻啪哒嗡呜啊呀呃哼呵哈唔喔哦一]{2,}[!！~～…\s]*$/;
+
+  function stripVietnameseDiacritics(str) {
+    return String(str || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/đ/g, "d")
+      .replace(/Đ/g, "D");
+  }
+
+  function isRepetitiveOcrGarbage(sourceText, translatedText) {
+    const src = String(sourceText || "").trim();
+    const tr = String(translatedText || "").trim();
+
+    // Never flag genuine dialogue/screams with ! or ? (e.g. "おおおおおん!!", "とめでぇ!!")
+    if (/[!！?？]/.test(src) && /[\u3040-\u309F]/.test(src)) {
+      return false;
+    }
+
+    // 1) Repetitive CJK/Kana OCR garbage (e.g. "阿啊啊啊啊啊", "唔啊啊啊", "かかかか")
+    const srcChars = src.replace(/[\s!！?？…~～\-.,，。、]+/g, "");
+    if (srcChars.length >= 4 && CJK_OR_KANA_RE.test(srcChars)) {
+      const uniqueChars = new Set(Array.from(srcChars));
+      if (!/[!！?？]/.test(src) && uniqueChars.size / srcChars.length <= 0.35) {
+        return true;
+      }
+      if (/^[轰砰嘭咚哐咔嚓刷唰嗖咻啪哒嗡呜啊呀呃哼呵哈唔喔哦一]{3,}$/.test(srcChars)) {
+        return true;
+      }
+    }
+
+    // 2) Repetitive Vietnamese vowel/interjection noise after translation
+    //    (e.g. "Á a a a a a á a a a", "Ư a a a", "Ư ư")
+    if (tr) {
+      const ascii = stripVietnameseDiacritics(tr).toLowerCase();
+      const words = ascii
+        .replace(/[^a-z0-9\s]/g, " ")
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+      const compact = words.join("");
+      if (compact.length >= 2 && /^[auoeh]+$/.test(compact) && new Set(compact).size <= 2) {
+        if (words.length >= 2 || compact.length >= 3) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
 
   function isLikelySfxText(sourceText, translatedText) {
     const src = String(sourceText || "").trim();
     const tr = String(translatedText || "").trim();
     if (!src && !tr) return true;
-    if (VIETNAMESE_SFX_RE.test(tr)) return true;
-    if (CJK_SFX_ONLY_RE.test(src) && tr.split(/\s+/).length <= 3) return true;
+    if (isRepetitiveOcrGarbage(src, tr)) return true;
+
+    const asciiTr = stripVietnameseDiacritics(tr).trim();
+    if (VIETNAMESE_SFX_RE.test(asciiTr)) return true;
+    if (/[!！?？]/.test(src) && /[\u3040-\u309F]/.test(src)) return false;
+    if (CJK_SFX_ONLY_RE.test(src) && tr.split(/\s+/).length <= 4) return true;
     // Repeated short Vietnamese onomatopoeia like "uỳnh uỳnh", "vút vút"
-    const words = tr
+    const words = asciiTr
       .toLowerCase()
       .replace(/[!?.~…,"'-]+/g, " ")
       .trim()
       .split(/\s+/)
       .filter(Boolean);
-    if (words.length >= 2 && words.length <= 4 && new Set(words).size === 1 && words[0].length <= 5) {
+    if (words.length >= 2 && words.length <= 6 && new Set(words).size === 1 && words[0].length <= 5) {
       return true;
     }
     return false;
   }
 
+  function isPointInContour(cy, cx, contour, tol) {
+    if (!Array.isArray(contour) || contour.length < 3) return true;
+    const pad = Number(tol) || 0;
+    // Quick vertical bounds with tolerance
+    let minY = Infinity, maxY = -Infinity;
+    for (let i = 0; i < contour.length; i++) {
+      if (contour[i][0] < minY) minY = contour[i][0];
+      if (contour[i][0] > maxY) maxY = contour[i][0];
+    }
+    if (cy < minY - pad || cy > maxY + pad) return false;
+    // Ray-casting test against polygon edges + tolerance check near boundary
+    let inside = false;
+    for (let i = 0, j = contour.length - 1; i < contour.length; j = i++) {
+      const yi = contour[i][0], xi = contour[i][1];
+      const yj = contour[j][0], xj = contour[j][1];
+      const intersect = (yi > cy) !== (yj > cy) && cx < ((xj - xi) * (cy - yi)) / (yj - yi + 1e-9) + xi;
+      if (intersect) inside = !inside;
+    }
+    if (inside || pad <= 0) return inside;
+    for (let i = 0; i < contour.length; i++) {
+      if (Math.abs(contour[i][0] - cy) <= pad && Math.abs(contour[i][1] - cx) <= pad) return true;
+    }
+    return false;
+  }
+
+  function isOcrGarbageBlock(rawText, translatedText, inBubble) {
+    const raw = String(rawText || "").trim();
+    const tr = String(translatedText || "").trim();
+    const rawCompact = raw.replace(/\s+/g, "");
+    if (!rawCompact && !tr.replace(/\s+/g, "")) return true;
+
+    // Even inside detected regions, pure punctuation with zero letters/digits (e.g. "?", "??", "・" or "か" -> "?") is always garbage
+    if (!/[\p{L}\p{N}]/u.test(rawCompact)) return true;
+    if (tr && !/[\p{L}\p{N}]/u.test(tr)) return true;
+
+    const cjkMatches = rawCompact.match(/[\u3040-\u30FF\u4E00-\u9FFF]/g);
+    const validCjkCount = cjkMatches ? cjkMatches.length : 0;
+
+    const noisySymbolMatches = rawCompact.match(/[?？ヽゝ々・_|~^\\/[\]]/g);
+    let noiseChars = noisySymbolMatches ? noisySymbolMatches.length : 0;
+    const latinTokens = raw.match(/\b[A-Za-z]{1,3}\b/g) || [];
+    if (CJK_OR_KANA_RE.test(raw) || (tr && CJK_OR_KANA_RE.test(raw) === false && latinTokens.length >= 2)) {
+      for (let i = 0; i < latinTokens.length; i++) {
+        noiseChars += latinTokens[i].length;
+      }
+    }
+    const noiseRatio = noiseChars / Math.max(1, rawCompact.length);
+
+    // Block obvious OCR hallucinations like "?? 内" ("?? Bên trong") or "Vn Ln nn 良[" ("Vn Ln nn tốt[") even on bright walls
+    if (validCjkCount <= 1 && noiseRatio >= 0.45) return true;
+    if (latinTokens.length >= 2 && validCjkCount <= 2 && /[?？[\]|/\\ヽゝ]/.test(raw)) return true;
+    if (tr) {
+      if (/^[?？!！.,。、・\s]{2,}/.test(tr) && tr.length <= 24) return true;
+      const trBracketed = /[[\]|\\]/.test(tr) && validCjkCount <= 3;
+      const trConsonantNoise = (tr.match(/\b(?:[bcdfghjklmnpqrstvwxz]{2,}|[A-Za-z]{1,2})\b/gi) || []).length;
+      if (trBracketed || (trConsonantNoise >= 2 && tr.split(/\s+/).length <= 5 && validCjkCount <= 3)) {
+        return true;
+      }
+    }
+
+    if (inBubble) return false;
+
+    // NEVER delete genuine text with >= 4 valid CJK/Kana characters and low noise
+    if (validCjkCount >= 4 && noiseRatio < 0.25) {
+      return false;
+    }
+
+    // 1) Outside-bubble <= 1 valid CJK/Kana char or pure punctuation ("?", "??", "・", "ゆ", "Của")
+    if (validCjkCount <= 1) return true;
+    if (/^[?？!！.,。、・ヽゝ々~～\-_|/\\()[\]{}:;"'<>]+$/.test(rawCompact)) return true;
+
+    // 2) High OCR noise density (>= 35%) AND fewer than 4 valid CJK/Kana chars
+    if (noiseRatio >= 0.35 && validCjkCount < 4) {
+      return true;
+    }
+
+    return false;
+  }
+
+  function normalizeComicBoxType(rawBoxType, rawBlockType, sceneMode, meta) {
+    const bt = String(rawBoxType || "").trim().toLowerCase();
+    const blk = String(rawBlockType || "").trim().toLowerCase();
+    const mode = sceneMode === "ecommerce" ? "ecommerce" : "comic";
+
+    if (bt === "skip" || blk === "skip") return "skip";
+    if (mode === "ecommerce") {
+      if (bt === "narration" || blk === "narration") return "narration";
+      if (bt === "banner") return "banner";
+      return "normal";
+    }
+    if (bt === "sfx" || blk === "sfx") {
+      const src = meta && meta.sourceText ? String(meta.sourceText).trim() : "";
+      const tr = meta && meta.translatedText ? String(meta.translatedText).trim() : "";
+      const inBubble = Boolean(meta && meta.inBubble);
+      const isDarkBubble = Boolean(meta && meta.isDarkBubble);
+      // Any expression sitting inside a white speech bubble (including handwritten screams or Katakana like ヒュッ)
+      // MUST be translated & filled inside its bubble rather than skipped or floated as external SFX!
+      if (inBubble && !isDarkBubble && src.length > 0) {
+        return /[!！]|[\u30a0-\u30ff]/.test(src) ? "scream" : "normal";
+      }
+      const looksLikeDialogueSentence =
+        src.length > 0 &&
+        !isLikelySfxText(src, tr) &&
+        (inBubble ||
+          /[。？?]$/.test(src) ||
+          /(?:ます|です|ません|でした|よ[？?]?|ね[？?]?|て[？?]?|だろ[？?]?)$/.test(src));
+      if (looksLikeDialogueSentence) {
+        return /[!！]{2,}/.test(src) ? "scream" : "normal";
+      }
+      return "sfx";
+    }
+    if (bt === "scream") return "scream";
+    if (bt === "whisper") return "whisper";
+    if (bt === "narration" || blk === "narration") return "narration";
+    if (bt === "banner") return "banner";
+    return "normal";
+  }
+
+  function classifyBlockBoxType(block, sceneMode) {
+    if (!block) return "normal";
+    const mode = sceneMode === "ecommerce" ? "ecommerce" : "comic";
+    const rawBox = String(block.boxType || "").toLowerCase();
+    const rawBlk = String(block.blockType || "").toLowerCase();
+    const src = String(block.sourceText || "").trim();
+    const tr = String(block.translatedText || "").trim();
+
+    if (rawBox === "skip" || rawBlk === "skip") return "skip";
+    if (mode === "ecommerce") {
+      if (rawBox === "narration" || rawBlk === "narration") return "narration";
+      if (rawBox === "banner") return "banner";
+      return "normal";
+    }
+
+    if (rawBox === "sfx" || rawBlk === "sfx") return "sfx";
+    if ((rawBox === "banner" || !rawBox) && isLikelySfxText(src, tr)) {
+      return "sfx";
+    }
+    if (rawBox === "scream" || rawBox === "whisper" || rawBox === "narration") {
+      return rawBox;
+    }
+
+    const combined = `${src} ${tr}`;
+    const hasShoutPunct =
+      /[!！]{2,}|[!！]\s*[?？]|[?？]\s*[!！]|[!！]/.test(combined) &&
+      (/[!!！？]{2,}/.test(combined) ||
+        /[ぁぃぅぇぉゃゅょァィゥェォー]{1,3}[!！]+/.test(src) ||
+        /(?:やめ|とめ|やめろ|とめて|とめで|ぎゃ|うわ|くそ|ばか|しね|たすけ|だめ|なにごと)/.test(src));
+    if (hasShoutPunct && rawBox !== "banner") {
+      return "scream";
+    }
+
+    const hasWhisperCue =
+      (/^[(\[（【…・]+/.test(src) && /[)\]）】…・]+$/.test(src)) ||
+      (src.length > 0 && src.length <= 12 && /[…・]{2,}/.test(src) && !/[!！]/.test(combined));
+    if (hasWhisperCue && rawBox !== "banner") {
+      return "whisper";
+    }
+
+    if (rawBox === "banner") return "banner";
+    return "normal";
+  }
+
   function filterBlocksBySfx(blocks, includeSfx) {
     if (!Array.isArray(blocks)) return [];
-    if (includeSfx) return blocks.slice();
     return blocks.filter((b) => {
       if (!b) return false;
-      const type = String(b.blockType || b.type || "dialogue").toLowerCase();
-      if (type === "sfx") return false;
-      if (isLikelySfxText(b.sourceText, b.translatedText)) return false;
+      const boxT = String(b.boxType || "").toLowerCase();
+      const blkT = String(b.blockType || b.type || "dialogue").toLowerCase();
+      if (boxT === "skip" || blkT === "skip") return false;
+      if (includeSfx) return true;
+      if (boxT === "sfx" || blkT === "sfx") return false;
+      // Preserve shouted dialogue inside a real speech bubble (normal/scream/whisper) even with "!!"
+      if ((boxT === "banner" || !boxT) && isLikelySfxText(b.sourceText, b.translatedText)) return false;
       return true;
     });
   }
@@ -439,7 +767,8 @@
 
     const w = x2 - x1;
     const h = y2 - y1;
-    const isBanner = Boolean(opts && opts.boxType === "banner");
+    const isBanner = Boolean(opts && (opts.boxType === "banner" || opts.boxType === "sfx"));
+    const isSfx = Boolean(opts && opts.boxType === "sfx");
     const samples = [];
     const midY = (y1 + y2) / 2;
 
@@ -457,6 +786,7 @@
     };
 
     const steps = 16;
+    const isBrightBubble = Boolean(opts && opts.inBubble && !opts.isDarkBubble);
     if (isBanner) {
       // Sample 2..4px halo right OUTSIDE the text bbox so zero interior glyph ink gets sampled
       const pad = 3;
@@ -473,6 +803,26 @@
         pushPx(hx1, sy);
         pushPx(hx2, sy);
       }
+    } else if (isBrightBubble) {
+      // Bright detected speech bubble: sample inner core (28%..72%) and keep ONLY bright paper pixels
+      // so dark coats/hair/panel frames outside oval corners can NEVER turn the bubble dark!
+      const coreX1 = Math.round(x1 + w * 0.28);
+      const coreX2 = Math.round(x2 - w * 0.28);
+      const coreY1 = Math.round(y1 + h * 0.22);
+      const coreY2 = Math.round(y2 - h * 0.22);
+      for (let iy = 0; iy <= 6; iy++) {
+        const sy = coreY1 + ((coreY2 - coreY1) * iy) / 6;
+        for (let ix = 0; ix <= 6; ix++) {
+          const sx = coreX1 + ((coreX2 - coreX1) * ix) / 6;
+          pushPx(sx, sy);
+        }
+      }
+      const brightOnly = samples.filter((s) => s.lum >= 0.72);
+      if (brightOnly.length === 0) {
+        return fallback;
+      }
+      samples.length = 0;
+      for (let i = 0; i < brightOnly.length; i++) samples.push(brightOnly[i]);
     } else {
       const insetX = Math.max(1, Math.round(w * 0.04));
       const insetY = Math.max(1, Math.round(h * 0.04));
@@ -545,7 +895,8 @@
       bgColor: `rgb(${r}, ${g}, ${b})`,
       bgHex: `#${toHex(r)}${toHex(g)}${toHex(b)}`,
       bgGradient,
-      textColor: isDarkBg ? "#f8fafc" : "#111827",
+      textColor: isDarkBg ? (isSfx ? "#ffffff" : "#f8fafc") : (isSfx ? "#0f172a" : "#111827"),
+      strokeColor: isDarkBg ? "#0b0f19" : "#ffffff",
       isDarkBg
     };
   }
@@ -566,10 +917,10 @@
       let moved = false;
       for (let i = 0; i < out.length; i++) {
         const a = out[i];
-        if (!a || !Array.isArray(a.bbox) || a.blockType === "sfx") continue;
+        if (!a || !Array.isArray(a.bbox) || a.blockType === "sfx" || a.boxType === "sfx" || a.boxType === "skip") continue;
         for (let j = i + 1; j < out.length; j++) {
           const b = out[j];
-          if (!b || !Array.isArray(b.bbox) || b.blockType === "sfx") continue;
+          if (!b || !Array.isArray(b.bbox) || b.blockType === "sfx" || b.boxType === "sfx" || b.boxType === "skip") continue;
 
           const interX1 = Math.max(a.bbox[1], b.bbox[1]);
           const interX2 = Math.min(a.bbox[3], b.bbox[3]);
@@ -620,16 +971,28 @@
   function detectSpeechBubblesFromRgba(rgba, imgW, imgH) {
     if (!rgba || imgW < 40 || imgH < 40) return [];
 
-    const gridW = Math.min(180, Math.max(48, Math.round(imgW / 5)));
-    const gridH = Math.min(260, Math.max(48, Math.round(imgH / 5)));
+    const gridW = Math.min(260, Math.max(64, Math.round(imgW / 3)));
+    const gridH = Math.min(360, Math.max(64, Math.round(imgH / 3)));
     const total = gridW * gridH;
 
-    // 0 = artwork/ink, 1 = bright paper, 2 = dark solid box
+    // Partition every pixel into its grid cell and check cell samples so even 1px thin
+    // oval outlines NEVER slip between grid points and leak into white panels.
     const mask = new Uint8Array(total);
+    const lumAt = (x, y) => {
+      const o = (y * imgW + x) * 4;
+      return (0.2126 * rgba[o] + 0.7152 * rgba[o + 1] + 0.0722 * rgba[o + 2]) / 255;
+    };
+
     for (let gy = 0; gy < gridH; gy++) {
-      const py = Math.min(imgH - 1, Math.floor(((gy + 0.5) / gridH) * imgH));
+      const y0 = Math.floor((gy / gridH) * imgH);
+      const y1 = Math.min(imgH - 1, Math.max(y0, Math.floor(((gy + 1) / gridH) * imgH) - 1));
+      const py = (y0 + y1) >> 1;
+      const stepY = Math.max(1, Math.floor((y1 - y0 + 1) / 4));
       for (let gx = 0; gx < gridW; gx++) {
-        const px = Math.min(imgW - 1, Math.floor(((gx + 0.5) / gridW) * imgW));
+        const x0 = Math.floor((gx / gridW) * imgW);
+        const x1 = Math.min(imgW - 1, Math.max(x0, Math.floor(((gx + 1) / gridW) * imgW) - 1));
+        const px = (x0 + x1) >> 1;
+        const stepX = Math.max(1, Math.floor((x1 - x0 + 1) / 4));
         const off = (py * imgW + px) * 4;
         const r = rgba[off];
         const g = rgba[off + 1];
@@ -639,7 +1002,25 @@
         const sat = maxC - minC;
         const lum = relativeLuminance(r, g, b);
 
-        if (lum >= 0.87 && sat <= 32) {
+        if (lum >= 0.82 && sat <= 36) {
+          let hitsOutline = false;
+          for (let sy = y0; sy <= y1 && !hitsOutline; sy += stepY) {
+            for (let sx = x0; sx <= x1; sx += stepX) {
+              if (lumAt(sx, sy) < 0.72) {
+                hitsOutline = true;
+                break;
+              }
+            }
+          }
+          if (!hitsOutline && (stepX > 1 || stepY > 1)) {
+            for (let sx = x0; sx <= x1 && !hitsOutline; sx++) {
+              if (lumAt(sx, py) < 0.72) hitsOutline = true;
+            }
+            for (let sy = y0; sy <= y1 && !hitsOutline; sy++) {
+              if (lumAt(px, sy) < 0.72) hitsOutline = true;
+            }
+          }
+          if (hitsOutline) continue; // Sealed thin 1-2px outline pixel inside this cell
           mask[gy * gridW + gx] = 1;
         } else if (lum <= 0.14 && sat <= 26) {
           mask[gy * gridW + gx] = 2;
@@ -661,7 +1042,7 @@
       visited[idx] = 1;
 
       let minX = gridW, maxX = 0, minY = gridH, maxY = 0;
-      let touchesBorder = false;
+      let touchLeft = false, touchRight = false, touchTop = false, touchBottom = false;
 
       while (head < tail) {
         const cur = queue[head++];
@@ -671,9 +1052,10 @@
         if (cx > maxX) maxX = cx;
         if (cy < minY) minY = cy;
         if (cy > maxY) maxY = cy;
-        if (cx === 0 || cx === gridW - 1 || cy === 0 || cy === gridH - 1) {
-          touchesBorder = true;
-        }
+        if (cx === 0) touchLeft = true;
+        if (cx === gridW - 1) touchRight = true;
+        if (cy === 0) touchTop = true;
+        if (cy === gridH - 1) touchBottom = true;
 
         const neighbors = [
           cx > 0 ? cur - 1 : -1,
@@ -694,13 +1076,18 @@
       const bh = maxY - minY + 1;
       const areaRatio = tail / total;
       const boxFill = tail / Math.max(1, bw * bh);
+      const borderEdgesTouched = (touchLeft ? 1 : 0) + (touchRight ? 1 : 0) + (touchTop ? 1 : 0) + (touchBottom ? 1 : 0);
+      const touchesBorder = borderEdgesTouched > 0;
 
-      // Ignore tiny speckles, outer page margins/gutters, or full-page backgrounds
-      if (touchesBorder && (areaRatio > 0.06 || bw > gridW * 0.45 || bh > gridH * 0.45)) continue;
-      if (areaRatio < 0.004 || areaRatio > 0.26) continue;
-      if (bw < 4 || bh < 4 || boxFill < 0.52) continue;
+      // Ignore tiny speckles or full-page 4-edge backgrounds
+      if (borderEdgesTouched >= 4) continue;
+      if (areaRatio < 0.004 || areaRatio > 0.72) continue;
+      if (!touchesBorder && areaRatio > 0.58) continue;
+      if (bw > gridW * 0.85 && bh > gridH * 0.85 && touchesBorder) continue;
+      if (bw < 4 || bh < 4) continue;
+      if (kind === 1 && boxFill < 0.34) continue;
       // Dark narration boxes must be solid rectangular cards (not dark hair/coats/shadows)
-      if (kind === 2 && (boxFill < 0.86 || touchesBorder || areaRatio > 0.12 || bw > gridW * 0.55 || bh > gridH * 0.55)) continue;
+      if (kind === 2 && (boxFill < 0.86 || touchesBorder || areaRatio > 0.14 || bw > gridW * 0.55 || bh > gridH * 0.55)) continue;
 
       const bbox = [
         Math.round((minY / gridH) * 1000),
@@ -708,11 +1095,249 @@
         Math.round(((maxY + 1) / gridH) * 1000),
         Math.round(((maxX + 1) / gridW) * 1000)
       ];
+
       const boxType = kind === 2 || boxFill > 0.86 ? "narration" : "bubble";
-      bubbles.push({ bbox, boxType, fillRatio: boxFill, isDark: kind === 2, touchesBorder });
+
+      // Extract per-row interior chord bounds [rowMinX..rowMaxX] of the flood-filled component itself
+      let contour;
+      const rowMinX = new Int16Array(bh);
+      const rowMaxX = new Int16Array(bh);
+      rowMinX.fill(gridW);
+      rowMaxX.fill(-1);
+      for (let k = 0; k < tail; k++) {
+        const cur = queue[k];
+        const cx = cur % gridW;
+        const cy = ((cur / gridW) | 0) - minY;
+        if (cy >= 0 && cy < bh) {
+          if (cx < rowMinX[cy]) rowMinX[cy] = cx;
+          if (cx > rowMaxX[cy]) rowMaxX[cy] = cx;
+        }
+      }
+
+      // Verify interior ink strictly inside the component's own horizontal chords (so concave outer gaps
+      // between panel borders and speech ovals NEVER pick up the oval outline as fake "interior ink"!)
+      const needInkCheck =
+        (touchesBorder &&
+          (borderEdgesTouched <= 2
+            ? areaRatio > 0.45 || areaRatio > 0.06 || bw > gridW * 0.45 || bh > gridH * 0.45
+            : true)) ||
+        (!touchesBorder && kind === 1 && imgW >= 320 && imgH >= 320);
+
+      if (touchesBorder && borderEdgesTouched <= 2 && areaRatio > 0.45) continue;
+
+      if (needInkCheck && kind === 1) {
+        let compSamples = 0;
+        let compInk = 0;
+        const ryStart = Math.max(1, Math.floor(bh * 0.12));
+        const ryEnd = Math.min(bh - 2, Math.ceil(bh * 0.88));
+        const ryStep = Math.max(1, Math.floor((ryEnd - ryStart + 1) / 36));
+        for (let ry = ryStart; ry <= ryEnd; ry += ryStep) {
+          const lG = rowMinX[ry];
+          const rG = rowMaxX[ry];
+          if (rG - lG < 4) continue;
+          const insetG = Math.max(1, Math.round((rG - lG) * 0.14));
+          const sxStart = Math.floor(((lG + insetG) / gridW) * imgW);
+          const sxEnd = Math.min(imgW - 1, Math.floor(((rG - insetG + 1) / gridW) * imgW));
+          const py = Math.min(imgH - 1, Math.floor(((minY + ry + 0.5) / gridH) * imgH));
+          const sxStep = Math.max(1, Math.floor((sxEnd - sxStart + 1) / 32));
+          for (let sx = sxStart; sx <= sxEnd; sx += sxStep) {
+            compSamples++;
+            if (lumAt(sx, py) < 0.68) compInk++;
+          }
+        }
+        if (compSamples < 12 || compInk < 4 || compInk / compSamples < 0.004) {
+          continue;
+        }
+      }
+
+      // Extract smooth interior contour polygon (up to 22 rows -> 44 vertices)
+      if (boxType === "bubble" && bh >= 4 && bw >= 4) {
+        const sampleCount = Math.min(22, bh);
+        const leftPts = [];
+        const rightPts = [];
+        for (let s = 0; s < sampleCount; s++) {
+          const ry = sampleCount === 1 ? 0 : Math.round((s / (sampleCount - 1)) * (bh - 1));
+          let lX = rowMinX[ry];
+          let rX = rowMaxX[ry];
+          for (let d = -1; d <= 1; d++) {
+            const nry = ry + d;
+            if (nry >= 0 && nry < bh && rowMaxX[nry] >= rowMinX[nry]) {
+              if (rowMinX[nry] < lX) lX = rowMinX[nry];
+              if (rowMaxX[nry] > rX) rX = rowMaxX[nry];
+            }
+          }
+          if (rX < lX) continue;
+          const yNorm = Math.round(((minY + ry + 0.5) / gridH) * 1000 * 10) / 10;
+          const inset = rX - lX >= 4 ? 0.35 : 0.15;
+          const lNorm = Math.round(((lX + inset) / gridW) * 1000 * 10) / 10;
+          const rNorm = Math.round(((rX + 1 - inset) / gridW) * 1000 * 10) / 10;
+          leftPts.push([yNorm, lNorm]);
+          rightPts.push([yNorm, rNorm]);
+        }
+        if (leftPts.length >= 3) {
+          contour = leftPts.concat(rightPts.reverse());
+        }
+      }
+
+      bubbles.push({ bbox, contour, boxType, fillRatio: boxFill, isDark: kind === 2, touchesBorder });
     }
 
     return bubbles;
+  }
+
+  /**
+   * Measures interior ink and edge density inside a candidate bubble bbox (0..1000)
+   * while excluding the outer border rim (14% inset) so blank white regions
+   * or solid flat rectangles are never sent to Vision AI.
+   */
+  function measureBubbleInkDensity(rgba, imgW, imgH, bbox, isDark) {
+    const empty = { inkRatio: 0, edgeRatio: 0, inkSamples: 0, totalSamples: 0, hasTextLikeInk: false };
+    if (!rgba || !imgW || !imgH || !Array.isArray(bbox) || bbox.length < 4) return empty;
+
+    const px1 = Math.max(0, Math.min(imgW - 1, Math.round((bbox[1] / 1000) * imgW)));
+    const py1 = Math.max(0, Math.min(imgH - 1, Math.round((bbox[0] / 1000) * imgH)));
+    const px2 = Math.max(px1 + 1, Math.min(imgW - 1, Math.round((bbox[3] / 1000) * imgW)));
+    const py2 = Math.max(py1 + 1, Math.min(imgH - 1, Math.round((bbox[2] / 1000) * imgH)));
+    const bw = px2 - px1;
+    const bh = py2 - py1;
+    if (bw < 14 || bh < 14) return empty;
+
+    const insetX = Math.max(3, Math.round(bw * 0.14));
+    const insetY = Math.max(3, Math.round(bh * 0.14));
+    const ix1 = px1 + insetX;
+    const ix2 = px2 - insetX;
+    const iy1 = py1 + insetY;
+    const iy2 = py2 - insetY;
+    if (ix2 - ix1 < 6 || iy2 - iy1 < 6) return empty;
+
+    const step = Math.max(1, Math.floor(Math.max(ix2 - ix1, iy2 - iy1) / 64));
+    let totalSamples = 0;
+    let inkSamples = 0;
+    let edgeSamples = 0;
+    let minInkX = ix2;
+    let maxInkX = ix1;
+    let minInkY = iy2;
+    let maxInkY = iy1;
+
+    const lumAt = (x, y) => {
+      const off = (y * imgW + x) * 4;
+      return (0.299 * rgba[off] + 0.587 * rgba[off + 1] + 0.114 * rgba[off + 2]) / 255;
+    };
+
+    for (let y = iy1; y < iy2; y += step) {
+      for (let x = ix1; x < ix2; x += step) {
+        const off = (y * imgW + x) * 4;
+        const r = rgba[off];
+        const g = rgba[off + 1];
+        const b = rgba[off + 2];
+        const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+        const sat = Math.max(r, g, b) - Math.min(r, g, b);
+        totalSamples++;
+
+        const isInk = isDark ? lum > 0.42 : (lum < 0.68 || (lum < 0.78 && sat > 36));
+        if (isInk) {
+          inkSamples++;
+          if (x < minInkX) minInkX = x;
+          if (x > maxInkX) maxInkX = x;
+          if (y < minInkY) minInkY = y;
+          if (y > maxInkY) maxInkY = y;
+        }
+
+        const nx = Math.min(ix2 - 1, x + step);
+        const ny = Math.min(iy2 - 1, y + step);
+        const lumR = lumAt(nx, y);
+        const lumD = lumAt(x, ny);
+        if (Math.abs(lum - lumR) > 0.16 || Math.abs(lum - lumD) > 0.16) {
+          edgeSamples++;
+        }
+      }
+    }
+
+    if (totalSamples < 16) return empty;
+    const inkRatio = inkSamples / totalSamples;
+    const edgeRatio = edgeSamples / totalSamples;
+    const spanW = maxInkX - minInkX;
+    const spanH = maxInkY - minInkY;
+    const hasTextLikeInk =
+      inkSamples >= 5 &&
+      inkRatio >= 0.004 &&
+      inkRatio <= 0.72 &&
+      edgeRatio >= 0.004 &&
+      (spanW >= 4 || spanH >= 4);
+
+    return { inkRatio, edgeRatio, inkSamples, totalSamples, hasTextLikeInk };
+  }
+
+  /**
+   * Computes a compact side-callout bbox (0..1000) placed adjacent to an SFX region
+   * without overlapping sibling speech bubbles/boxes or overflowing image boundaries.
+   */
+  function computeSfxAnnotationPlacement(sfxBbox, otherBboxes, textLen) {
+    if (!Array.isArray(sfxBbox) || sfxBbox.length < 4) return [0, 0, 40, 120];
+    const [sy1, sx1, sy2, sx2] = sfxBbox;
+    const sw = Math.max(12, sx2 - sx1);
+    const sh = Math.max(12, sy2 - sy1);
+    const chars = Math.max(2, Number(textLen) || 6);
+
+    const labelW = Math.max(72, Math.min(200, Math.round(chars * 13 + 22)));
+    const labelH = Math.max(30, Math.min(62, Math.round(Math.max(28, Math.min(48, sh * 0.48)))));
+    const gap = 8;
+
+    const candidates = [
+      // Right side (vertically centered)
+      [Math.round((sy1 + sy2 - labelH) / 2), sx2 + gap, Math.round((sy1 + sy2 + labelH) / 2), sx2 + gap + labelW],
+      // Left side (vertically centered)
+      [Math.round((sy1 + sy2 - labelH) / 2), sx1 - gap - labelW, Math.round((sy1 + sy2 + labelH) / 2), sx1 - gap],
+      // Bottom side (horizontally centered)
+      [sy2 + gap, Math.round((sx1 + sx2 - labelW) / 2), sy2 + gap + labelH, Math.round((sx1 + sx2 + labelW) / 2)],
+      // Top side (horizontally centered)
+      [sy1 - gap - labelH, Math.round((sx1 + sx2 - labelW) / 2), sy1 - gap, Math.round((sx1 + sx2 + labelW) / 2)],
+      // Bottom-right corner fallback
+      [sy2 - labelH, sx2 - labelW, sy2, sx2]
+    ];
+
+    const others = Array.isArray(otherBboxes) ? otherBboxes : [];
+    let bestBox = null;
+    let bestPenalty = Infinity;
+
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      const outPenalty =
+        Math.max(0, 8 - c[0]) * 50 +
+        Math.max(0, 8 - c[1]) * 50 +
+        Math.max(0, c[2] - 992) * 50 +
+        Math.max(0, c[3] - 992) * 50;
+
+      const clampedY1 = Math.max(8, Math.min(992 - labelH, c[0]));
+      const clampedX1 = Math.max(8, Math.min(992 - labelW, c[1]));
+      const clamped = [clampedY1, clampedX1, clampedY1 + labelH, clampedX1 + labelW];
+
+      let overlapPenalty = 0;
+      for (let j = 0; j < others.length; j++) {
+        const ob = others[j];
+        if (!Array.isArray(ob) || ob.length < 4) continue;
+        const iy1 = Math.max(clamped[0], ob[0]);
+        const ix1 = Math.max(clamped[1], ob[1]);
+        const iy2 = Math.min(clamped[2], ob[2]);
+        const ix2 = Math.min(clamped[3], ob[3]);
+        if (iy2 > iy1 && ix2 > ix1) {
+          overlapPenalty += (iy2 - iy1) * (ix2 - ix1);
+        }
+      }
+
+      // Slight preference order (right/left/bottom/top) when tie
+      const totalPenalty = overlapPenalty * 10 + outPenalty + i * 0.5;
+      if (totalPenalty < bestPenalty) {
+        bestPenalty = totalPenalty;
+        bestBox = clamped;
+      }
+      if (overlapPenalty === 0 && outPenalty === 0 && i < 4) {
+        bestBox = clamped;
+        break;
+      }
+    }
+
+    return bestBox || [Math.max(8, sy1), Math.max(8, sx1), Math.min(992, sy1 + labelH), Math.min(992, sx1 + labelW)];
   }
 
   function sortLinesInsideBubble(lines) {
@@ -1098,6 +1723,9 @@
         const bb = db.bbox;
         const tol = db.isDark ? 0 : 3;
         if (cy >= bb[0] - tol && cy <= bb[2] + tol && cx >= bb[1] - tol && cx <= bb[3] + tol) {
+          if (Array.isArray(db.contour) && db.contour.length >= 6 && !isPointInContour(cy, cx, db.contour, 6)) {
+            continue;
+          }
           if (db.isDark && Array.isArray(lineBox)) {
             const ov = computeBoxOverlapMetrics(lineBox, bb);
             if (ov.containment < 0.72) continue;
@@ -1304,6 +1932,12 @@
           blockType: resolvedBoxType === "narration" ? "narration" : "dialogue",
           lineCount: c.lineCount,
           lockedRegion: true,
+          inBubble: c._bubbleIdx >= 0,
+          bubbleBbox: db && Array.isArray(db.bbox) ? db.bbox.slice() : undefined,
+          bubbleContour: db && Array.isArray(db.contour) ? db.contour.map((p) => p.slice()) : undefined,
+          sourceAnchorBbox: c.tight.slice(),
+          bubbleClusterCount: c._bubbleIdx >= 0 ? bubbleClusterCounts.get(c._bubbleIdx) || 1 : 0,
+          isDarkBubble: Boolean(db && db.isDark),
           _bubbleIdx: c._bubbleIdx
         };
       }
@@ -1362,6 +1996,12 @@
           blockType: resolvedBoxType === "narration" ? "narration" : "dialogue",
           lineCount: c.lineCount,
           lockedRegion: Boolean(c.lockedRegion),
+          inBubble: true,
+          bubbleBbox: dbBox.slice(),
+          bubbleContour: Array.isArray(db.contour) ? db.contour.map((p) => p.slice()) : undefined,
+          sourceAnchorBbox: c.tight.slice(),
+          bubbleClusterCount: countInDb,
+          isDarkBubble: Boolean(db.isDark),
           _bubbleIdx: idx
         };
       }
@@ -1372,6 +2012,7 @@
         blockType: c.blockType,
         lineCount: c.lineCount,
         lockedRegion: Boolean(c.lockedRegion),
+        inBubble: false,
         _bubbleIdx: -1
       };
     });
@@ -1519,11 +2160,13 @@
     DEFAULT_TILE_HEIGHT,
     DEFAULT_TILE_OVERLAP,
     MIN_OCR_CONFIDENCE,
+    resolveImageSceneMode,
     shouldTranslateOcrText,
     normalizeOcrConfidence,
     filterOcrLines,
     computeVerticalTiles,
     remapTileBboxToFull,
+    remapContourToFull,
     computeBoxOverlapMetrics,
     deduplicateTiledBlocks,
     mergeOverlappingAndAdjacentBoxes,
@@ -1532,9 +2175,16 @@
     expandVerticalBubbleBox,
     resolveBubbleOverlaps,
     detectSpeechBubblesFromRgba,
+    measureBubbleInkDensity,
+    computeSfxAnnotationPlacement,
     joinClusterOcrLines,
     clusterOcrLinesToBubbles,
     isLikelySfxText,
+    isRepetitiveOcrGarbage,
+    isOcrGarbageBlock,
+    stripVietnameseDiacritics,
+    normalizeComicBoxType,
+    classifyBlockBoxType,
     filterBlocksBySfx,
     relativeLuminance,
     wcagContrastRatio,

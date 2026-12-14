@@ -1,14 +1,15 @@
-/* VietLens 2.1 — Offline Chinese -> Vietnamese VietPhrase Engine
+/* VietLens 2.2 — Offline Chinese -> Vietnamese VietPhrase Engine
  * Strict Priority Tiering:
  *   0. User Glossary
  *   1. Names Override (Western/Mythology/Pop-culture standard names)
+ *   1.5. ThuanViet Override (thuanviet_override.tsv.gz — active ONLY when thuanVietMode / readingMode === "thuanviet")
  *   2. Names (139k base names.tsv.gz)
  *   3. VietPhrase Smooth (Curated natural Vietnamese overrides)
  *   4. VietPhrase (1.15M base vietphrase.tsv.gz, graceful fallback if omitted)
  *   5. LuatNhan (7k inversion templates on T2S-normalized text)
  *   6. Han-Viet / Phien Am (13.8k fallback)
  * Plus: Full Traditional -> Simplified normalization, OCR CJK preprocessing,
- * Japanese Kana guard, and Vietnamese Post-Processing Regex cleanup.
+ * Currency/Unit/Large-Number normalization, Japanese Kana guard, and Vietnamese Post-Processing Regex cleanup.
  */
 (function (root, factory) {
   const exportsObj = factory();
@@ -739,12 +740,60 @@
     [/(?<!\p{L})(của|đã|không|đang|là|và)\s+\1(?!\p{L})/giu, "$1"]
   ];
 
-  function postProcessVietnamese(raw) {
+  /**
+   * ThuanViet-only Post-Processing Rules:
+   * Applied STRICTLY when thuanVietMode = true (Web / E-Commerce / Pixiv / Game).
+   * NEVER applied in "novel" (Đọc truyện / VietPhrase) mode.
+   */
+  const THUAN_VIET_POST_RULES = [
+    [/(?<!\p{L})thanh âm(?!\p{L})/giu, "giọng nói"],
+    [/(?<!\p{L})thân ảnh(?!\p{L})/giu, "bóng dáng"],
+    [/(?<!\p{L})bất quá(?!\p{L})/giu, "nhưng mà"],
+    [/(?<!\p{L})cư nhiên(?!\p{L})/giu, "thế mà lại"],
+    [/(?<!\p{L})tức khắc(?!\p{L})/giu, "ngay lập tức"],
+    [/(?<!\p{L})lập khắc(?!\p{L})/giu, "ngay lập tức"],
+    [/(?<!\p{L})đốn thời(?!\p{L})/giu, "ngay lập tức"],
+    [/(?<!\p{L})hoàn toàn không(?!\p{L})/giu, "chẳng hề"],
+    [/(?<!\p{L})căn bản không(?!\p{L})/giu, "chẳng hề"],
+    [/(?<!\p{L})nhất thời(?!\p{L})/giu, "lúc đó"],
+    [/(?<!\p{L})tựa hồ(?!\p{L})/giu, "dường như"],
+    [/(?<!\p{L})phảng phất(?!\p{L})/giu, "như thể"],
+    [/(?<!\p{L})nguyên bản(?!\p{L})/giu, "vốn dĩ"],
+    [/(?<!\p{L})hết thảy(?!\p{L})/giu, "tất cả"],
+    [/(?<!\p{L})chẳng qua là(?!\p{L})/giu, "chỉ là"],
+    [/(?<!\p{L})đại hiệu(?!\p{L})/giu, "cỡ lớn"],
+    [/(?<!\p{L})trung hiệu(?!\p{L})/giu, "cỡ vừa"],
+    [/(?<!\p{L})tiểu hiệu(?!\p{L})/giu, "cỡ nhỏ"],
+    [/(?<!\p{L})khả dụng(?!\p{L})/giu, "dùng được"],
+    [/(?<!\p{L})thần sắc(?!\p{L})/giu, "sắc mặt"],
+    [/(?<!\p{L})mục quang(?!\p{L})/giu, "ánh mắt"],
+    [/(?<!\p{L})tâm trung(?!\p{L})/giu, "trong lòng"],
+    [/(?<!\p{L})nội tâm(?!\p{L})/giu, "trong lòng"],
+    [/(?<!\p{L})bất tri bất giác(?!\p{L})/giu, "không hay không biết"],
+    [/(?<!\p{L})hảo hảo(?!\p{L})/giu, "tử tế"]
+  ];
+
+  function resolveThuanVietMode(options) {
+    if (!options || typeof options !== "object") return false;
+    if (typeof options.thuanVietMode === "boolean") return options.thuanVietMode;
+    if (typeof options.readingMode === "string") {
+      return options.readingMode.toLowerCase() === "thuanviet";
+    }
+    return false;
+  }
+
+  function postProcessVietnamese(raw, options) {
     let s = String(raw || "").trim();
     if (!s) return "";
 
     for (let i = 0; i < VN_POST_RULES.length; i++) {
       s = s.replace(VN_POST_RULES[i][0], VN_POST_RULES[i][1]);
+    }
+
+    if (resolveThuanVietMode(options)) {
+      for (let i = 0; i < THUAN_VIET_POST_RULES.length; i++) {
+        s = s.replace(THUAN_VIET_POST_RULES[i][0], THUAN_VIET_POST_RULES[i][1]);
+      }
     }
 
     // Punctuation & bracket spacing cleanup
@@ -841,6 +890,32 @@
   const DIGIT_DAYS_RE = /(\d{1,5})\s*天(?![下上空气赋地道劫生然天堂庭宫界])/g;
   const DIGIT_DISCOUNT_RE = /(\d(?:\.\d)?)\s*折(?![磨叠损])/g;
 
+  // Currency, large Chinese number units & e-commerce measure words (guarded by negative lookaheads)
+  const DIGIT_QIANWAN_YUAN_RE = /(\d+(?:\.\d+)?)\s*千万元(?![旦素老气宵首帅凶勋年])/g;
+  const DIGIT_QIANWAN_RE = /(\d+(?:\.\d+)?)\s*千万(?![不别莫])/g;
+  const DIGIT_WAN_YUAN_RE = /(\d+(?:\.\d+)?)\s*万元(?![旦素老气宵首帅凶勋年])/g;
+  const DIGIT_WAN_RE = /(\d+(?:\.\d+)?)\s*万(?![一岁物象事能分般元])/g;
+  const DIGIT_YI_YUAN_RE = /(\d+(?:\.\d+)?)\s*亿元(?![旦素老气宵首帅凶勋年])/g;
+  const DIGIT_YI_RE = /(\d+(?:\.\d+)?)\s*亿(?![万元])/g;
+  const DIGIT_YUAN_RE = /(\d+(?:\.\d+)?)\s*元(?![旦素老气宵首帅凶勋年])/g;
+
+  // Shopping measure words after digits (applied strictly in thuanVietMode)
+  const DIGIT_SET_JIAN_RE = /(\d+(?:\.\d+)?)\s*件套/g;
+  const DIGIT_JIAN_RE = /(\d+(?:\.\d+)?)\s*件(?![事案数品套])/g;
+  const DIGIT_BAO_RE = /(\d+(?:\.\d+)?)\s*包(?![邮括含装裹])/g;
+  const DIGIT_HE_ZHUANG_RE = /(\d+(?:\.\d+)?)\s*盒装/g;
+  const DIGIT_HE_RE = /(\d+(?:\.\d+)?)\s*盒(?![装])/g;
+  const DIGIT_PING_RE = /(\d+(?:\.\d+)?)\s*瓶(?![颈盖口])/g;
+  const DIGIT_SHUANG_RE = /(\d+(?:\.\d+)?)\s*双(?![方重倍手眼脚层面开核])/g;
+  const DIGIT_ZHANG_RE = /(\d+(?:\.\d+)?)\s*张(?![开扬狂望嘴口])/g;
+  const DIGIT_CHOU_RE = /(\d+(?:\.\d+)?)\s*抽(?![象奖签烟筋])/g;
+
+  function formatCleanDecimal(num) {
+    if (!Number.isFinite(num)) return "";
+    const rounded = Math.round(num * 10000) / 10000;
+    return String(rounded);
+  }
+
   const CHAPTER_LABEL_MAP = {
     "章": "Chương",
     "节": "Tiết",
@@ -861,8 +936,10 @@
     "名": "hạng"
   };
 
-  function preprocessNumbersAndChapters(line) {
+  function preprocessNumbersAndChapters(line, options) {
     if (!line || line.length < 2) return line;
+    const thuanVietMode = resolveThuanVietMode(options);
+
     let out = line.replace(DATE_YMD_RE, (_m, y, mo, d) => {
       const yn = parseChineseNumber(y);
       const mn = parseChineseNumber(mo);
@@ -892,6 +969,59 @@
       const off = Math.round((10 - z) * 10);
       return off > 0 ? `\u0001giảm ${off}%\u0002` : _m;
     });
+
+    // Large number units & currency (run compound units like 千万元/万元 BEFORE 万/元)
+    out = out.replace(DIGIT_QIANWAN_YUAN_RE, (_m, nRaw) => {
+      const n = Number(nRaw);
+      if (!Number.isFinite(n)) return _m;
+      return `\u0001${formatCleanDecimal(n * 10)} triệu Tệ\u0002`;
+    });
+    out = out.replace(DIGIT_QIANWAN_RE, (_m, nRaw) => {
+      const n = Number(nRaw);
+      if (!Number.isFinite(n)) return _m;
+      return `\u0001${formatCleanDecimal(n * 10)} triệu\u0002`;
+    });
+    out = out.replace(DIGIT_WAN_YUAN_RE, (_m, nRaw) => {
+      const n = Number(nRaw);
+      if (!Number.isFinite(n)) return _m;
+      if (!thuanVietMode) return `\u0001${nRaw} vạn tệ\u0002`;
+      if (n >= 100) return `\u0001${formatCleanDecimal(n / 100)} triệu Tệ\u0002`;
+      return `\u0001${formatCleanDecimal(n * 10)} nghìn Tệ\u0002`;
+    });
+    out = out.replace(DIGIT_WAN_RE, (_m, nRaw) => {
+      const n = Number(nRaw);
+      if (!Number.isFinite(n)) return _m;
+      if (!thuanVietMode) return `\u0001${nRaw} vạn\u0002`;
+      if (n >= 100) return `\u0001${formatCleanDecimal(n / 100)} triệu\u0002`;
+      return `\u0001${formatCleanDecimal(n * 10)} nghìn\u0002`;
+    });
+    out = out.replace(DIGIT_YI_YUAN_RE, (_m, nRaw) => {
+      const n = Number(nRaw);
+      if (!Number.isFinite(n)) return _m;
+      if (!thuanVietMode) return `\u0001${nRaw} ức tệ\u0002`;
+      if (n >= 10) return `\u0001${formatCleanDecimal(n / 10)} tỷ Tệ\u0002`;
+      return `\u0001${formatCleanDecimal(n * 100)} triệu Tệ\u0002`;
+    });
+    out = out.replace(DIGIT_YI_RE, (_m, nRaw) => {
+      const n = Number(nRaw);
+      if (!Number.isFinite(n)) return _m;
+      if (!thuanVietMode) return `\u0001${nRaw} ức\u0002`;
+      if (n >= 10) return `\u0001${formatCleanDecimal(n / 10)} tỷ\u0002`;
+      return `\u0001${formatCleanDecimal(n * 100)} triệu\u0002`;
+    });
+    out = out.replace(DIGIT_YUAN_RE, (_m, nRaw) => `\u0001${nRaw} ${thuanVietMode ? "Tệ" : "tệ"}\u0002`);
+
+    if (thuanVietMode) {
+      out = out.replace(DIGIT_SET_JIAN_RE, (_m, nRaw) => `\u0001bộ ${nRaw} món\u0002`);
+      out = out.replace(DIGIT_JIAN_RE, (_m, nRaw) => `\u0001${nRaw} chiếc\u0002`);
+      out = out.replace(DIGIT_BAO_RE, (_m, nRaw) => `\u0001${nRaw} gói\u0002`);
+      out = out.replace(DIGIT_HE_ZHUANG_RE, (_m, nRaw) => `\u0001${nRaw} hộp\u0002`);
+      out = out.replace(DIGIT_HE_RE, (_m, nRaw) => `\u0001${nRaw} hộp\u0002`);
+      out = out.replace(DIGIT_PING_RE, (_m, nRaw) => `\u0001${nRaw} chai\u0002`);
+      out = out.replace(DIGIT_SHUANG_RE, (_m, nRaw) => `\u0001${nRaw} đôi\u0002`);
+      out = out.replace(DIGIT_ZHANG_RE, (_m, nRaw) => `\u0001${nRaw} tờ\u0002`);
+      out = out.replace(DIGIT_CHOU_RE, (_m, nRaw) => `\u0001${nRaw} tờ\u0002`);
+    }
 
     return out;
   }
@@ -936,11 +1066,48 @@
     throw new Error("Cần cung cấp dữ liệu từ điển trong môi trường non-extension.");
   }
 
+  function isAsciiAlnum(ch) {
+    if (!ch) return false;
+    const c = ch.charCodeAt(0);
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+  }
+
+  function countHanzi(str) {
+    let count = 0;
+    for (let i = 0; i < str.length; i++) {
+      if (isHanziCode(str.charCodeAt(i))) count++;
+    }
+    return count;
+  }
+
+  function parseThuanVietKeyValueToTsv(rawText) {
+    if (!rawText) return "";
+    const lines = String(rawText).split(/\r?\n/);
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line || line.startsWith("#")) continue;
+      const eq = line.indexOf("=");
+      if (eq <= 0) continue;
+      const k = toSimplifiedChinese(line.slice(0, eq).trim());
+      const v = line.slice(eq + 1).trim();
+      if (!k || !v) continue;
+      const hc = countHanzi(k);
+      if (hc >= 2 || (hc >= 1 && /[A-Za-z0-9]/.test(k) && k.length >= 2)) {
+        out.push(`${k}\t${v}`);
+      }
+    }
+    return out.join("\n");
+  }
+
   class VietPhraseEngine {
     constructor() {
       // Tier 1: Names Override (Western/Mythology/Standard Names)
       this._namesOverride = new Map();
       this._namesOverrideMaxLenByFirstChar = new Map();
+      // Tier 1.5: ThuanViet Override (thuanviet_override.tsv.gz — active in thuanVietMode only)
+      this._thuanViet = new Map();
+      this._thuanVietMaxLenByFirstChar = new Map();
       // Tier 2: Base Names (names.tsv.gz)
       this._names = new Map();
       this._namesMaxLenByFirstChar = new Map();
@@ -964,6 +1131,7 @@
       return {
         loaded: this._loaded,
         namesOverrideCount: this._namesOverride.size,
+        thuanVietCount: this._thuanViet.size,
         namesCount: this._names.size,
         vpSmoothCount: this._vpSmooth.size,
         vietPhraseCount: this._vietPhrase.size + this._vpSmooth.size,
@@ -1008,6 +1176,8 @@
       const opts = extra || {};
       this._namesOverride.clear();
       this._namesOverrideMaxLenByFirstChar.clear();
+      this._thuanViet.clear();
+      this._thuanVietMaxLenByFirstChar.clear();
       this._names.clear();
       this._namesMaxLenByFirstChar.clear();
       this._vpSmooth.clear();
@@ -1034,6 +1204,24 @@
           this._namesOverride.set(k, v);
           this._registerLen(this._namesOverrideMaxLenByFirstChar, k);
         }
+      }
+
+      // 1.5. Load ThuanViet Override (from TSV or raw key=value thuanviet.txt)
+      if (opts.thuanVietTsv) {
+        this._loadTsvIntoMap(
+          opts.thuanVietTsv,
+          this._thuanViet,
+          this._thuanVietMaxLenByFirstChar,
+          { overwrite: true }
+        );
+      }
+      if (opts.thuanVietText) {
+        this._loadTsvIntoMap(
+          parseThuanVietKeyValueToTsv(opts.thuanVietText),
+          this._thuanViet,
+          this._thuanVietMaxLenByFirstChar,
+          { overwrite: true }
+        );
       }
 
       // 2. Load Base Names
@@ -1135,10 +1323,11 @@
           readGzipText("dict/hanviet.tsv.gz").catch(() => ""),
           readGzipText("dict/names.tsv.gz").catch(() => ""),
           readGzipText("dict/names_override.tsv.gz").catch(() => ""),
-          readGzipText("dict/vietphrase_smooth.tsv.gz").catch(() => "")
+          readGzipText("dict/vietphrase_smooth.tsv.gz").catch(() => ""),
+          readGzipText("dict/thuanviet_override.tsv.gz").catch(() => "")
         ])
-          .then(([vp, ln, hv, names, namesOverrideTsv, vpSmoothTsv]) => {
-            this.loadFromTexts(vp, ln, hv, names, { namesOverrideTsv, vpSmoothTsv });
+          .then(([vp, ln, hv, names, namesOverrideTsv, vpSmoothTsv, thuanVietTsv]) => {
+            this.loadFromTexts(vp, ln, hv, names, { namesOverrideTsv, vpSmoothTsv, thuanVietTsv });
           })
           .catch((err) => {
             this._loadPromise = null;
@@ -1171,9 +1360,10 @@
       return { map: map.size > 0 ? map : null, maxByChar };
     }
 
-    _hasAnyPhrase(sub) {
+    _hasAnyPhrase(sub, thuanVietMode) {
       return (
         this._namesOverride.has(sub) ||
+        (thuanVietMode && this._thuanViet.has(sub)) ||
         this._names.has(sub) ||
         this._vpSmooth.has(sub) ||
         this._vietPhrase.has(sub)
@@ -1184,7 +1374,7 @@
      * QuickTranslator-style lookahead: if matching `len` at `startIndex` would slice through
      * a strictly longer phrase starting at `startIndex + 1 .. startIndex + len - 1`, yield.
      */
-    _isLongestAtPosition(str, startIndex, phraseLen) {
+    _isLongestAtPosition(str, startIndex, phraseLen, thuanVietMode) {
       if (phraseLen < 2) return true;
       const threshold = Math.max(phraseLen, 2);
       const end = startIndex + phraseLen - 1;
@@ -1194,6 +1384,7 @@
         const maxAtPos = Math.min(
           Math.max(
             this._namesOverrideMaxLenByFirstChar.get(c) || 0,
+            thuanVietMode ? this._thuanVietMaxLenByFirstChar.get(c) || 0 : 0,
             this._namesMaxLenByFirstChar.get(c) || 0,
             this._vpSmoothMaxLenByFirstChar.get(c) || 0,
             this._maxLenByFirstChar.get(c) || 0
@@ -1203,7 +1394,7 @@
         for (let probeLen = maxAtPos; probeLen > threshold; probeLen--) {
           const sub = str.slice(pos, pos + probeLen);
           if (sub.includes("\u0001")) continue;
-          if (this._hasAnyPhrase(sub)) {
+          if (this._hasAnyPhrase(sub, thuanVietMode)) {
             return false;
           }
         }
@@ -1213,16 +1404,17 @@
 
     /**
      * Strict longest-match priority order at each candidate length (longest -> shortest):
-     *   Glossary > Names Override > Names (base) > VietPhrase Smooth > VietPhrase (base)
+     *   Glossary > Names Override > [ThuanViet Override if thuanVietMode] > Names (base) > VietPhrase Smooth > VietPhrase (base)
      */
-    _matchBestAt(str, i, glossMap, glossMaxByChar) {
+    _matchBestAt(str, i, glossMap, glossMaxByChar, thuanVietMode) {
       const code = str.charCodeAt(i);
       const maxGl = glossMaxByChar ? glossMaxByChar.get(code) || 0 : 0;
       const maxNo = this._namesOverrideMaxLenByFirstChar.get(code) || 0;
+      const maxTv = thuanVietMode ? this._thuanVietMaxLenByFirstChar.get(code) || 0 : 0;
       const maxNm = this._namesMaxLenByFirstChar.get(code) || 0;
       const maxSm = this._vpSmoothMaxLenByFirstChar.get(code) || 0;
       const maxVp = this._maxLenByFirstChar.get(code) || 1;
-      const maxPossible = Math.min(Math.max(maxGl, maxNo, maxNm, maxSm, maxVp), str.length - i);
+      const maxPossible = Math.min(Math.max(maxGl, maxNo, maxTv, maxNm, maxSm, maxVp), str.length - i);
 
       for (let len = maxPossible; len >= 1; len--) {
         const sub = str.slice(i, i + len);
@@ -1232,7 +1424,13 @@
         if (glossMap && glossMap.has(sub)) {
           return { val: glossMap.get(sub), len };
         }
-        // Tier 1: Names Override (Mythology / Western / Pop-culture standard names)
+        // Tier 1 (Thuần Việt mode): ThuanViet Override beats generic mythology/fantasy Names Override
+        if (thuanVietMode && this._thuanViet.has(sub)) {
+          if (len === 1 || this._isLongestAtPosition(str, i, len, true)) {
+            return { val: this._thuanViet.get(sub), len };
+          }
+        }
+        // Tier 1.5: Names Override (Mythology / Western / ACGN Characters & Works)
         if (this._namesOverride.has(sub)) {
           return { val: this._namesOverride.get(sub), len };
         }
@@ -1240,22 +1438,44 @@
         if (this._names.has(sub)) {
           const isSingleBlockedByVp =
             len === 1 && (this._vpSmooth.has(sub) || this._vietPhrase.has(sub));
-          if (!isSingleBlockedByVp && (len === 1 || this._isLongestAtPosition(str, i, len))) {
+          if (!isSingleBlockedByVp && (len === 1 || this._isLongestAtPosition(str, i, len, thuanVietMode))) {
             return { val: this._names.get(sub), len };
           }
         }
         // Tier 3: VietPhrase Smooth (curated natural Vietnamese phrases)
         if (this._vpSmooth.has(sub)) {
-          if (len === 1 || this._isLongestAtPosition(str, i, len)) {
+          if (len === 1 || this._isLongestAtPosition(str, i, len, thuanVietMode)) {
             return { val: this._vpSmooth.get(sub), len };
           }
         }
         // Tier 4: VietPhrase (base vietphrase.tsv.gz)
         if (this._vietPhrase.has(sub)) {
-          if (len === 1 || this._isLongestAtPosition(str, i, len)) {
+          if (len === 1 || this._isLongestAtPosition(str, i, len, thuanVietMode)) {
             return { val: this._vietPhrase.get(sub), len };
           }
         }
+      }
+      return null;
+    }
+
+    _matchMixedCompoundAt(str, i, glossMap, glossMaxByChar, thuanVietMode) {
+      const ch = str[i];
+      if (isAsciiAlnum(ch) && i > 0 && isAsciiAlnum(str[i - 1])) {
+        return null;
+      }
+      const code = ch.charCodeAt(0);
+      const maxGl = glossMaxByChar ? glossMaxByChar.get(code) || 0 : 0;
+      const maxNo = this._namesOverrideMaxLenByFirstChar.get(code) || 0;
+      const maxTv = thuanVietMode ? this._thuanVietMaxLenByFirstChar.get(code) || 0 : 0;
+      const maxPossible = Math.min(Math.max(maxGl, maxNo, maxTv), str.length - i);
+      if (maxPossible < 2) return null;
+
+      for (let len = maxPossible; len >= 2; len--) {
+        const sub = str.slice(i, i + len);
+        if (sub.includes("\u0001")) continue;
+        if (glossMap && glossMap.has(sub)) return { val: glossMap.get(sub), len };
+        if (thuanVietMode && this._thuanViet.has(sub)) return { val: this._thuanViet.get(sub), len };
+        if (this._namesOverride.has(sub)) return { val: this._namesOverride.get(sub), len };
       }
       return null;
     }
@@ -1267,7 +1487,7 @@
       return null;
     }
 
-    _translateTokensOnly(segment, glossMap, glossMaxByChar) {
+    _translateTokensOnly(segment, glossMap, glossMaxByChar, thuanVietMode) {
       const normalized = toSimplifiedChinese(segment);
       const out = [];
       let i = 0;
@@ -1276,12 +1496,20 @@
         const ch = normalized[i];
         const code = ch.charCodeAt(0);
         if (!isHanziCode(code)) {
+          const mixedHit = this._matchMixedCompoundAt(normalized, i, glossMap, glossMaxByChar, thuanVietMode);
+          if (mixedHit !== null) {
+            if (mixedHit.val && mixedHit.val !== "()" && mixedHit.val !== "[]") {
+              out.push(mixedHit.val);
+            }
+            i += mixedHit.len;
+            continue;
+          }
           out.push(ch);
           i++;
           continue;
         }
 
-        const hit = this._matchBestAt(normalized, i, glossMap, glossMaxByChar);
+        const hit = this._matchBestAt(normalized, i, glossMap, glossMaxByChar, thuanVietMode);
         if (hit !== null) {
           if (hit.val && hit.val !== "()" && hit.val !== "[]") {
             out.push(hit.val);
@@ -1296,7 +1524,7 @@
       return out.join(" ").replace(/\s{2,}/g, " ").trim();
     }
 
-    _applyLuatNhan(line, glossMap, glossMaxByChar) {
+    _applyLuatNhan(line, glossMap, glossMaxByChar, thuanVietMode) {
       if (line.length < 4 || (this._lnByPrefixChar.size === 0 && this._lnBySuffixChar.size === 0)) {
         return line;
       }
@@ -1349,7 +1577,8 @@
         const argTranslated = this._translateTokensOnly(
           bestMatch.argChinese,
           glossMap,
-          glossMaxByChar
+          glossMaxByChar,
+          thuanVietMode
         );
         const replaced = bestMatch.rule.tpl.replace("{0}", argTranslated);
         const before = cur.slice(0, bestMatch.pIdx);
@@ -1360,24 +1589,24 @@
       return cur;
     }
 
-    _translateSmoothChunk(chunk, glossMap, glossMaxByChar) {
+    _translateSmoothChunk(chunk, glossMap, glossMaxByChar, thuanVietMode) {
       if (!chunk) return "";
       const parts = [];
       let idx = 0;
       while (idx < chunk.length) {
         const s = chunk.indexOf("\u0001", idx);
         if (s === -1) {
-          const t = this._translateTokensOnly(chunk.slice(idx), glossMap, glossMaxByChar);
+          const t = this._translateTokensOnly(chunk.slice(idx), glossMap, glossMaxByChar, thuanVietMode);
           if (t) parts.push(t);
           break;
         }
         if (s > idx) {
-          const t = this._translateTokensOnly(chunk.slice(idx, s), glossMap, glossMaxByChar);
+          const t = this._translateTokensOnly(chunk.slice(idx, s), glossMap, glossMaxByChar, thuanVietMode);
           if (t) parts.push(t);
         }
         const e = chunk.indexOf("\u0002", s + 1);
         if (e === -1) {
-          const t = this._translateTokensOnly(chunk.slice(s + 1), glossMap, glossMaxByChar);
+          const t = this._translateTokensOnly(chunk.slice(s + 1), glossMap, glossMaxByChar, thuanVietMode);
           if (t) parts.push(t);
           break;
         }
@@ -1387,7 +1616,7 @@
       return parts.join(" ").replace(/\s{2,}/g, " ").trim();
     }
 
-    _applySmoothGrammar(line, glossMap, glossMaxByChar) {
+    _applySmoothGrammar(line, glossMap, glossMaxByChar, thuanVietMode) {
       if (!line || line.length < 3 || !containsHanzi(line)) return line;
       let cur = line;
 
@@ -1395,17 +1624,17 @@
       cur = cur.replace(
         /([^\u0001\u0002，。！？、；：,.!?;:\s和与及的连把将让被给从在]{1,6})里的([^\u0001\u0002，。！？、；：,.!?;:\s的都也就却只还已未曾没不把将被给从]{1,5})/g,
         (_m, place, noun) =>
-          `\u0001${this._translateTokensOnly(noun, glossMap, glossMaxByChar)} trong ${this._translateTokensOnly(place, glossMap, glossMaxByChar)}\u0002`
+          `\u0001${this._translateTokensOnly(noun, glossMap, glossMaxByChar, thuanVietMode)} trong ${this._translateTokensOnly(place, glossMap, glossMaxByChar, thuanVietMode)}\u0002`
       );
 
       // 2) "能不能别X" -> "đừng X được không", "能不能X" -> "có thể X không"
       cur = cur.replace(
         /能不能别([^\n，。！？、；：,.!?;:\s]{1,18})/g,
-        (_m, arg) => `\u0001đừng ${this._translateSmoothChunk(arg, glossMap, glossMaxByChar)} được không\u0002`
+        (_m, arg) => `\u0001đừng ${this._translateSmoothChunk(arg, glossMap, glossMaxByChar, thuanVietMode)} được không\u0002`
       );
       cur = cur.replace(
         /能不能([^\n，。！？、；：,.!?;:\s]{1,18})/g,
-        (_m, arg) => `\u0001có thể ${this._translateSmoothChunk(arg, glossMap, glossMaxByChar)} không\u0002`
+        (_m, arg) => `\u0001có thể ${this._translateSmoothChunk(arg, glossMap, glossMaxByChar, thuanVietMode)} không\u0002`
       );
 
       // 3) "连X都" -> "ngay cả X cũng" (preserving any inner \u0001...\u0002 chunks)
@@ -1413,7 +1642,7 @@
         /连([^\n，。！？、；：,.!?;:]{1,42})都/g,
         (m, arg) => {
           if (arg.length > 36 && !arg.includes("\u0001")) return m;
-          return `\u0001ngay cả ${this._translateSmoothChunk(arg, glossMap, glossMaxByChar)} cũng\u0002`;
+          return `\u0001ngay cả ${this._translateSmoothChunk(arg, glossMap, glossMaxByChar, thuanVietMode)} cũng\u0002`;
         }
       );
 
@@ -1427,19 +1656,19 @@
           if (/^听.{0,4}的$/.test(clause) || (/^(?:这|那|他|她|它|我|你|谁)的$/.test(clause) && /听/.test(cur.slice(0, offset)))) {
             return m;
           }
-          return `\u0001${this._translateSmoothChunk(clause, glossMap, glossMaxByChar)} thì\u0002`;
+          return `\u0001${this._translateSmoothChunk(clause, glossMap, glossMaxByChar, thuanVietMode)} thì\u0002`;
         }
       );
 
       return cur;
     }
 
-    _translateSingleLine(line, glossMap, glossMaxByChar) {
+    _translateSingleLine(line, glossMap, glossMaxByChar, thuanVietMode) {
       // Step 1: Normalize Traditional Chinese -> Simplified Chinese BEFORE numbers, LuatNhan, and dictionary matching!
       const simplifiedLine = toSimplifiedChinese(line);
-      const withNumbers = preprocessNumbersAndChapters(simplifiedLine);
-      const withGrammar = this._applySmoothGrammar(withNumbers, glossMap, glossMaxByChar);
-      const preprocessed = this._applyLuatNhan(withGrammar, glossMap, glossMaxByChar);
+      const withNumbers = preprocessNumbersAndChapters(simplifiedLine, { thuanVietMode });
+      const withGrammar = this._applySmoothGrammar(withNumbers, glossMap, glossMaxByChar, thuanVietMode);
+      const preprocessed = this._applyLuatNhan(withGrammar, glossMap, glossMaxByChar, thuanVietMode);
       const out = [];
       let i = 0;
       let needSpace = false;
@@ -1448,6 +1677,11 @@
         if (!word) return;
         const clean = word.trim();
         if (!clean || clean === "()" || clean === "[]") return;
+        if (clean === "+" && out.length > 0 && out[out.length - 1] !== " ") {
+          out.push(clean);
+          needSpace = true;
+          return;
+        }
         if (
           needSpace &&
           out.length > 0 &&
@@ -1502,6 +1736,12 @@
 
         const code = ch.charCodeAt(0);
         if (!isHanziCode(code)) {
+          const mixedHit = this._matchMixedCompoundAt(preprocessed, i, glossMap, glossMaxByChar, thuanVietMode);
+          if (mixedHit !== null) {
+            appendWord(mixedHit.val);
+            i += mixedHit.len;
+            continue;
+          }
           const start = i;
           while (
             i < preprocessed.length &&
@@ -1516,7 +1756,7 @@
           continue;
         }
 
-        const hit = this._matchBestAt(preprocessed, i, glossMap, glossMaxByChar);
+        const hit = this._matchBestAt(preprocessed, i, glossMap, glossMaxByChar, thuanVietMode);
         if (hit !== null) {
           appendWord(hit.val);
           i += hit.len;
@@ -1528,7 +1768,7 @@
       }
 
       // Final Step: Vietnamese Post-Processing Regex cleanup
-      return postProcessVietnamese(out.join(""));
+      return postProcessVietnamese(out.join(""), { thuanVietMode });
     }
 
     translate(input, glossary, options) {
@@ -1540,13 +1780,14 @@
 
       const { map: glossMap, maxByChar: glossMaxByChar } = this._buildGlossaryLookup(glossary);
       const isOcr = Boolean(options && options.isOcr);
+      const thuanVietMode = resolveThuanVietMode(options);
       const normalizedInput = isOcr ? preprocessChineseOcrText(text) : text;
       const lines = normalizedInput.replace(/\r\n/g, "\n").split("\n");
       const outLines = [];
       for (let i = 0; i < lines.length; i++) {
         const trimmed = lines[i].trim();
         if (!trimmed) continue;
-        outLines.push(this._translateSingleLine(trimmed, glossMap, glossMaxByChar));
+        outLines.push(this._translateSingleLine(trimmed, glossMap, glossMaxByChar, thuanVietMode));
       }
       return outLines.join("\n");
     }
@@ -1554,6 +1795,7 @@
     translateBatch(texts, glossary, options) {
       const { map: glossMap, maxByChar: glossMaxByChar } = this._buildGlossaryLookup(glossary);
       const isOcr = Boolean(options && options.isOcr);
+      const thuanVietMode = resolveThuanVietMode(options);
       const out = new Array(texts.length);
       for (let i = 0; i < texts.length; i++) {
         const raw = String(texts[i] || "").trim();
@@ -1571,7 +1813,7 @@
         for (let l = 0; l < lines.length; l++) {
           const trimmed = lines[l].trim();
           if (!trimmed) continue;
-          translatedLines.push(this._translateSingleLine(trimmed, glossMap, glossMaxByChar));
+          translatedLines.push(this._translateSingleLine(trimmed, glossMap, glossMaxByChar, thuanVietMode));
         }
         out[i] = translatedLines.join("\n") || raw;
       }
@@ -1590,6 +1832,8 @@
     preprocessChineseOcrText,
     postProcessVietnamese,
     parseChineseNumber,
+    parseThuanVietKeyValueToTsv,
+    resolveThuanVietMode,
     readGzipText
   };
 });

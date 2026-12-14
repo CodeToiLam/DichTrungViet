@@ -3,7 +3,7 @@
 importScripts("manga-utils.js", "vietphrase-engine.js", "multi-lang-engine.js");
 
 const MangaUtils = globalThis.VietLensMangaUtils;
-const { isChineseText, containsHanzi, preprocessChineseOcrText } = globalThis.VietLensVietPhrase;
+const { isChineseText, containsHanzi, preprocessChineseOcrText, toSimplifiedChinese } = globalThis.VietLensVietPhrase;
 const { MultiLangEngine, detectLanguage } = globalThis.VietLensMultiLang;
 const multiLangEngine = new MultiLangEngine();
 const FREE_DAILY_IMAGE_LIMIT = 10;
@@ -44,6 +44,8 @@ const DEFAULT_SETTINGS = {
   themeMode: "dark",
   displayMode: "replace", // "replace" | "bilingual" | "original"
   styleProfile: "vietphrase", // "vietphrase" | "google-smooth"
+  readingMode: "thuanviet", // "thuanviet" | "novel"
+  imageMode: "auto", // "auto" | "ecommerce" | "comic"
   sourceLang: "auto", // "auto" | "zh" | "ja" | "ko" | "en"
   autoDomains: [],
   mangaAutoTranslate: false,
@@ -63,6 +65,8 @@ const TEXT_CACHE = new Map();
 const TEXT_CACHE_MAX = 3000;
 const IMAGE_CACHE = new Map();
 const IMAGE_CACHE_MAX = 100;
+const IMAGE_LAYER1_CACHE = new Map(); // ocrbase|sourceLang|sfx|imgUrl -> finalized Layer 1 OCR blocks
+const IMAGE_LAYER1_CACHE_MAX = 80;
 const TAB_CHAPTER_CONTEXT = new Map(); // tabId -> ChapterContext
 
 async function getSettings() {
@@ -564,7 +568,10 @@ async function isOfflineOcrLikelyAvailable() {
   }
   const available = Boolean(
     (winPing && winPing.ok) ||
-      (offCaps && offCaps.ok && offCaps.caps && offCaps.caps.hasTextDetector)
+      (offCaps &&
+        offCaps.ok &&
+        offCaps.caps &&
+        (offCaps.caps.hasTextDetector || offCaps.caps.hasWasmOcr || offCaps.caps.hasPpocr))
   );
   cachedOfflineOcrProbe = { checkedAt: now, available };
   return available;
@@ -600,8 +607,16 @@ async function translateLayer1Offline(texts, sourceLang, glossary, options) {
   const jaTexts = [];
   const enIndices = [];
   const enTexts = [];
+  const KANA_CHAR_RE = /[\u3040-\u30FF]/;
+  const isOcrMode = Boolean(options && options.isOcr);
+  const pageHasKana = isOcrMode && texts.some((t) => KANA_CHAR_RE.test(String(t || "")));
+  const forceJaPage =
+    sourceLang === "ja" || (pageHasKana && options && options.imageSceneMode === "comic" && sourceLang !== "zh");
+
   for (let i = 0; i < texts.length; i++) {
-    if (langs[i] === "ja" && sourceLang !== "zh") {
+    const hasKana = KANA_CHAR_RE.test(texts[i]);
+    if ((langs[i] === "ja" || (forceJaPage && langs[i] === "zh")) && (sourceLang !== "zh" || isOcrMode || hasKana)) {
+      langs[i] = "ja";
       jaIndices.push(i);
       jaTexts.push(texts[i]);
     } else if (langs[i] === "en" && sourceLang !== "zh") {
@@ -611,17 +626,28 @@ async function translateLayer1Offline(texts, sourceLang, glossary, options) {
   }
 
   if (jaTexts.length > 0) {
-    const brJa = await sendToOffscreen({ type: "vl:offscreen-translate", sourceLang: "ja", texts: jaTexts });
+    const brJa = await sendToOffscreen(
+      { type: "vl:offscreen-translate", sourceLang: "ja", texts: jaTexts },
+      15000
+    );
     if (brJa && brJa.ok && Array.isArray(brJa.translations) && brJa.translations.length === jaTexts.length) {
       for (let k = 0; k < jaIndices.length; k++) {
         const candidate = applyGlossaryPostProcess(brJa.translations[k] || "", glossary);
         if (candidate.trim()) out[jaIndices[k]] = candidate.trim();
       }
+      vlTrace("LAYER1:CHROME-TRANSLATOR:JA", { count: jaTexts.length, viaPivot: Boolean(brJa.viaPivot) });
+    } else {
+      vlTrace("LAYER1:CHROME-TRANSLATOR:JA-FALLBACK", {
+        reason: (brJa && (brJa.error || (brJa.unsupported ? "unsupported" : "unknown"))) || "unavailable"
+      });
     }
   }
 
   if (enTexts.length > 0) {
-    const brEn = await sendToOffscreen({ type: "vl:offscreen-translate", sourceLang: "en", texts: enTexts });
+    const brEn = await sendToOffscreen(
+      { type: "vl:offscreen-translate", sourceLang: "en", texts: enTexts },
+      15000
+    );
     if (brEn && brEn.ok && Array.isArray(brEn.translations) && brEn.translations.length === enTexts.length) {
       for (let k = 0; k < enIndices.length; k++) {
         const candidate = applyGlossaryPostProcess(brEn.translations[k] || "", glossary);
@@ -691,11 +717,23 @@ function isTransientGeminiError(status, msg) {
   return /high demand|overloaded|temporarily unavailable|try again later|rate limit/i.test(msg || "");
 }
 
+const GEMINI_SAFETY_NONE = [
+  { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
+  { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
+  { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+  { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" }
+];
+
 async function callGeminiJson(apiKey, bodyPayload, aiQuality) {
   const models = getGeminiModelOrder(aiQuality);
   let lastErr = "Lỗi gọi Gemini API.";
   let lastTransient = false;
   const retryDelays = [0, 750];
+  const finalPayload = Object.assign({}, bodyPayload, {
+    safetySettings: Array.isArray(bodyPayload && bodyPayload.safetySettings)
+      ? bodyPayload.safetySettings
+      : GEMINI_SAFETY_NONE
+  });
 
   for (let attempt = 0; attempt < retryDelays.length; attempt++) {
     if (retryDelays[attempt] > 0) {
@@ -712,7 +750,7 @@ async function callGeminiJson(apiKey, bodyPayload, aiQuality) {
           {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(bodyPayload)
+            body: JSON.stringify(finalPayload)
           },
           25000
         );
@@ -726,6 +764,9 @@ async function callGeminiJson(apiKey, bodyPayload, aiQuality) {
 
       const data = await resp.json().catch(() => ({}));
       if (resp.ok) {
+        const blockReason = data && data.promptFeedback && data.promptFeedback.blockReason;
+        const finishReason =
+          data && Array.isArray(data.candidates) && data.candidates[0] && data.candidates[0].finishReason;
         const text =
           data &&
           Array.isArray(data.candidates) &&
@@ -743,10 +784,15 @@ async function callGeminiJson(apiKey, bodyPayload, aiQuality) {
             continue;
           }
         }
+        if (blockReason || finishReason === "SAFETY" || finishReason === "PROHIBITED_CONTENT") {
+          lastErr = `Gemini Safety Filter chặn nội dung (${blockReason || finishReason}).`;
+          continue;
+        }
       }
 
       const msg =
         (data && data.error && data.error.message) ||
+        lastErr ||
         `Gemini trả về mã lỗi ${resp.status}`;
       lastErr = msg;
 
@@ -823,40 +869,139 @@ async function callOpenAICompatibleJson(settings, systemPrompt, userContent) {
 // TEXT BATCH TRANSLATION (AI or Free)
 // ============================================================================
 
-async function translateBatchWithAI(texts, styleProfile, sourceLang, glossary, settings, layer1Drafts) {
-  const styleHint =
-    styleProfile === "vietphrase"
-      ? "Tiếng Trung dịch mượt kiểu VietPhrase tinh chỉnh (giữ tên riêng Hán-Việt chuẩn, văn phong truyện tự nhiên); Nhật ưu tiên thứ tự phụ tự nhiên; Anh trong sáng, gọn gàng."
-      : "Dịch tự nhiên, trong sáng, sát nghĩa, đúng văn phong truyện/web.";
+function normalizeReadingMode(readingMode, settings) {
+  const raw = String(readingMode || (settings && settings.readingMode) || "thuanviet").toLowerCase();
+  return raw === "novel" ? "novel" : "thuanviet";
+}
+
+/**
+ * Extract Glossary + Names_Override entries that actually match the current batch
+ * so Layer 2 AI in ThuanViet mode keeps proper nouns & custom glossary accurate
+ * WITHOUT needing contaminated Layer 1 Han-Viet drafts (`l1`).
+ */
+function extractMatchedTermsForAI(texts, glossary) {
+  const rawJoined = Array.isArray(texts) ? texts.join("\n") : "";
+  const simpJoined = toSimplifiedChinese(rawJoined);
+  const seen = new Set();
+  const matched = [];
+
+  if (Array.isArray(glossary)) {
+    for (let i = 0; i < glossary.length; i++) {
+      const g = glossary[i];
+      if (!g || !g.source || !g.target) continue;
+      const src = String(g.source).trim();
+      const dst = String(g.target).trim();
+      if (!src || !dst) continue;
+      const simp = toSimplifiedChinese(src);
+      if (rawJoined.includes(src) || simpJoined.includes(simp)) {
+        if (!seen.has(simp)) {
+          seen.add(simp);
+          matched.push({ source: src, target: dst });
+        }
+      }
+      if (matched.length >= 40) return matched;
+    }
+  }
+
+  const namesMap =
+    multiLangEngine && multiLangEngine.zh && multiLangEngine.zh._namesOverride instanceof Map
+      ? multiLangEngine.zh._namesOverride
+      : null;
+  if (namesMap && namesMap.size > 0 && simpJoined) {
+    for (const [k, v] of namesMap.entries()) {
+      if (!k || k.length < 2 || !v || seen.has(k)) continue;
+      if (simpJoined.includes(k)) {
+        seen.add(k);
+        matched.push({ source: k, target: v });
+        if (matched.length >= 40) break;
+      }
+    }
+  }
+
+  return matched;
+}
+
+function buildTextBatchAIPrompts(texts, styleProfile, sourceLang, glossary, layer1Drafts, readingMode) {
+  const mode = normalizeReadingMode(readingMode);
+  const isThuanViet = mode === "thuanviet";
 
   const langHint =
     sourceLang === "auto"
       ? "Thứ tự ưu tiên ngôn ngữ: 1) Tiếng Trung (chính) -> 2) Tiếng Nhật (phụ) -> 3) Tiếng Anh (cơ bản)."
-      : `Ưu tiên ngôn ngữ gốc: ${sourceLang.toUpperCase()}.`;
+      : `Ưu tiên ngôn ngữ gốc: ${String(sourceLang || "auto").toUpperCase()}.`;
+
+  const matchedTerms = isThuanViet
+    ? extractMatchedTermsForAI(texts, glossary)
+    : Array.isArray(glossary)
+    ? glossary.slice(0, 40).filter((g) => g && g.source && g.target)
+    : [];
 
   const glossaryBlock =
-    Array.isArray(glossary) && glossary.length > 0
-      ? `\nTừ điển bắt buộc:\n${glossary
-          .slice(0, 40)
-          .filter((g) => g && g.source && g.target)
+    matchedTerms.length > 0
+      ? `\nTừ điển & Tên riêng bắt buộc giữ nguyên (Glossary / Names Override):\n${matchedTerms
           .map((g) => `${g.source} => ${g.target}`)
           .join("\n")}`
       : "";
 
-  const systemInstruction = [
-    "Bạn là LỚP DỊCH THỨ 2 (AI tinh chỉnh) đứng sau LỚP 1 (Engine từ điển offline).",
-    styleHint,
-    langHint,
-    "Đầu vào gồm mảng JSON N đoạn gốc và bản dịch thô từ Lớp 1 (nếu có). Hãy biên tập lại thành tiếng Việt tự nhiên nhất nhưng vẫn giữ đúng tên riêng/từ điển của Lớp 1. Trả về JSON {\"translations\": [...]} có ĐÚNG N phần tử theo đúng thứ tự.",
-    glossaryBlock
-  ]
-    .filter(Boolean)
-    .join("\n");
+  let systemInstruction;
+  let payloadItems;
+  let userPrompt;
 
-  const payloadItems = Array.isArray(layer1Drafts) && layer1Drafts.length === texts.length
-    ? texts.map((src, i) => ({ s: src, l1: layer1Drafts[i] }))
-    : texts;
-  const userPrompt = `Tinh chỉnh đúng ${texts.length} đoạn sau sang tiếng Việt theo đúng thứ tự mảng:\n${JSON.stringify(payloadItems)}`;
+  if (isThuanViet) {
+    // Anti-contamination: DO NOT send Layer 1 Han-Viet drafts (`l1`) as anchors!
+    payloadItems = texts.map((src, i) => ({ id: i, s: src }));
+    systemInstruction = [
+      "Bạn là LỚP DỊCH THỨ 2 (AI dịch Thuần Việt 100%) đọc trực tiếp văn bản gốc để dịch tự nhiên cho người Việt.",
+      "YÊU CẦU BẮT BUỘC (CHẾ ĐỘ THUẦN VIỆT):",
+      "1. Dịch sang tiếng Việt đời thường, tự nhiên, dễ hiểu như cách viết trên Shopee, Facebook, game hoặc báo mạng Việt Nam.",
+      '2. Tuyệt đối hạn chế từ Hán-Việt khó hiểu; chuyển toàn bộ sang từ thuần Việt tự nhiên (ví dụ: "烘被" -> "sấy chăn", "孕婴可用" -> "an toàn cho mẹ & bé", "大号被夹" -> "kẹp chăn cỡ lớn", "声音/thanh âm" -> "giọng nói", "身影/thân ảnh" -> "bóng dáng").',
+      "3. Dựa vào toàn bộ mảng text trong cùng batch để hiểu đúng ngữ cảnh (TMĐT / truyện tranh / game / web), dịch súc tích tự nhiên, không dịch word-by-word.",
+      "4. Giữ nguyên thương hiệu tiếng Anh, mã sản phẩm, con số và các tên riêng trong Glossary / Names Override.",
+      'Đầu vào là mảng JSON N phần tử {id, s} (chỉ gồm chữ gốc). Trả về JSON {"translations": [...]} có ĐÚNG N phần tử theo đúng thứ tự.',
+      langHint,
+      glossaryBlock
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    userPrompt = `Dịch đúng ${texts.length} đoạn gốc sau sang tiếng Việt thuần tự nhiên theo đúng thứ tự mảng:\n${JSON.stringify(payloadItems)}`;
+  } else {
+    const styleHint =
+      styleProfile === "vietphrase"
+        ? "Tiếng Trung dịch mượt kiểu VietPhrase tinh chỉnh (giữ tên riêng Hán-Việt chuẩn, văn phong truyện tự nhiên); Nhật ưu tiên thứ tự phụ tự nhiên; Anh trong sáng, gọn gàng."
+        : "Dịch tự nhiên, trong sáng, sát nghĩa, giữ đúng xưng hô và thuật ngữ kiếm hiệp/tiên hiệp/truyện tranh từ bản Lớp 1.";
+
+    payloadItems =
+      Array.isArray(layer1Drafts) && layer1Drafts.length === texts.length
+        ? texts.map((src, i) => ({ s: src, l1: layer1Drafts[i] }))
+        : texts;
+
+    systemInstruction = [
+      "Bạn là LỚP DỊCH THỨ 2 (AI tinh chỉnh Đọc truyện / VietPhrase) đứng sau LỚP 1 (Engine từ điển offline).",
+      styleHint,
+      langHint,
+      'Đầu vào gồm mảng JSON N đoạn gốc (`s`) và bản dịch thô VietPhrase từ Lớp 1 (`l1`). Hãy biên tập lại thành tiếng Việt mượt mà, giữ đúng xưng hô & thuật ngữ kiếm hiệp/tiên hiệp/truyện của Lớp 1. Trả về JSON {"translations": [...]} có ĐÚNG N phần tử theo đúng thứ tự.',
+      glossaryBlock
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    userPrompt = `Tinh chỉnh đúng ${texts.length} đoạn sau sang tiếng Việt theo đúng thứ tự mảng:\n${JSON.stringify(payloadItems)}`;
+  }
+
+  return { systemInstruction, userPrompt, payloadItems };
+}
+
+async function translateBatchWithAI(texts, styleProfile, sourceLang, glossary, settings, layer1Drafts, readingMode) {
+  const mode = normalizeReadingMode(readingMode, settings);
+  const { systemInstruction, userPrompt } = buildTextBatchAIPrompts(
+    texts,
+    styleProfile,
+    sourceLang,
+    glossary,
+    layer1Drafts,
+    mode
+  );
 
   let parsed;
   if (settings.aiProvider === "openai-compatible") {
@@ -902,10 +1047,14 @@ async function translateBatchWithAI(texts, styleProfile, sourceLang, glossary, s
 // Fix #4: 2-Beat Read-Order + Story Coherence + Chapter Context Memory
 // ============================================================================
 
-function buildMangaPrompts(styleProfile, sourceLang, glossary, includeSfx, chapterContext, tileMeta, layer1Hints) {
+function buildMangaPrompts(styleProfile, sourceLang, glossary, includeSfx, chapterContext, tileMeta, layer1Hints, readingMode, imageSceneMode) {
+  const mode = normalizeReadingMode(readingMode);
+  const isThuanViet = mode === "thuanviet";
+  const isComicMode = imageSceneMode === "comic";
+
   const glossaryBlock =
     Array.isArray(glossary) && glossary.length > 0
-      ? `Từ điển bắt buộc:\n${glossary
+      ? `Từ điển bắt buộc (Glossary):\n${glossary
           .slice(0, 35)
           .filter((g) => g && g.source && g.target)
           .map((g) => `${g.source} => ${g.target}`)
@@ -918,32 +1067,64 @@ function buildMangaPrompts(styleProfile, sourceLang, glossary, includeSfx, chapt
       ? "Thứ tự đọc Manga Nhật: Từ PHẢI sang TRÁI, từ TRÊN xuống DƯỚI."
       : "Thứ tự đọc Manhua/Webtoon: Từ TRÊN xuống DƯỚI, từ TRÁI sang PHẢI theo khung tranh.";
 
-  const sfxRule = includeSfx
-    ? 'Phân loại type: "dialogue" (thoại nhân vật), "narration" (hộp dẫn chuyện/suy nghĩ), "sfx" (tiếng động vẽ tay, chữ rên la kéo dài).'
-    : 'Phân loại type: "dialogue" (thoại nhân vật), "narration" (hộp dẫn chuyện/suy nghĩ), "sfx" (tiếng động vẽ tay như uỳnh/rầm/vút, chữ rên la kéo dài ahhhh, chữ trang trí trên áo/biển hiệu). BỎ QUA HOÀN TOÀN mọi tiếng động/SFX, KHÔNG đưa SFX vào mảng blocks.';
+  const sfxRule = isComicMode
+    ? includeSfx
+      ? [
+          'Phân loại type & boxType CHÍNH XÁC theo từng vùng:',
+          '- Thoại thường trong bóng thoại: type="dialogue", boxType="normal".',
+          '- Thoại hét to / hoảng loạn / bóng thoại gai góc / chữ viết tay ngoáy nhiều nét / kéo dài có "!!", "!?" hoặc Katakana ngắn nằm TRONG bóng thoại trắng (như とめでぇ!!, おおおおおん!!, ヒュッ): type="dialogue", boxType="scream" (TUYỆT ĐỐI KHÔNG xếp vào sfx).',
+          '- Thì thầm / suy nghĩ nhỏ: type="dialogue", boxType="whisper".',
+          '- Hộp dẫn chuyện chữ nhật hoặc chữ nhãn cảnh báo/chú thích minh họa có ý nghĩa trên thẻ tối màu / khung tranh (như 素手厳禁, 超強力, 媚薬粘液): type="narration", boxType="narration" hoặc "banner" (BẮT BUỘC DỊCH, không bỏ qua).',
+          '- Hiệu ứng âm thanh vẽ nghệ thuật tràn TRÊN NỀN TRANH (ngoài bóng thoại): type="sfx", boxType="sfx".',
+          '- Logo, watermark, chữ ký họa sĩ, số trang thuần: BỎ QUA hoặc gắn boxType="skip".'
+        ].join("\n")
+      : [
+          'Phân loại type & boxType CHÍNH XÁC theo từng vùng:',
+          '- Thoại thường trong bóng thoại: type="dialogue", boxType="normal".',
+          '- Thoại hét to / hoảng loạn / bóng thoại gai góc / chữ viết tay ngoáy nhiều nét / có "!!", "!?" hoặc Katakana ngắn nằm TRONG bóng thoại trắng (như とめでぇ!!, おおおおおん!!, ヒュッ nằm TRONG bóng thoại hay chạm mép khung): type="dialogue", boxType="scream" (BẮT BUỘC DỊCH, KHÔNG được bỏ qua hay xếp vào sfx).',
+          '- Thì thầm / suy nghĩ nhỏ: type="dialogue", boxType="whisper".',
+          '- Hộp dẫn chuyện chữ nhật hoặc chữ nhãn cảnh báo/chú thích minh họa có ý nghĩa trên thẻ tối màu / khung tranh (như 素手厳禁, 超強力, 媚薬粘液): type="narration", boxType="narration" hoặc "banner" (BẮT BUỘC DỊCH, không bỏ qua).',
+          '- Hiệu ứng âm thanh vẽ nghệ thuật tràn TRÊN NỀN TRANH (ngoài bóng thoại), chữ trang trí, logo, watermark, chữ ký họa sĩ: BỎ QUA HOÀN TOÀN.'
+        ].join("\n")
+    : includeSfx
+    ? 'Chế độ Thương mại (Taobao/1688): Phân loại boxType: "normal" (thoại/mô tả), "narration" (hộp chữ nhật), "banner" (tiêu đề/nhãn tự do trên ảnh sản phẩm), "skip" (logo/watermark/mã số thuần).'
+    : 'Chế độ Thương mại (Taobao/1688): Phân loại boxType: "normal", "narration", "banner". BỎ QUA HOÀN TOÀN logo thương hiệu, watermark, chữ ký, mã sản phẩm hoặc số thuần không có chữ Hán/Kana.';
 
   const tileHint =
     tileMeta && tileMeta.totalTiles > 1
       ? `Đây là mảnh cắt thứ ${tileMeta.index + 1}/${tileMeta.totalTiles} của một dải webtoon dài. Tọa độ y1,x1,y2,x2 tính theo tỷ lệ 0..1000 của RIÊNG mảnh ảnh này.`
       : "Tọa độ y1,x1,y2,x2 tính theo tỷ lệ 0..1000 của ảnh.";
 
+  // In ThuanViet mode, NEVER pass Layer 1 Han-Viet draft translations as anchors
   const layer1HintBlock =
-    Array.isArray(layer1Hints) && layer1Hints.length > 0
+    !isThuanViet && Array.isArray(layer1Hints) && layer1Hints.length > 0
       ? `Gợi ý OCR + dịch thô từ Lớp 1 (dùng để tham chiếu tên riêng & vùng bóng thoại, nhưng ưu tiên đọc chính xác trực tiếp trên ảnh):\n${layer1Hints
           .slice(0, 20)
           .map((h) => `- [${h.bbox.join(",")}] ${h.sourceText} => ${h.translatedText}`)
           .join("\n")}`
       : "";
 
+  const styleRules = isThuanViet
+    ? [
+        "YÊU CẦU VĂN PHONG THUẦN VIỆT 100%:",
+        "1) Dịch sang tiếng Việt đời thường, tự nhiên, dễ hiểu như cách viết trên Shopee, Facebook, game hoặc báo mạng Việt Nam.",
+        '2) Tuyệt đối hạn chế từ Hán-Việt khó hiểu; chuyển toàn bộ sang từ thuần Việt tự nhiên (ví dụ: "烘被" -> "sấy chăn", "孕婴可用" -> "an toàn cho mẹ & bé", "大号被夹" -> "kẹp chăn cỡ lớn", "声音/thanh âm" -> "giọng nói", "身影/thân ảnh" -> "bóng dáng").',
+        "3) Dựa vào toàn bộ văn bản trong cùng bức ảnh để hiểu đúng ngữ cảnh (TMĐT / truyện tranh / game / web), dịch súc tích vừa khung ảnh, không dịch word-by-word.",
+        "4) Giữ nguyên thương hiệu tiếng Anh, mã sản phẩm, con số và các tên riêng trong Glossary / Names Override. BỎ QUA HOÀN TOÀN các vùng chỉ chứa số, ký tự Latin, đơn vị tiền tệ hoặc dấu câu không có chữ Hán/Kana (như 1000, 3X3, 24, DOU) nếu ngôn ngữ nguồn không phải tiếng Anh."
+      ]
+    : [
+        "QUY TRÌNH 2 NHỊP TRONG 1 LẦN TRẢ LỜI (CHẾ ĐỘ ĐỌC TRUYỆN / VIETPHRASE):",
+        `1) Đọc toàn bộ ảnh, xác định đúng mạch truyện và thứ tự đọc (${readingDir}).`,
+        "2) Dịch mượt kiểu VietPhrase/truyện tranh, giữ đúng tên riêng Hán-Việt chuẩn và thống nhất xưng hô (ta/ngươi, sư huynh/sư muội, anh/em...).",
+        "3) Giữ nguyên các con số, kích thước, thương hiệu và tên tiếng Anh. BỎ QUA HOÀN TOÀN các vùng chỉ chứa số, ký tự Latin hoặc dấu câu không có chữ Hán/Kana nếu ngôn ngữ nguồn không phải tiếng Anh."
+      ];
+
   const systemInstruction = [
-    "Bạn là LỚP DỊCH THỨ 2 (AI tinh chỉnh văn bản trên ảnh) bổ trợ cho Lớp 1 Engine Offline (OCR + dịch mượt sang tiếng Việt).",
-    "QUY TRÌNH 2 NHỊP TRONG 1 LẦN TRẢ LỜI:",
-    `1) Đọc toàn bộ ảnh, xác định đúng ngữ cảnh (sản phẩm thương mại điện tử / game / tranh vẽ / truyện tranh) và thứ tự đọc (${readingDir}).`,
-    "2) Dịch toàn bộ chữ sang tiếng Việt ngắn gọn, tự nhiên chuẩn thương mại/đời thường hoặc thoại truyện thống nhất xưng hô (ta/ngươi, sư huynh/sư muội, anh/em...). Tuyệt đối không để sót nghĩa Hán-Việt thô (ví dụ '大号被夹' -> 'Kẹp chăn cỡ lớn', '孕婴可用' -> 'An toàn cho mẹ & bé').",
-    "3) Giữ nguyên các con số, kích thước, phần trăm, thương hiệu và tên tiếng Anh. BỎ QUA HOÀN TOÀN các vùng chỉ chứa số, ký tự Latin, đơn vị tiền tệ hoặc dấu câu không có chữ Hán/Kana (như 1000, 3X3, 24, DOU) nếu ngôn ngữ nguồn không phải tiếng Anh.",
-    styleProfile === "vietphrase"
-      ? "Văn phong: Tiếng Trung dịch mượt kiểu VietPhrase tinh chỉnh (giữ tên riêng Hán-Việt chuẩn); Nhật dịch tự nhiên đúng sắc thái; Anh gọn gàng."
-      : "Văn phong: Tiếng Việt hiện đại, tự nhiên, súc tích, vừa khít khung chữ trên ảnh.",
+    isThuanViet
+      ? "Bạn là LỚP DỊCH THỨ 2 (AI dịch ảnh Thuần Việt 100%) đọc trực tiếp chữ trên ảnh."
+      : "Bạn là LỚP DỊCH THỨ 2 (AI tinh chỉnh văn bản truyện tranh trên ảnh) bổ trợ cho Lớp 1 VietPhrase.",
+    `Thứ tự đọc: ${readingDir}`,
+    ...styleRules,
     sourceLang === "auto"
       ? "Ưu tiên phát hiện ngôn ngữ theo thứ tự: Tiếng Trung (chính) -> Tiếng Nhật (phụ) -> Tiếng Anh."
       : `Ưu tiên ngôn ngữ gốc: ${sourceLang.toUpperCase()}.`,
@@ -951,7 +1132,10 @@ function buildMangaPrompts(styleProfile, sourceLang, glossary, includeSfx, chapt
     "QUAN TRỌNG VỀ TỌA ĐỘ HỘP (CHỐNG LỆCH BÓNG THOẠI):",
     "- Gom toàn bộ các dòng chữ nằm trong CÙNG 1 bóng thoại hoặc cùng 1 khối tiêu đề thành 1 block duy nhất.",
     "- Trả về tọa độ [y1, x1, y2, x2] (0..1000) bao trọn LÒNG BÓNG THOẠI (vùng nền trống bên trong bóng thoại/hộp dẫn chuyện), KHÔNG bó hẹp sát chữ dọc khiến hộp bị gầy và cao lênh khênh.",
-    '- Gán boxType: "bubble" cho bóng thoại bầu dục/tròn, "narration" cho hộp chữ nhật dẫn chuyện/suy nghĩ, "banner" cho tiêu đề/nhãn tự do.',
+    '- Gán boxType chuẩn: ' +
+      (isComicMode
+        ? '"normal" | "scream" | "whisper" | "narration" | "sfx" | "skip".'
+        : '"normal" | "narration" | "banner" | "skip".'),
     "- Gán order là số thứ tự đọc 1, 2, 3...",
     "- Trả thêm sceneSummary (1 câu tiếng Việt ngắn gọn tóm tắt bối cảnh ảnh) và glossaryHints (tối đa 5 ghi chú tên nhân vật/xưng hô hoặc thuật ngữ mới phát hiện).",
     tileHint,
@@ -978,9 +1162,31 @@ const IMAGE_BOX_REFINE_SCHEMA = {
         type: "OBJECT",
         properties: {
           id: { type: "STRING" },
-          t: { type: "STRING" }
+          t: { type: "STRING" },
+          boxType: { type: "STRING" }
         },
         required: ["id", "t"]
+      }
+    }
+  },
+  required: ["items"]
+};
+
+const CROP_VISION_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    items: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          id: { type: "STRING" },
+          boxType: { type: "STRING" },
+          l: { type: "STRING" },
+          s: { type: "STRING" },
+          t: { type: "STRING" }
+        },
+        required: ["id", "boxType", "s", "t"]
       }
     }
   },
@@ -992,12 +1198,20 @@ function buildImageLayer2RefinePrompts(blocks, options) {
   const sourceLang = opts.sourceLang || "auto";
   const glossary = opts.glossary;
   const chapterContext = opts.chapterContext;
+  const readingMode = normalizeReadingMode(opts.readingMode, opts.settings);
+  const imageSceneMode = opts.imageSceneMode === "comic" ? "comic" : "ecommerce";
+  const isThuanViet = readingMode === "thuanviet";
+
+  const sourceTexts = blocks.map((b) => String((b && b.sourceText) || ""));
+  const matchedTerms = isThuanViet
+    ? extractMatchedTermsForAI(sourceTexts, glossary)
+    : Array.isArray(glossary)
+    ? glossary.slice(0, 40).filter((g) => g && g.source && g.target)
+    : [];
 
   const glossaryBlock =
-    Array.isArray(glossary) && glossary.length > 0
-      ? `Từ điển bắt buộc:\n${glossary
-          .slice(0, 40)
-          .filter((g) => g && g.source && g.target)
+    matchedTerms.length > 0
+      ? `Từ điển & Tên riêng bắt buộc (Glossary / Names Override):\n${matchedTerms
           .map((g) => `${g.source} => ${g.target}`)
           .join("\n")}`
       : "";
@@ -1008,33 +1222,85 @@ function buildImageLayer2RefinePrompts(blocks, options) {
       ? "Ưu tiên ngôn ngữ gốc: Tiếng Trung (chính) -> Tiếng Nhật (phụ) -> Tiếng Anh."
       : `Ưu tiên ngôn ngữ gốc: ${String(sourceLang).toUpperCase()}.`;
 
-  const boxesPayload = blocks.map((b, idx) => ({
+  let boxesPayload;
+  let systemInstruction;
+  let userPrompt;
+
+  // Always pass BOTH original text (`s`) from Layer 1 OCR cache AND current engine draft (`l1`)
+  // so Layer 2 AI inspects both together and overlays refined text strictly onto Layer 1 boxes.
+  boxesPayload = blocks.map((b, idx) => ({
     id: b.id || `box-${idx + 1}`,
-    type: b.boxType || b.blockType || "banner",
+    order: Number.isFinite(Number(b.order)) ? Number(b.order) : idx + 1,
+    boxType: b.boxType || "normal",
     s: b.sourceText,
     l1: b.translatedText
   }));
 
-  const systemInstruction = [
-    "Bạn là LỚP DỊCH THỨ 2 (AI biên tập & làm mượt văn bản ngắn trên ảnh).",
-    "Đầu vào là MẢNG JSON chứa toàn bộ các box chữ trích xuất từ CÙNG MỘT BỨC ẢNH (mỗi phần tử gồm `id`, `type`, `s`: chữ gốc, `l1`: bản dịch thô từ Lớp 1).",
-    "YÊU CẦU BẮT BUỘC:",
-    "1. Dựa vào toàn bộ các dòng chữ trong cùng bức ảnh để hiểu đúng ngữ cảnh (sản phẩm thương mại điện tử / game / tranh vẽ / truyện tranh), dịch lại ngắn gọn, tự nhiên chuẩn tiếng Việt thương mại/đời thường.",
-    "2. Tuyệt đối không để sót nghĩa Hán-Việt thô hay dịch ghép chữ cứng nhắc (ví dụ: '大号被夹' phải dịch là 'Kẹp chăn cỡ lớn' chứ không phải 'quý danh bị kẹp'; '孕婴可用' phải dịch là 'An toàn cho mẹ & bé' chứ không phải 'chửa anh có thể dùng'; '满10元'/'立减10元' phải dịch sát nghĩa thương mại như 'Từ 10 tệ'/'Giảm 10 tệ' chứ không dịch máy kiểu 'nhất thiết 10 nguyên'; tuyệt đối tránh từ convert thô như 'đại hiệu', 'khả dụng', 'dựng anh').",
-    "3. Nếu là trang truyện tranh/manga, giữ thống nhất xưng hô (ta/ngươi, anh/em, sư huynh/sư muội) xuyên suốt bức ảnh và mạch truyện.",
-    "4. Giữ nguyên các con số, kích thước, phần trăm, thương hiệu, mã sản phẩm và tên tiếng Anh.",
-    "5. Viết thật ngắn gọn, súc tích để hiển thị vừa khít khung chữ trên ảnh.",
-    '6. Trả về đúng cấu trúc mảng JSON theo từng ID box: {"sceneSummary":"...","items":[{"id":"...","t":"..."}]}. Giữ nguyên chính xác mọi `id` đầu vào, không bỏ sót phần tử nào.',
-    langHint,
-    glossaryBlock,
-    contextBlock
-  ]
-    .filter(Boolean)
-    .join("\n");
+  const boxTypeRule =
+    imageSceneMode === "comic"
+      ? 'Mỗi item trả về `boxType` thuộc: "normal" (thoại thường), "scream" (hét to/hoảng loạn/câu có !!, !?), "whisper" (thì thầm/suy nghĩ nhỏ), "narration" (hộp dẫn chuyện), "sfx" (hiệu ứng âm thanh tràn nền tranh), hoặc "skip" (logo/watermark/chữ ký/số thuần).'
+      : 'Mỗi item trả về `boxType` thuộc: "normal", "narration", "banner" (nhãn/tiêu đề trên ảnh sản phẩm), hoặc "skip" (logo/watermark/số thuần).';
 
-  const userPrompt = `Dựa vào toàn bộ ${boxesPayload.length} box chữ trong cùng bức ảnh dưới đây để hiểu đúng ngữ cảnh và dịch mượt sang tiếng Việt theo đúng từng ID box:\n${JSON.stringify(boxesPayload)}`;
+  if (isThuanViet) {
+    systemInstruction = [
+      "Bạn là LỚP DỊCH THỨ 2 (AI biên tập Thuần Việt 100%) đứng sau LỚP 1 (OCR + Engine từ điển offline).",
+      "Đầu vào là MẢNG JSON chứa toàn bộ các box chữ trích xuất từ CÙNG MỘT BỨC ẢNH theo đúng thứ tự đọc (mỗi phần tử gồm `id`, `order`, `boxType`, `s`: chữ gốc, `l1`: bản dịch từ engine offline).",
+      "YÊU CẦU BẮT BUỘC (CHẾ ĐỘ THUẦN VIỆT):",
+      "1. Soi trực tiếp chữ gốc (`s`) kết hợp đối chiếu bản dịch hiện tại (`l1`) để giữ chuẩn ngữ cảnh, tên riêng và thuật ngữ từ điển, rồi viết lại thành bản dịch hoàn chỉnh tự nhiên. Nếu `s` là tiếng Nhật (có Hiragana/Katakana), dịch trực tiếp Nhật->Việt.",
+      '2. Loại bỏ hoàn toàn từ Hán-Việt khó hiểu hoặc ghép chữ máy móc còn sót trong `l1`, chuyển sang tiếng Việt đời thường dễ hiểu (ví dụ: "烘被" -> "sấy chăn", "孕婴可用" -> "an toàn cho mẹ & bé", "大号被夹" -> "kẹp chăn cỡ lớn", "声音/thanh âm" -> "giọng nói", "身影/thân ảnh" -> "bóng dáng").',
+      "3. Dựa vào toàn bộ các box trong cùng bức ảnh để hiểu đúng mạch ngữ cảnh, dịch súc tích vừa khít đúng khung chữ của Lớp 1. TUYỆT ĐỐI không dùng markdown (**, *, - ) hay ký tự xuống dòng \\n thừa.",
+      "4. Giữ nguyên thương hiệu tiếng Anh, mã sản phẩm, con số và các tên riêng trong Glossary / Names Override.",
+      `5. ${boxTypeRule}`,
+      '6. Trả về đúng cấu trúc mảng JSON theo từng ID box: {"sceneSummary":"...","items":[{"id":"...","t":"...","boxType":"..."}]}. TUYỆT ĐỐI giữ nguyên chính xác mọi `id` và thứ tự ban đầu, không gộp/tách/bỏ sót box.',
+      langHint,
+      glossaryBlock,
+      contextBlock
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    userPrompt = `Dựa vào toàn bộ ${boxesPayload.length} box chữ gốc (s) và bản dịch thô (l1) trong cùng bức ảnh dưới đây để hiệu đính và gán \`boxType\` theo ĐÚNG từng ID box:\n${JSON.stringify(boxesPayload)}`;
+  } else {
+    systemInstruction = [
+      "Bạn là LỚP DỊCH THỨ 2 (AI biên tập & làm mượt truyện tranh / VietPhrase) đứng sau LỚP 1 (OCR + Engine offline).",
+      "Đầu vào là MẢNG JSON chứa toàn bộ các box chữ trích xuất từ CÙNG MỘT BỨC ẢNH theo đúng thứ tự đọc (mỗi phần tử gồm `id`, `order`, `boxType`, `s`: chữ gốc, `l1`: bản dịch hiện tại).",
+      "YÊU CẦU BẮT BUỘC (CHẾ ĐỘ ĐỌC TRUYỆN / VIETPHRASE):",
+      "1. Soi trực tiếp chữ gốc (`s`) kết hợp đối chiếu bản dịch (`l1`) và ngữ cảnh toàn bộ bức ảnh để biên tập thành lời thoại mượt mà. Nếu `s` là tiếng Nhật (có Hiragana/Katakana), dịch Nhật->Việt tự nhiên.",
+      "2. Giữ đúng xưng hô (ta/ngươi, sư huynh/sư muội, tiền bối/vãn bối, anh/em...) và các thuật ngữ VietPhrase/tên riêng chuẩn từ `l1` và Glossary.",
+      "3. Giữ nguyên các con số, kích thước, phần trăm, thương hiệu và tên tiếng Anh.",
+      "4. Viết thật ngắn gọn, súc tích để hiển thị vừa khít đúng bóng thoại Lớp 1 trên ảnh. TUYỆT ĐỐI không dùng markdown (**, *, - ) hay ký tự xuống dòng \\n thừa.",
+      `5. ${boxTypeRule}`,
+      '6. Trả về đúng cấu trúc mảng JSON theo từng ID box: {"sceneSummary":"...","items":[{"id":"...","t":"...","boxType":"..."}]}. TUYỆT ĐỐI giữ nguyên chính xác mọi `id` và thứ tự ban đầu, không gộp/tách/bỏ sót box.',
+      langHint,
+      glossaryBlock,
+      contextBlock
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    userPrompt = `Dựa vào toàn bộ ${boxesPayload.length} box chữ gốc (s) và bản dịch thô (l1) trong cùng bức ảnh dưới đây để hiệu đính và gán \`boxType\` theo ĐÚNG từng ID box:\n${JSON.stringify(boxesPayload)}`;
+  }
 
   return { systemInstruction, userPrompt, boxesPayload };
+}
+
+function sanitizeLayer2BoxText(raw) {
+  let s = String(raw == null ? "" : raw).trim();
+  if (!s) return "";
+  s = s
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/^\s*[-*•]\s+/, "").trim())
+    .filter(Boolean)
+    .join(" ");
+  s = s
+    .replace(/\*\*(.*?)\*\*/g, "$1")
+    .replace(/__(.*?)__/g, "$1")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/(^|\s)\*([^*\n]+)\*(?=\s|$|[.,!?;:])/g, "$1$2")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return s;
 }
 
 async function refineImageBoxesWithLayer2AI(blocks, options) {
@@ -1078,29 +1344,49 @@ async function refineImageBoxesWithLayer2AI(blocks, options) {
     throw new Error("AI Lớp 2 không trả về danh sách bản dịch hợp lệ.");
   }
 
+  const imageSceneMode = options && options.imageSceneMode === "comic" ? "comic" : "ecommerce";
   const refinedById = new Map();
   for (let i = 0; i < rawItems.length; i++) {
     const item = rawItems[i];
-    if (typeof item === "string") {
-      if (i < boxesPayload.length && item.trim()) {
-        refinedById.set(String(boxesPayload[i].id), item.trim());
-      }
-      continue;
-    }
     if (!item || typeof item !== "object") continue;
-    const itemId = item.id != null ? String(item.id) : i < boxesPayload.length ? String(boxesPayload[i].id) : "";
-    const textVal = String(item.t != null ? item.t : item.translatedText != null ? item.translatedText : item.text || "").trim();
-    if (itemId && textVal) {
-      refinedById.set(itemId, textVal);
+    const itemId = item.id != null ? String(item.id).trim() : "";
+    const textVal = sanitizeLayer2BoxText(
+      item.t != null ? item.t : item.translatedText != null ? item.translatedText : item.text || ""
+    );
+    const rawBoxType = item.boxType != null ? String(item.boxType).trim() : "";
+    if (itemId && (textVal || rawBoxType)) {
+      refinedById.set(itemId, { text: textVal, rawBoxType });
     }
   }
 
+  // Strictly lock Layer 1 layout/order: ONLY update text and boxType matching 1-1 by ID.
+  // Any box whose ID is missing from AI output keeps its Layer 1 text & bbox intact.
   const refinedBlocks = blocks.map((b, idx) => {
     const bid = String(b.id || `box-${idx + 1}`);
-    const nextText = refinedById.get(bid);
-    if (!nextText) return b;
+    const matched = refinedById.get(bid);
+    if (!matched) {
+      return Object.assign({}, b);
+    }
+    const nextBoxType = matched.rawBoxType
+      ? MangaUtils.normalizeComicBoxType(matched.rawBoxType, b.blockType, imageSceneMode, {
+          sourceText: b.sourceText,
+          translatedText: matched.text || b.translatedText,
+          inBubble: Boolean(b.inBubble)
+        })
+      : b.boxType || "normal";
+    const nextBlockType =
+      nextBoxType === "sfx"
+        ? "sfx"
+        : nextBoxType === "narration"
+        ? "narration"
+        : nextBoxType === "skip"
+        ? "skip"
+        : "dialogue";
+
     return Object.assign({}, b, {
-      translatedText: nextText,
+      translatedText: matched.text || b.translatedText,
+      boxType: nextBoxType,
+      blockType: nextBlockType,
       layer: 2
     });
   });
@@ -1147,7 +1433,7 @@ const MANGA_RESPONSE_SCHEMA = {
   required: ["blocks"]
 };
 
-async function callVisionProviderForTile(cleanedBase64, mimeType, prompts, settings) {
+async function callVisionProviderForTile(cleanedBase64, mimeType, prompts, settings, schemaOverride) {
   if (settings.aiProvider === "openai-compatible") {
     return callOpenAICompatibleJson(settings, prompts.systemInstruction, [
       { type: "text", text: prompts.userPrompt },
@@ -1173,18 +1459,247 @@ async function callVisionProviderForTile(cleanedBase64, mimeType, prompts, setti
       ],
       generationConfig: {
         responseMimeType: "application/json",
-        responseSchema: MANGA_RESPONSE_SCHEMA
+        responseSchema: schemaOverride || MANGA_RESPONSE_SCHEMA
       }
     },
     settings.aiQuality
   );
 }
 
-async function runOfflineOcrOnTile(tileBase64, tileMime, tileRgba, tileW, tileH, sourceLang, glossary) {
+function buildCropCollagePrompts(regionsMeta, styleProfile, sourceLang, glossary, chapterContext, readingMode) {
+  const mode = normalizeReadingMode(readingMode);
+  const isThuanViet = mode === "thuanviet";
+  const glossaryBlock =
+    Array.isArray(glossary) && glossary.length > 0
+      ? `Từ điển (Glossary):\n${glossary
+          .slice(0, 25)
+          .filter((g) => g && g.source && g.target)
+          .map((g) => `${g.source} => ${g.target}`)
+          .join("\n")}`
+      : "";
+  const contextBlock = MangaUtils.formatChapterContextPrompt(chapterContext);
+
+  const systemInstruction = [
+    "Bạn là AI đọc & dịch chữ viết tay nguệch ngoạc / chữ dọc trong các ô bóng thoại truyện tranh được đánh số ID rõ ràng trên ảnh ghép (collage).",
+    "Mỗi ô trên ảnh có nhãn tiêu đề `[ID: 1]`, `[ID: 2]`, ... ở phía trên. Hãy đọc CHÍNH XÁC chữ gốc (Hiragana, Katakana, Kanji, Hanzi) bên trong từng ô, kể cả chữ viết tay ngoáy nhiều nét chồng lên nhau (như とめでぇ!!).",
+    isThuanViet
+      ? "Dịch sang tiếng Việt thuần tự nhiên, súc tích đúng sắc thái truyện tranh (bỏ hoàn toàn từ Hán-Việt sượng)."
+      : "Dịch mượt kiểu truyện tranh/VietPhrase tự nhiên theo ngữ cảnh.",
+    sourceLang === "auto"
+      ? "Tự nhận diện Nhật (Kana/Kanji) hoặc Trung (Hanzi). Nếu có Kana (Hiragana/Katakana) thì dịch Nhật->Việt, tuyệt đối không ghép âm Hán-Việt kiểu tiếng Trung."
+      : `Ngôn ngữ ưu tiên: ${String(sourceLang).toUpperCase()}.`,
+    'Phân loại `boxType` cho từng ô: "normal" (thoại thường), "scream" (hét to/hoảng loạn/ngoáy tay/có !!, !? như とめでぇ!!), "whisper" (thì thầm/nhỏ), "narration" (dẫn chuyện), "sfx" (tiếng động vẽ tay), "skip" (ô không có chữ/logo).',
+    'Trả về JSON: {"items":[{"id":"1","boxType":"scream","l":"JA","s":"とめでぇ!!","t":"Dừng lại điii!!"}]}. Mỗi id khớp đúng số ID của ô.',
+    glossaryBlock,
+    contextBlock
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const idsList = regionsMeta.map((r) => `ID=${r.cid}${r.ocrText ? ` (OCR mờ: "${r.ocrText}")` : ""}`).join(", ");
+  const userPrompt = `Đọc và dịch ${regionsMeta.length} ô đã đánh số (${idsList}). Trả về JSON đúng từng id.`;
+  return { systemInstruction, userPrompt };
+}
+
+async function cropRegionsAndRecognizeWithVision(bitmap, tile, regions, options) {
+  if (!bitmap || !Array.isArray(regions) || regions.length === 0 || typeof OffscreenCanvas === "undefined") {
+    return [];
+  }
+  const {
+    styleProfile,
+    sourceLang,
+    glossary,
+    chapterContext,
+    readingMode,
+    settings,
+    fullHeight
+  } = options || {};
+
+  const sorted = regions
+    .filter((r) => r && Array.isArray(r.bbox) && r.bbox.length >= 4)
+    .slice()
+    .sort((a, b) => {
+      const areaA = Math.max(0, a.bbox[2] - a.bbox[0]) * Math.max(0, a.bbox[3] - a.bbox[1]);
+      const areaB = Math.max(0, b.bbox[2] - b.bbox[0]) * Math.max(0, b.bbox[3] - b.bbox[1]);
+      return areaB - areaA;
+    });
+  const capped = sorted.slice(0, 10);
+  const preparedCrops = [];
+
+  for (let i = 0; i < capped.length; i++) {
+    const reg = capped[i];
+    if (!reg || !Array.isArray(reg.bbox) || reg.bbox.length < 4) continue;
+    const [ty1, tx1, ty2, tx2] = reg.bbox;
+    const padY = (ty2 - ty1) * 0.06;
+    const padX = (tx2 - tx1) * 0.06;
+    const ny1 = Math.max(0, ty1 - padY);
+    const nx1 = Math.max(0, tx1 - padX);
+    const ny2 = Math.min(1000, ty2 + padY);
+    const nx2 = Math.min(1000, tx2 + padX);
+
+    const sx = Math.max(0, Math.floor(tile.x + (nx1 / 1000) * tile.width));
+    const sy = Math.max(0, Math.floor(tile.y + (ny1 / 1000) * tile.height));
+    const ex = Math.min(bitmap.width, Math.ceil(tile.x + (nx2 / 1000) * tile.width));
+    const ey = Math.min(bitmap.height, Math.ceil(tile.y + (ny2 / 1000) * tile.height));
+    const sw = Math.max(8, ex - sx);
+    const sh = Math.max(8, ey - sy);
+
+    const targetScale = sw < 220 ? Math.min(2.5, 220 / sw) : sw > 460 ? 460 / sw : 1;
+    const dw = Math.max(48, Math.round(sw * targetScale));
+    const dh = Math.max(48, Math.round(sh * targetScale));
+
+    preparedCrops.push({
+      cid: String(i + 1),
+      region: reg,
+      sx,
+      sy,
+      sw,
+      sh,
+      dw,
+      dh
+    });
+  }
+
+  if (preparedCrops.length === 0) return [];
+
+  const headerH = 24;
+  const cellPad = 10;
+  const cols = preparedCrops.length === 1 ? 1 : 2;
+  const colW = Math.max(240, Math.min(520, Math.max(...preparedCrops.map((c) => c.dw)) + cellPad * 2));
+  const rowHeights = [];
+  for (let r = 0; r < preparedCrops.length; r += cols) {
+    const slice = preparedCrops.slice(r, r + cols);
+    rowHeights.push(Math.max(...slice.map((c) => c.dh)) + headerH + cellPad * 2);
+  }
+  const canvasW = cols * colW + cellPad * (cols + 1);
+  const canvasH = rowHeights.reduce((a, b) => a + b, 0) + cellPad * (rowHeights.length + 1);
+
+  const collage = new OffscreenCanvas(canvasW, canvasH);
+  const ctx = collage.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvasW, canvasH);
+
+  let curY = cellPad;
+  for (let r = 0; r < preparedCrops.length; r += cols) {
+    const rowIdx = Math.floor(r / cols);
+    const rowH = rowHeights[rowIdx];
+    for (let c = 0; c < cols && r + c < preparedCrops.length; c++) {
+      const item = preparedCrops[r + c];
+      const cellX = cellPad + c * (colW + cellPad);
+      const cellY = curY;
+
+      ctx.strokeStyle = "#0f172a";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(cellX, cellY, colW, rowH);
+
+      ctx.fillStyle = "#0f172a";
+      ctx.fillRect(cellX, cellY, colW, headerH);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 14px sans-serif";
+      ctx.fillText(`[ID: ${item.cid}]`, cellX + 8, cellY + 17);
+
+      const drawX = cellX + Math.round((colW - item.dw) / 2);
+      const drawY = cellY + headerH + Math.round((rowH - headerH - item.dh) / 2);
+      ctx.drawImage(bitmap, item.sx, item.sy, item.sw, item.sh, drawX, drawY, item.dw, item.dh);
+    }
+    curY += rowH + cellPad;
+  }
+
+  const blob = await collage.convertToBlob({ type: "image/jpeg", quality: 0.92 });
+  const collageBase64 = await blobToBase64(blob);
+  const prompts = buildCropCollagePrompts(
+    preparedCrops.map((c) => ({ cid: c.cid, ocrText: c.region.ocrText || "" })),
+    styleProfile,
+    sourceLang,
+    glossary,
+    chapterContext,
+    readingMode
+  );
+
+  vlTrace("IMG:5-LAYER2-CROP-COLLAGE:START", {
+    tile: tile.index + 1,
+    regions: preparedCrops.length,
+    collageSize: `${canvasW}x${canvasH}`
+  });
+
+  const { data: parsed, model } = await callVisionProviderForTile(
+    collageBase64,
+    "image/jpeg",
+    prompts,
+    settings,
+    CROP_VISION_SCHEMA
+  );
+
+  const items = Array.isArray(parsed && parsed.items) ? parsed.items : [];
+  const cropByCid = new Map(preparedCrops.map((c) => [c.cid, c]));
+  const outBlocks = [];
+
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it || typeof it !== "object") continue;
+    const rawId = String(it.id != null ? it.id : "").replace(/[^0-9]/g, "");
+    const match = cropByCid.get(rawId) || cropByCid.get(String(it.id || "").trim());
+    if (!match) continue;
+
+    const sourceText = String(it.s || "").trim();
+    const translatedText = sanitizeLayer2BoxText(it.t || "");
+    if (!sourceText || !translatedText) continue;
+    if (!MangaUtils.shouldTranslateOcrText(sourceText, sourceLang)) continue;
+
+    const normBoxType = MangaUtils.normalizeComicBoxType(it.boxType, "dialogue", "comic", {
+      sourceText,
+      translatedText,
+      inBubble: !match.region.isDark && Boolean(match.region.ocrText === "")
+    });
+    if (normBoxType === "skip") continue;
+
+    const remapped = MangaUtils.remapTileBboxToFull(match.region.bbox, tile, fullHeight);
+    outBlocks.push({
+      id: `l2c-${Date.now()}-${tile.index}-${match.cid}`,
+      order: tile.index * 100 + Number(match.cid),
+      blockType: normBoxType === "sfx" ? "sfx" : normBoxType === "narration" ? "narration" : "dialogue",
+      boxType: normBoxType,
+      sourceText,
+      translatedText,
+      detectedLang: String(it.l || (/[\u3040-\u30FF]/.test(sourceText) ? "JA" : "AUTO")).toUpperCase().slice(0, 6),
+      bbox: remapped.bbox,
+      edgeMarginScore: remapped.edgeMarginScore,
+      lineCount: Math.max(1, Math.round(sourceText.length / 6)),
+      lockedRegion: true,
+      layer: 2,
+      fromCache: false,
+      _model: model
+    });
+  }
+
+  vlTrace("IMG:5-LAYER2-CROP-COLLAGE:OK", {
+    tile: tile.index + 1,
+    requested: preparedCrops.length,
+    rescued: outBlocks.length,
+    model
+  });
+
+  return outBlocks;
+}
+
+async function runOfflineOcrOnTile(
+  tileBase64,
+  tileMime,
+  tileRgba,
+  tileW,
+  tileH,
+  sourceLang,
+  glossary,
+  readingMode,
+  imageSceneMode,
+  useLayer2AI
+) {
   let ocrLines = [];
+  let lowConfRegionsFromWasm = [];
   let ocrEngine = "none";
   const ocrErrors = [];
   let missingZhPack = false;
+  const isComicWithVision = imageSceneMode === "comic" && Boolean(useLayer2AI);
 
   vlTrace("IMG:2-OCR:START", { tileW, tileH, mime: tileMime, sourceLang, base64Len: tileBase64 ? tileBase64.length : 0 });
 
@@ -1195,15 +1710,41 @@ async function runOfflineOcrOnTile(tileBase64, tileMime, tileRgba, tileW, tileH,
       : [];
 
   // 1) Browser built-in Shape Detection API (TextDetector via offscreen)
-  const brOcr = await sendToOffscreen({
-    type: "vl:offscreen-ocr",
-    imageBase64: tileBase64,
-    mimeType: tileMime
-  });
+  // Note: Skip TextDetector on comic/manga pages unless explicit English, because on Windows
+  // without vertical CJK support it hallucinates short Latin tokens like "YeS." on vertical Japanese bubbles.
+  const allowBrowserTextDetector = imageSceneMode !== "comic" || sourceLang === "en";
+  const brOcr = allowBrowserTextDetector
+    ? await sendToOffscreen({
+        type: "vl:offscreen-ocr",
+        imageBase64: tileBase64,
+        mimeType: tileMime
+      })
+    : { ok: false, skipped: true };
   if (brOcr && brOcr.ok && Array.isArray(brOcr.lines) && brOcr.lines.length > 0) {
-    ocrLines = brOcr.lines;
-    ocrEngine = "browser-text-detector";
-    vlTrace("IMG:2-OCR:TEXTDETECTOR", { lines: ocrLines.length, sample: ocrLines.slice(0, 3).map((l) => l.text) });
+    const cleanTdLines = [];
+    for (let i = 0; i < brOcr.lines.length; i++) {
+      const ln = brOcr.lines[i];
+      if (!ln || !ln.text) continue;
+      if (MangaUtils.isRepetitiveOcrGarbage(ln.text, "")) {
+        if (Array.isArray(ln.bbox)) {
+          lowConfRegionsFromWasm.push({
+            bbox: ln.bbox.slice(),
+            isDark: false,
+            confidence: 0,
+            ocrText: String(ln.text || "").trim()
+          });
+        }
+        continue;
+      }
+      cleanTdLines.push(ln);
+    }
+    if (cleanTdLines.length > 0) {
+      ocrLines = cleanTdLines;
+      ocrEngine = "browser-text-detector";
+      vlTrace("IMG:2-OCR:TEXTDETECTOR", { lines: ocrLines.length, sample: ocrLines.slice(0, 3).map((l) => l.text) });
+    } else {
+      ocrErrors.push("TextDetector: chỉ trả về chuỗi lặp nhiễu");
+    }
   } else {
     ocrErrors.push(`TextDetector: ${(brOcr && brOcr.error) || "không trả về dòng chữ"}`);
   }
@@ -1267,9 +1808,14 @@ async function runOfflineOcrOnTile(tileBase64, tileMime, tileRgba, tileW, tileH,
       if (inVert) horizInVert++;
     }
     if (
-      (vertBubbles.length >= 2 &&
-        (ocrEngine.startsWith("win-ocr:ja") || kanaLines >= 2 || horizInVert >= 2)) ||
-      (kanaLines >= 2 && totalHorizLines >= 3 && totalHorizLines >= ocrLines.length * 0.6)
+      (vertBubbles.length >= 1 &&
+        (ocrEngine.startsWith("win-ocr:ja") ||
+          horizInVert >= 1 ||
+          (kanaLines >= 1 && totalHorizLines >= 1))) ||
+      (kanaLines >= 2 && totalHorizLines >= 2 && totalHorizLines >= ocrLines.length * 0.5) ||
+      (ocrEngine === "browser-text-detector" &&
+        imageSceneMode === "comic" &&
+        (horizInVert >= 1 || lowConfRegionsFromWasm.length > 0 || (vertBubbles.length >= 1 && kanaLines === 0)))
     ) {
       forceWasmVerticalRetry = true;
     }
@@ -1290,7 +1836,8 @@ async function runOfflineOcrOnTile(tileBase64, tileMime, tileRgba, tileW, tileH,
         imageBase64: tileBase64,
         mimeType: tileMime,
         sourceLang: wasmLang,
-        bubbles: detectedBubbles
+        bubbles: detectedBubbles,
+        imageSceneMode
       },
       35000
     );
@@ -1299,6 +1846,9 @@ async function runOfflineOcrOnTile(tileBase64, tileMime, tileRgba, tileW, tileH,
         ocrEngine = wasmRes.engine || "browser-wasm-ocr";
         if (Array.isArray(wasmRes.lines)) {
           ocrLines = wasmRes.lines;
+        }
+        if (Array.isArray(wasmRes.lowConfRegions)) {
+          lowConfRegionsFromWasm = wasmRes.lowConfRegions;
         }
       }
       vlTrace("IMG:2-OCR:WASM", {
@@ -1314,27 +1864,128 @@ async function runOfflineOcrOnTile(tileBase64, tileMime, tileRgba, tileW, tileH,
     }
   }
 
-  if (ocrLines.length === 0) {
-    return { ok: ocrEngine !== "none", ocrEngine, blocks: [], ocrErrors, missingZhPack };
-  }
-
+  const rawOcrLines = ocrLines.slice();
   ocrLines = MangaUtils.filterOcrLines(ocrLines, {
     minConfidence: MangaUtils.MIN_OCR_CONFIDENCE,
     sourceLang: sourceLang || "auto"
   });
-  if (ocrLines.length === 0) {
-    return { ok: ocrEngine !== "none", ocrEngine, blocks: [], ocrErrors, missingZhPack };
-  }
 
-  const clustered = MangaUtils.clusterOcrLinesToBubbles(ocrLines, detectedBubbles, sourceLang);
+  const clustered =
+    ocrLines.length > 0
+      ? MangaUtils.clusterOcrLinesToBubbles(ocrLines, detectedBubbles, sourceLang)
+      : [];
+
+  // Constraint #1: Only in `comic` mode with Layer 2 AI, collect missed/low-conf bubbles
+  // AND verify interior ink/edge density so blank white areas NEVER trigger Vision API.
+  const collectVisionFallbackRegions = (acceptedBlocks) => {
+    if (!isComicWithVision || !tileRgba || !tileW || !tileH) return [];
+    const candidates = [];
+
+    // 1) Low-confidence regions surfaced by WASM OCR or raw OCR (< 0.6)
+    for (let i = 0; i < lowConfRegionsFromWasm.length; i++) {
+      const lr = lowConfRegionsFromWasm[i];
+      if (lr && Array.isArray(lr.bbox)) {
+        candidates.push({
+          bbox: lr.bbox,
+          isDark: Boolean(lr.isDark),
+          ocrText: lr.ocrText || "",
+          confidence: Number(lr.confidence) || 0
+        });
+      }
+    }
+    for (let i = 0; i < rawOcrLines.length; i++) {
+      const rl = rawOcrLines[i];
+      const conf = Number.isFinite(rl.rawConf)
+        ? rl.rawConf / 100
+        : MangaUtils.normalizeOcrConfidence(rl);
+      if (conf !== null && conf < 0.6 && Array.isArray(rl.bbox)) {
+        candidates.push({
+          bbox: rl.bbox,
+          isDark: false,
+          ocrText: String(rl.text || "").trim(),
+          confidence: conf
+        });
+      }
+    }
+
+    // 2) Detected speech bubbles that produced ZERO accepted blocks
+    for (let i = 0; i < detectedBubbles.length; i++) {
+      const db = detectedBubbles[i];
+      if (!db || !Array.isArray(db.bbox)) continue;
+      let covered = false;
+      for (let j = 0; j < acceptedBlocks.length; j++) {
+        const ab = acceptedBlocks[j];
+        if (!ab || !Array.isArray(ab.bbox)) continue;
+        const ov = MangaUtils.computeBoxOverlapMetrics(db.bbox, ab.bbox);
+        if (ov.iou > 0.14 || ov.containment >= 0.35) {
+          covered = true;
+          break;
+        }
+      }
+      if (!covered) {
+        candidates.push({
+          bbox: db.bbox,
+          isDark: Boolean(db.isDark),
+          ocrText: "",
+          confidence: 0
+        });
+      }
+    }
+
+    const filtered = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const cand = candidates[i];
+      // Skip if overlaps an accepted high-confidence block
+      let overlapsAccepted = false;
+      for (let j = 0; j < acceptedBlocks.length; j++) {
+        const ov = MangaUtils.computeBoxOverlapMetrics(cand.bbox, acceptedBlocks[j].bbox);
+        if (ov.iou > 0.25 || ov.containment >= 0.5) {
+          overlapsAccepted = true;
+          break;
+        }
+      }
+      if (overlapsAccepted) continue;
+
+      // Deduplicate against already chosen fallback regions
+      let dup = false;
+      for (let k = 0; k < filtered.length; k++) {
+        const ov = MangaUtils.computeBoxOverlapMetrics(cand.bbox, filtered[k].bbox);
+        if (ov.iou > 0.4 || ov.containment >= 0.65) {
+          dup = true;
+          break;
+        }
+      }
+      if (dup) continue;
+
+      // Mandatory ink/edge density check inside the bubble interior
+      const ink = MangaUtils.measureBubbleInkDensity(tileRgba, tileW, tileH, cand.bbox, cand.isDark);
+      if (!ink.hasTextLikeInk) continue;
+      filtered.push(cand);
+    }
+
+    return filtered;
+  };
+
   if (clustered.length === 0) {
-    return { ok: true, ocrEngine, blocks: [], ocrErrors, missingZhPack };
+    const visionFallbackRegions = collectVisionFallbackRegions([]);
+    return {
+      ok: ocrEngine !== "none",
+      ocrEngine,
+      blocks: [],
+      visionFallbackRegions,
+      detectedBubbles,
+      detectedBubbleCount: detectedBubbles.length,
+      rawOcrLineCount: rawOcrLines.length,
+      skippedCount: 0,
+      ocrErrors,
+      missingZhPack
+    };
   }
 
-  // Step 3: Preprocess OCR text (collapse spurious CJK spaces/newlines, T2S, punctuation normalization)
+  // Step 3: Preprocess OCR text (NEVER run Chinese Simplified preprocessing on text with Japanese Kana)
   const rawSources = clustered.map((c) => c.sourceText);
   const preparedTexts = rawSources.map((txt) =>
-    containsHanzi(txt) ? preprocessChineseOcrText(txt) : txt
+    containsHanzi(txt) && !/[\u3040-\u30FF]/.test(txt) ? preprocessChineseOcrText(txt) : txt
   );
 
   vlTrace("IMG:3-PREPROCESS", {
@@ -1347,7 +1998,11 @@ async function runOfflineOcrOnTile(tileBase64, tileMime, tileRgba, tileW, tileH,
   let translations;
   let langs;
   try {
-    const l1 = await translateLayer1Offline(preparedTexts, sourceLang, glossary, { isOcr: true });
+    const l1 = await translateLayer1Offline(preparedTexts, sourceLang, glossary, {
+      isOcr: true,
+      readingMode: normalizeReadingMode(readingMode),
+      imageSceneMode
+    });
     translations = l1.translations;
     langs = l1.langs;
     vlTrace("IMG:4-LAYER1:OK", {
@@ -1367,19 +2022,92 @@ async function runOfflineOcrOnTile(tileBase64, tileMime, tileRgba, tileW, tileH,
     throw err;
   }
 
-  const blocks = clustered.map((c, idx) => ({
-    order: idx + 1,
-    blockType: c.blockType || "dialogue",
-    boxType: c.boxType || "bubble",
-    sourceText: preparedTexts[idx] || c.sourceText,
-    translatedText: translations[idx] || preparedTexts[idx] || c.sourceText,
-    detectedLang: String(langs[idx] || "AUTO").toUpperCase(),
-    bbox: c.bbox,
-    lineCount: c.lineCount || 1,
-    lockedRegion: Boolean(c.lockedRegion)
-  }));
+  const extraGarbageRegions = [];
+  const blocks = clustered.map((c, idx) => {
+    const srcText = preparedTexts[idx] || c.sourceText;
+    const trText = translations[idx] || srcText;
+    const inBubble = Boolean(c.inBubble);
+    const isRepetitive = MangaUtils.isRepetitiveOcrGarbage(srcText, trText);
+    const isGarbageNoise = MangaUtils.isOcrGarbageBlock(srcText, trText, inBubble);
+    const isNonBubbleGarbage = isRepetitive && (!inBubble || c.boxType === "banner");
 
-  return { ok: true, ocrEngine, blocks, ocrErrors, missingZhPack };
+    let resolvedBoxType = MangaUtils.classifyBlockBoxType(
+      {
+        boxType: c.boxType || "bubble",
+        blockType: c.blockType || "dialogue",
+        sourceText: srcText,
+        translatedText: trText
+      },
+      imageSceneMode
+    );
+    if (isGarbageNoise && !isNonBubbleGarbage) {
+      resolvedBoxType = "skip";
+      if (isComicWithVision && Array.isArray(c.bbox)) {
+        extraGarbageRegions.push({
+          bbox: c.bbox.slice(),
+          isDark: false,
+          ocrText: srcText,
+          confidence: 0.2
+        });
+      }
+    } else if (isNonBubbleGarbage) {
+      resolvedBoxType = "sfx";
+      if (isComicWithVision && Array.isArray(c.bbox)) {
+        extraGarbageRegions.push({
+          bbox: c.bbox.slice(),
+          isDark: false,
+          ocrText: srcText,
+          confidence: 0.25
+        });
+      }
+    }
+    const resolvedBlockType =
+      resolvedBoxType === "sfx"
+        ? "sfx"
+        : resolvedBoxType === "narration"
+        ? "narration"
+        : resolvedBoxType === "skip"
+        ? "skip"
+        : "dialogue";
+
+    return {
+      order: idx + 1,
+      blockType: resolvedBlockType,
+      boxType: resolvedBoxType,
+      sourceText: srcText,
+      translatedText: trText,
+      detectedLang: String(langs[idx] || "AUTO").toUpperCase(),
+      bbox: c.bbox,
+      lineCount: c.lineCount || 1,
+      lockedRegion: Boolean(c.lockedRegion),
+      inBubble,
+      bubbleBbox: Array.isArray(c.bubbleBbox) ? c.bubbleBbox.slice() : undefined,
+      bubbleContour: Array.isArray(c.bubbleContour) ? c.bubbleContour.map((p) => p.slice()) : undefined,
+      sourceAnchorBbox: Array.isArray(c.sourceAnchorBbox) ? c.sourceAnchorBbox.slice() : undefined,
+      bubbleClusterCount: Number(c.bubbleClusterCount) || 0,
+      isDarkBubble: Boolean(c.isDarkBubble),
+      _isRepetitiveBg: isNonBubbleGarbage
+    };
+  });
+
+  const nonGarbageBlocks = blocks.filter((b) => !b._isRepetitiveBg && b.boxType !== "skip");
+  const skippedCount = blocks.filter((b) => b.boxType === "skip").length;
+  for (let g = 0; g < extraGarbageRegions.length; g++) {
+    lowConfRegionsFromWasm.push(extraGarbageRegions[g]);
+  }
+  const visionFallbackRegions = collectVisionFallbackRegions(nonGarbageBlocks);
+  return {
+    ok: true,
+    ocrEngine,
+    blocks,
+    visionFallbackRegions,
+    detectedBubbles,
+    detectedBubbleCount: detectedBubbles.length,
+    rawOcrLineCount: rawOcrLines.length,
+    skippedCount,
+    ocrErrors,
+    missingZhPack
+  };
 }
 
 function notifyImageProgress(tabId, imgUrl, done, total, stage) {
@@ -1427,6 +2155,113 @@ async function encodeTileForPipeline(bitmap, tile, fallbackBase64, mimeType, nee
   return { tileBase64, tileMime, tileRgba, tileW, tileH };
 }
 
+function cloneBlocksArray(blocks) {
+  if (!Array.isArray(blocks)) return [];
+  return blocks.map((b) =>
+    Object.assign({}, b, {
+      bbox: Array.isArray(b.bbox) ? b.bbox.slice(0, 4) : b.bbox,
+      bubbleBbox: Array.isArray(b.bubbleBbox) ? b.bubbleBbox.slice(0, 4) : b.bubbleBbox,
+      sourceAnchorBbox: Array.isArray(b.sourceAnchorBbox) ? b.sourceAnchorBbox.slice(0, 4) : b.sourceAnchorBbox,
+      bubbleContour: Array.isArray(b.bubbleContour) ? b.bubbleContour.map((p) => p.slice(0, 2)) : b.bubbleContour
+    })
+  );
+}
+
+function finalizeBlocksGeometryAndColors(rawBlocks, bitmap, fullWidth, fullHeight, adaptiveBubbleColors) {
+  let blocks = cloneBlocksArray(rawBlocks);
+  if (blocks.length === 0) return blocks;
+
+  // Expand narrow vertical CJK boxes and single-occupant oval bubbles to ~68% width + safe ink-cover padding
+  const aspectRatio = fullHeight / Math.max(1, fullWidth);
+  const allBboxes = blocks.map((b) => b.bbox);
+  blocks = blocks.map((b, idx) => {
+    const canExpand = !b.lockedRegion || (b.inBubble && Array.isArray(b.bubbleBbox) && !b.isDarkBubble);
+    return Object.assign({}, b, {
+      bbox: canExpand
+        ? MangaUtils.expandVerticalBubbleBox(b.bbox, b.boxType, allBboxes, idx, aspectRatio, b)
+        : b.bbox
+    });
+  });
+  blocks = MangaUtils.resolveBubbleOverlaps(blocks);
+
+  // Sample true bubble background & text colors directly from full image pixels (WCAG contrast verified)
+  if (adaptiveBubbleColors && bitmap && blocks.length > 0 && typeof OffscreenCanvas !== "undefined") {
+    const sampleScale = Math.min(1, 900 / Math.max(1, fullWidth), 2400 / Math.max(1, fullHeight));
+    const sampleW = Math.max(1, Math.round(fullWidth * sampleScale));
+    const sampleH = Math.max(1, Math.round(fullHeight * sampleScale));
+    const sampleCanvas = new OffscreenCanvas(sampleW, sampleH);
+    const sctx = sampleCanvas.getContext("2d", { willReadFrequently: true });
+    sctx.drawImage(bitmap, 0, 0, sampleW, sampleH);
+    const imgData = sctx.getImageData(0, 0, sampleW, sampleH);
+
+    blocks = blocks.map((b) => {
+      const sampleTarget =
+        b.inBubble && Array.isArray(b.bubbleBbox) && b.bubbleBbox.length >= 4 ? b.bubbleBbox : b.bbox;
+      const sampled = MangaUtils.sampleBubbleColorsFromRgba(
+        imgData.data,
+        sampleW,
+        sampleH,
+        sampleTarget,
+        {
+          boxType: b.boxType,
+          inBubble: Boolean(b.inBubble),
+          isDarkBubble: Boolean(b.isDarkBubble)
+        }
+      );
+      if (b.inBubble && !b.isDarkBubble && sampled.isDarkBg) {
+        return Object.assign({}, b, sampled, {
+          bgColor: "rgb(255, 255, 255)",
+          bgHex: "#ffffff",
+          bgGradient: "",
+          textColor: "#111827",
+          isDarkBg: false
+        });
+      }
+      return Object.assign({}, b, sampled);
+    });
+  }
+
+  return blocks;
+}
+
+function sanitizeReusableBaseBlocks(rawBlocks) {
+  if (!Array.isArray(rawBlocks)) return [];
+  const out = [];
+  for (let i = 0; i < rawBlocks.length; i++) {
+    const b = rawBlocks[i];
+    if (!b || !Array.isArray(b.bbox) || b.bbox.length < 4) continue;
+    const sourceText = String(b.sourceText || "").trim();
+    if (!sourceText) continue;
+    out.push({
+      id: b.id ? String(b.id) : `l1-${i + 1}`,
+      order: Number.isFinite(Number(b.order)) ? Number(b.order) : i + 1,
+      blockType: b.blockType || "dialogue",
+      boxType: b.boxType || "bubble",
+      sourceText,
+      translatedText: String(b.translatedText || sourceText).trim(),
+      detectedLang: String(b.detectedLang || "AUTO").toUpperCase(),
+      bbox: b.bbox.slice(0, 4).map(Number),
+      edgeMarginScore: Number(b.edgeMarginScore) || 0,
+      lineCount: Math.max(1, Number(b.lineCount) || 1),
+      lockedRegion: Boolean(b.lockedRegion),
+      inBubble: Boolean(b.inBubble),
+      bubbleBbox: Array.isArray(b.bubbleBbox) ? b.bubbleBbox.slice(0, 4).map(Number) : undefined,
+      sourceAnchorBbox: Array.isArray(b.sourceAnchorBbox) ? b.sourceAnchorBbox.slice(0, 4).map(Number) : undefined,
+      bubbleContour: Array.isArray(b.bubbleContour) ? b.bubbleContour.map((p) => p.slice(0, 2).map(Number)) : undefined,
+      bubbleClusterCount: Number(b.bubbleClusterCount) || 0,
+      isDarkBubble: Boolean(b.isDarkBubble),
+      bgColor: b.bgColor,
+      bgGradient: b.bgGradient,
+      textColor: b.textColor,
+      strokeColor: b.strokeColor,
+      isDarkBg: Boolean(b.isDarkBg),
+      layer: 1,
+      fromCache: false
+    });
+  }
+  return out;
+}
+
 /**
  * 2-Layer Manga Image Pipeline:
  *   Layer 1 (Offline): Tile Slicing (>1600px, 140px overlap) + Pixel Bubble Detection +
@@ -1437,6 +2272,8 @@ async function encodeTileForPipeline(bitmap, tile, fallbackBase64, mimeType, nee
 async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, options) {
   const {
     styleProfile,
+    readingMode,
+    imageMode,
     sourceLang,
     glossary,
     includeSfx,
@@ -1449,6 +2286,8 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     settings,
     useLayer2AI
   } = options;
+  const resolvedReadingMode = normalizeReadingMode(readingMode, settings);
+  const imageSceneMode = MangaUtils.resolveImageSceneMode(imageMode, pageUrl, sourceLang, resolvedReadingMode);
 
   let bitmap = null;
   if (blob && typeof createImageBitmap === "function" && typeof OffscreenCanvas !== "undefined") {
@@ -1507,6 +2346,16 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     for (let i = 0; i < layer1Res.blocks.length; i++) {
       const b = layer1Res.blocks[i];
       const remapped = MangaUtils.remapTileBboxToFull(b.bbox, tile, fullHeight);
+      const remappedBubble = Array.isArray(b.bubbleBbox)
+        ? MangaUtils.remapTileBboxToFull(b.bubbleBbox, tile, fullHeight).bbox
+        : undefined;
+      const remappedAnchor = Array.isArray(b.sourceAnchorBbox)
+        ? MangaUtils.remapTileBboxToFull(b.sourceAnchorBbox, tile, fullHeight).bbox
+        : undefined;
+      const remappedContour =
+        Array.isArray(b.bubbleContour) && typeof MangaUtils.remapContourToFull === "function"
+          ? MangaUtils.remapContourToFull(b.bubbleContour, tile, fullHeight)
+          : undefined;
       const blockObj = {
         id: `l1-${Date.now()}-${tIdx}-${i}`,
         order: tIdx * 100 + (b.order || i + 1),
@@ -1519,6 +2368,14 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
         edgeMarginScore: remapped.edgeMarginScore,
         lineCount: b.lineCount || 1,
         lockedRegion: Boolean(b.lockedRegion),
+        inBubble: Boolean(b.inBubble),
+        bubbleBbox: remappedBubble,
+        sourceAnchorBbox: remappedAnchor,
+        bubbleContour: remappedContour,
+        bubbleClusterCount: Number(b.bubbleClusterCount) || 0,
+        isDarkBubble: Boolean(b.isDarkBubble),
+        _isRepetitiveBg: Boolean(b._isRepetitiveBg),
+        _tileIdx: tIdx,
         layer: 1,
         fromCache: false
       };
@@ -1527,10 +2384,153 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     return mappedTileBlocks;
   };
 
-  const runVisionFallbackForTile = async (tIdx, ctxSnapshot, layer1Hints, tileEnc) => {
+  const snapVisionBlocksToBubbles = (vBlocks, tileBubbles, l1RefBlocks) => {
+    if (!Array.isArray(vBlocks) || vBlocks.length === 0 || !Array.isArray(tileBubbles) || tileBubbles.length === 0) {
+      return vBlocks;
+    }
+    const dbCounts = new Map();
+    const matchedDbIdx = new Array(vBlocks.length).fill(-1);
+    const claimedDbs = new Set();
+
+    // Pass 1: overlap / containment / center match
+    for (let i = 0; i < vBlocks.length; i++) {
+      const vb = vBlocks[i];
+      if (!vb || !Array.isArray(vb.bbox)) continue;
+      if (vb.boxType === "sfx" || vb.blockType === "sfx" || vb.boxType === "skip" || vb.boxType === "narration") {
+        continue;
+      }
+      const vcy = (vb.bbox[0] + vb.bbox[2]) / 2;
+      const vcx = (vb.bbox[1] + vb.bbox[3]) / 2;
+      let bestDb = -1;
+      let bestScore = -1;
+      for (let b = 0; b < tileBubbles.length; b++) {
+        const db = tileBubbles[b];
+        if (!db || !Array.isArray(db.bbox) || db.boxType === "narration") continue;
+        const ov = MangaUtils.computeBoxOverlapMetrics(vb.bbox, db.bbox);
+        const insideBox =
+          vcy >= db.bbox[0] - 35 &&
+          vcy <= db.bbox[2] + 35 &&
+          vcx >= db.bbox[1] - 35 &&
+          vcx <= db.bbox[3] + 35;
+        if (ov.iou > 0.04 || ov.containment >= 0.2 || insideBox) {
+          const score = ov.iou * 2 + ov.containment + (insideBox ? 0.4 : 0);
+          if (score > bestScore) {
+            bestScore = score;
+            bestDb = b;
+          }
+        }
+      }
+      if (bestDb >= 0) {
+        matchedDbIdx[i] = bestDb;
+        claimedDbs.add(bestDb);
+      }
+    }
+
+    // Pass 2: rescue Vision blocks that drifted slightly outside an unclaimed detected bubble
+    for (let i = 0; i < vBlocks.length; i++) {
+      if (matchedDbIdx[i] >= 0) continue;
+      const vb = vBlocks[i];
+      if (!vb || !Array.isArray(vb.bbox)) continue;
+      if (vb.boxType === "sfx" || vb.blockType === "sfx" || vb.boxType === "skip" || vb.boxType === "narration") {
+        continue;
+      }
+      const vcy = (vb.bbox[0] + vb.bbox[2]) / 2;
+      const vcx = (vb.bbox[1] + vb.bbox[3]) / 2;
+      let nearestDb = -1;
+      let nearestDist = 220;
+      for (let b = 0; b < tileBubbles.length; b++) {
+        if (claimedDbs.has(b)) continue;
+        const db = tileBubbles[b];
+        if (!db || !Array.isArray(db.bbox) || db.boxType === "narration") continue;
+        const dcy = (db.bbox[0] + db.bbox[2]) / 2;
+        const dcx = (db.bbox[1] + db.bbox[3]) / 2;
+        const dist = Math.hypot(vcy - dcy, vcx - dcx);
+        if (dist < nearestDist) {
+          nearestDist = dist;
+          nearestDb = b;
+        }
+      }
+      if (nearestDb >= 0) {
+        matchedDbIdx[i] = nearestDb;
+        claimedDbs.add(nearestDb);
+      }
+    }
+
+    for (let i = 0; i < vBlocks.length; i++) {
+      const idx = matchedDbIdx[i];
+      if (idx >= 0) dbCounts.set(idx, (dbCounts.get(idx) || 0) + 1);
+    }
+
+    return vBlocks.map((vb, i) => {
+      const idx = matchedDbIdx[i];
+      if (idx < 0) return vb;
+      const db = tileBubbles[idx];
+      const bb = db.bbox;
+      const bw = Math.max(10, bb[3] - bb[1]);
+      const bh = Math.max(10, bb[2] - bb[0]);
+
+      let anchor = null;
+      if (Array.isArray(l1RefBlocks)) {
+        for (let k = 0; k < l1RefBlocks.length; k++) {
+          const lb = l1RefBlocks[k];
+          if (!lb || !Array.isArray(lb.bbox)) continue;
+          const ov = MangaUtils.computeBoxOverlapMetrics(lb.bbox, bb);
+          if (ov.containment >= 0.45 || ov.iou >= 0.2) {
+            anchor = Array.isArray(lb.sourceAnchorBbox) ? lb.sourceAnchorBbox.slice() : lb.bbox.slice();
+            break;
+          }
+        }
+      }
+      const safeSpan = [
+        Math.round((bb[0] + bh * 0.08) * 10) / 10,
+        Math.round((bb[1] + bw * 0.14) * 10) / 10,
+        Math.round((bb[2] - bh * 0.08) * 10) / 10,
+        Math.round((bb[3] - bw * 0.14) * 10) / 10
+      ];
+      if (!anchor) anchor = safeSpan.slice();
+
+      const countInDb = dbCounts.get(idx) || 1;
+      const clampedBbox =
+        countInDb === 1
+          ? safeSpan.slice()
+          : [
+              Math.max(bb[0] + bh * 0.05, Math.min(vb.bbox[0], bb[2] - bh * 0.15)),
+              Math.max(bb[1] + bw * 0.12, Math.min(vb.bbox[1], bb[3] - bw * 0.12)),
+              Math.min(bb[2] - bh * 0.05, Math.max(vb.bbox[2], bb[0] + bh * 0.15)),
+              Math.min(bb[3] - bw * 0.12, Math.max(vb.bbox[3], bb[1] + bw * 0.12))
+            ];
+
+      return Object.assign({}, vb, {
+        bbox: clampedBbox,
+        inBubble: true,
+        bubbleBbox: bb.slice(),
+        bubbleContour: Array.isArray(db.contour) ? db.contour.map((p) => p.slice()) : undefined,
+        sourceAnchorBbox: anchor,
+        bubbleClusterCount: countInDb,
+        isDarkBubble: Boolean(db.isDark),
+        lockedRegion: true
+      });
+    });
+  };
+
+  const runVisionFallbackForTile = async (tIdx, ctxSnapshot, layer1Hints, tileEnc, tileBubbles, l1RefBlocks) => {
     const tile = tiles[tIdx];
-    const { tileBase64, tileMime } =
-      tileEnc || (await encodeTileForPipeline(bitmap, tile, fallbackBase64, mimeType, false));
+    const enc =
+      tileEnc || (await encodeTileForPipeline(bitmap, tile, fallbackBase64, mimeType, !Array.isArray(tileBubbles)));
+    const { tileBase64, tileMime } = enc;
+    let resolvedBubbles = Array.isArray(tileBubbles) ? tileBubbles : [];
+    if (resolvedBubbles.length === 0 && enc.tileRgba && tile.width > 40 && tile.height > 40) {
+      const rawDb = MangaUtils.detectSpeechBubblesFromRgba(enc.tileRgba, tile.width, tile.height);
+      resolvedBubbles = rawDb.map((db) => ({
+        bbox: MangaUtils.remapTileBboxToFull(db.bbox, tile, fullHeight).bbox,
+        contour:
+          Array.isArray(db.contour) && typeof MangaUtils.remapContourToFull === "function"
+            ? MangaUtils.remapContourToFull(db.contour, tile, fullHeight)
+            : undefined,
+        boxType: db.boxType,
+        isDark: Boolean(db.isDark)
+      }));
+    }
 
     const prompts = buildMangaPrompts(
       styleProfile,
@@ -1539,7 +2539,9 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
       includeSfx,
       ctxSnapshot,
       { index: tIdx, totalTiles: tiles.length },
-      layer1Hints
+      layer1Hints,
+      resolvedReadingMode,
+      imageSceneMode
     );
 
     vlTrace("IMG:5-LAYER2-VISION:START", {
@@ -1571,15 +2573,19 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
       if (!sourceText || !translatedText) continue;
       if (!MangaUtils.shouldTranslateOcrText(sourceText, sourceLang)) continue;
 
-      const blockType = String(item.type || "dialogue").toLowerCase();
-      const boxType =
-        item.boxType === "narration" || blockType === "narration"
-          ? "narration"
-          : blockType === "sfx"
+      const rawBlockType = String(item.type || "dialogue").toLowerCase();
+      const boxType = MangaUtils.normalizeComicBoxType(item.boxType, rawBlockType, imageSceneMode, {
+        sourceText,
+        translatedText,
+        inBubble: rawBlockType === "dialogue"
+      });
+      if (boxType === "skip") continue;
+      const blockType =
+        boxType === "sfx"
           ? "sfx"
-          : item.boxType === "banner"
-          ? "banner"
-          : "bubble";
+          : boxType === "narration"
+          ? "narration"
+          : "dialogue";
 
       const remapped = MangaUtils.remapTileBboxToFull(
         [item.y1, item.x1, item.y2, item.x2],
@@ -1607,11 +2613,35 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     vlTrace("IMG:5-LAYER2-VISION:OK", { tile: tIdx + 1, model: usedModel, blocks: mappedTileBlocks.length });
     completedTiles++;
     notifyImageProgress(tabId, imgUrl, completedTiles, tiles.length, "ai");
-    return { mappedTileBlocks, sceneSummary, glossaryHints };
+    const snappedBlocks = snapVisionBlocksToBubbles(mappedTileBlocks, resolvedBubbles, l1RefBlocks);
+    return { mappedTileBlocks: snappedBlocks, sceneSummary, glossaryHints };
+  };
+
+  const visionFallbackErrors = [];
+  const debugStats = {
+    imageSceneMode,
+    useLayer2AI,
+    tiles: tiles.length,
+    detectedBubbles: 0,
+    rawOcrLines: 0,
+    l1Blocks: 0,
+    skippedBlocks: 0,
+    visionCollageRegions: 0,
+    visionTileCalled: 0,
+    finalBlocks: 0,
+    layer2Error: ""
   };
 
   try {
     // 1) Run Offline OCR + Layer 1 across all tiles when available
+    const tileFallbackBatches = new Map();
+    const perTileInfo = tiles.map(() => ({
+      visibleCount: 0,
+      detectedBubbleCount: 0,
+      lowConfCount: 0,
+      bubbles: []
+    }));
+
     if (!useLayer2AI || offlineOcrReady) {
       for (let tIdx = 0; tIdx < tiles.length; tIdx++) {
         const tile = tiles[tIdx];
@@ -1629,7 +2659,10 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
           tileW,
           tileH,
           sourceLang,
-          glossary
+          glossary,
+          resolvedReadingMode,
+          imageSceneMode,
+          useLayer2AI
         );
         if (layer1Res.ocrEngine !== "none") {
           anyOfflineOcrAvailable = true;
@@ -1641,7 +2674,49 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
         }
 
         const mappedTileBlocks = mapLayer1BlocksForTile(layer1Res || { blocks: [] }, tile, tIdx);
-        for (let i = 0; i < mappedTileBlocks.length; i++) rawCollected.push(mappedTileBlocks[i]);
+        let tileVisible = 0;
+        for (let i = 0; i < mappedTileBlocks.length; i++) {
+          rawCollected.push(mappedTileBlocks[i]);
+          if (mappedTileBlocks[i].boxType !== "skip" && mappedTileBlocks[i].boxType !== "sfx") {
+            tileVisible++;
+          }
+        }
+
+        const dbCount = Number(layer1Res.detectedBubbleCount) || 0;
+        const rawLineCount = Number(layer1Res.rawOcrLineCount) || 0;
+        const skipCount = Number(layer1Res.skippedCount) || 0;
+        const fallbackRegs = Array.isArray(layer1Res.visionFallbackRegions)
+          ? layer1Res.visionFallbackRegions
+          : [];
+
+        debugStats.detectedBubbles += dbCount;
+        debugStats.rawOcrLines += rawLineCount;
+        debugStats.skippedBlocks += skipCount;
+        debugStats.l1Blocks += tileVisible;
+
+        const fullTileBubbles = Array.isArray(layer1Res.detectedBubbles)
+          ? layer1Res.detectedBubbles.map((db) => ({
+              bbox: MangaUtils.remapTileBboxToFull(db.bbox, tile, fullHeight).bbox,
+              contour:
+                Array.isArray(db.contour) && typeof MangaUtils.remapContourToFull === "function"
+                  ? MangaUtils.remapContourToFull(db.contour, tile, fullHeight)
+                  : undefined,
+              boxType: db.boxType,
+              isDark: Boolean(db.isDark)
+            }))
+          : [];
+
+        perTileInfo[tIdx] = {
+          visibleCount: tileVisible,
+          detectedBubbleCount: dbCount,
+          lowConfCount: fallbackRegs.length,
+          bubbles: fullTileBubbles
+        };
+
+        if (useLayer2AI && imageSceneMode === "comic" && bitmap && fallbackRegs.length > 0) {
+          tileFallbackBatches.set(tIdx, { tile, regions: fallbackRegs });
+        }
+
         completedTiles++;
         notifyImageProgress(tabId, imgUrl, completedTiles, tiles.length, "ocr");
       }
@@ -1656,6 +2731,159 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
       throw err;
     }
 
+    // 2) Per-tile Vision AI fallback / collage rescue when Layer 2 AI is enabled
+    const tilesNeedingFullVision = new Set();
+    if (useLayer2AI) {
+      for (let tIdx = 0; tIdx < tiles.length; tIdx++) {
+        const info = perTileInfo[tIdx];
+        if (!offlineOcrReady || info.visibleCount === 0) {
+          tilesNeedingFullVision.add(tIdx);
+        } else if (
+          imageSceneMode === "comic" &&
+          info.lowConfCount >= 4 &&
+          info.visibleCount < 2
+        ) {
+          tilesNeedingFullVision.add(tIdx);
+        }
+      }
+    }
+
+    // Collage rescue ONLY on tiles that have valid OCR blocks + <= 1 isolated missed bubble (no full-tile Vision queued)
+    const rescuedAll = [];
+    if (useLayer2AI && imageSceneMode === "comic" && tileFallbackBatches.size > 0) {
+      for (const [tIdx, batch] of tileFallbackBatches.entries()) {
+        if (tilesNeedingFullVision.has(tIdx)) continue;
+        try {
+          debugStats.visionCollageRegions += batch.regions.length;
+          notifyImageProgress(tabId, imgUrl, tIdx, tiles.length, "ai");
+          const rescuedBlocks = await cropRegionsAndRecognizeWithVision(bitmap, batch.tile, batch.regions, {
+            styleProfile,
+            sourceLang,
+            glossary,
+            chapterContext: runningContext,
+            readingMode: resolvedReadingMode,
+            settings,
+            fullHeight
+          });
+          const tileBubbles = (perTileInfo[tIdx] && perTileInfo[tIdx].bubbles) || [];
+          const snappedRescued = snapVisionBlocksToBubbles(rescuedBlocks, tileBubbles, null);
+          if (snappedRescued.length === 0) {
+            tilesNeedingFullVision.add(tIdx);
+          } else {
+            for (let r = 0; r < snappedRescued.length; r++) {
+              if (snappedRescued[r]._model) usedModel = snappedRescued[r]._model;
+              delete snappedRescued[r]._model;
+              snappedRescued[r]._tileIdx = tIdx;
+              rescuedAll.push(snappedRescued[r]);
+            }
+          }
+        } catch (cropErr) {
+          const errMsg = cropErr instanceof Error ? cropErr.message : String(cropErr);
+          console.warn("[VietLens][IMG:5-LAYER2-CROP-COLLAGE] Lỗi fallback vùng sót:", cropErr);
+          visionFallbackErrors.push(errMsg);
+          tilesNeedingFullVision.add(tIdx);
+          vlTraceError("IMG:5-LAYER2-CROP-COLLAGE:ERR", { error: errMsg });
+        }
+      }
+    }
+
+    // Full-tile Vision fallback per tile (fixes multi-tile strips, blank tiles, and handwritten bubbles in comic mode)
+    if (useLayer2AI && tilesNeedingFullVision.size > 0) {
+      for (const tIdx of tilesNeedingFullVision) {
+        const l1OnTile = rawCollected.filter((b) => b && b._tileIdx === tIdx && b.boxType !== "skip");
+        try {
+          debugStats.visionTileCalled++;
+          const tileBubbles = (perTileInfo[tIdx] && perTileInfo[tIdx].bubbles) || [];
+          const res = await runVisionFallbackForTile(tIdx, runningContext, null, null, tileBubbles, l1OnTile);
+          const vBlocks = (res && Array.isArray(res.mappedTileBlocks) ? res.mappedTileBlocks : []).map((vb) =>
+            Object.assign({}, vb, { _tileIdx: tIdx })
+          );
+          if (res && res.sceneSummary) lastSceneSummary = res.sceneSummary;
+          if (res && Array.isArray(res.glossaryHints) && res.glossaryHints.length > 0) {
+            allGlossaryHints = allGlossaryHints.concat(res.glossaryHints);
+          }
+
+          // Guard: if Vision returned 0 blocks or < 50% of valid Layer 1 blocks on this tile, KEEP Layer 1
+          const tooFewBlocks =
+            (l1OnTile.length > 0 && vBlocks.length === 0) ||
+            (l1OnTile.length >= 2 && vBlocks.length < Math.ceil(l1OnTile.length * 0.5));
+          if (tooFewBlocks) {
+            const msg = `Tile ${tIdx + 1}: Vision trả ${vBlocks.length}/${l1OnTile.length} block (<50%), giữ nguyên Lớp 1.`;
+            visionFallbackErrors.push(msg);
+            if (!debugStats.layer2Error) debugStats.layer2Error = msg;
+            fallbackFromLayer2 = true;
+          } else if (vBlocks.length > 0) {
+            for (let i = rawCollected.length - 1; i >= 0; i--) {
+              if (rawCollected[i] && rawCollected[i]._tileIdx === tIdx) {
+                rawCollected.splice(i, 1);
+              }
+            }
+            for (let k = 0; k < vBlocks.length; k++) {
+              rawCollected.push(vBlocks[k]);
+            }
+            if (tiles.length > 1) {
+              runningContext = MangaUtils.updateChapterContext(
+                runningContext,
+                pageUrl,
+                vBlocks,
+                lastSceneSummary,
+                allGlossaryHints
+              );
+            }
+          }
+        } catch (tileVisErr) {
+          const errMsg = tileVisErr instanceof Error ? tileVisErr.message : String(tileVisErr);
+          visionFallbackErrors.push(errMsg);
+          if (!debugStats.layer2Error) debugStats.layer2Error = errMsg;
+          vlTraceError("IMG:5-LAYER2-VISION:TILE-ERR", { tile: tIdx + 1, error: errMsg });
+          if (l1OnTile.length > 0) {
+            fallbackFromLayer2 = true;
+          }
+        }
+      }
+    }
+
+    // Replace any Layer 1 repetitive-garbage blocks overlapped by rescued Vision blocks,
+    // and merge rescued blocks into rawCollected.
+    if (rescuedAll.length > 0) {
+      for (let i = rawCollected.length - 1; i >= 0; i--) {
+        const l1b = rawCollected[i];
+        if (!l1b || !l1b._isRepetitiveBg) continue;
+        const replaced = rescuedAll.some((rb) => {
+          const ov = MangaUtils.computeBoxOverlapMetrics(l1b.bbox, rb.bbox);
+          return ov.iou > 0.1 || ov.containment >= 0.25;
+        });
+        if (replaced) rawCollected.splice(i, 1);
+      }
+      for (let r = 0; r < rescuedAll.length; r++) {
+        rawCollected.push(rescuedAll[r]);
+      }
+    }
+
+    // Collapse repeated non-bubble background garbage blocks so we never draw multiple white boxes
+    const collapsedRaw = [];
+    const seenRepetitiveBg = [];
+    for (let i = 0; i < rawCollected.length; i++) {
+      const blk = rawCollected[i];
+      if (!blk) continue;
+      if (blk._isRepetitiveBg) {
+        if (!includeSfx) continue;
+        const normTr = MangaUtils.stripVietnameseDiacritics(blk.translatedText || "").toLowerCase().trim();
+        const already = seenRepetitiveBg.some((prev) => {
+          const prevNorm = MangaUtils.stripVietnameseDiacritics(prev.translatedText || "").toLowerCase().trim();
+          const cyDiff = Math.abs((prev.bbox[0] + prev.bbox[2]) / 2 - (blk.bbox[0] + blk.bbox[2]) / 2);
+          return prevNorm === normTr && cyDiff < 280;
+        });
+        if (already) continue;
+        seenRepetitiveBg.push(blk);
+      }
+      delete blk._isRepetitiveBg;
+      delete blk._tileIdx;
+      collapsedRaw.push(blk);
+    }
+    rawCollected.length = 0;
+    for (let i = 0; i < collapsedRaw.length; i++) rawCollected.push(collapsedRaw[i]);
+
     // Deduplicate overlap blocks between adjacent tiles + merge overlapping/adjacent boxes (IoU > 0.3)
     let blocks = MangaUtils.deduplicateTiledBlocks(rawCollected);
     blocks = MangaUtils.mergeOverlappingAndAdjacentBoxes(blocks, {
@@ -1668,114 +2896,74 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     // Sort in comic reading order
     blocks = MangaUtils.normalizeReadingOrder(blocks, sourceLang);
 
-    // 2) Layer 2 AI refinement:
-    //    - Primary path when OCR extracted boxes: send ALL boxes of the WHOLE image as 1 JSON array!
-    //    - Vision fallback when offline OCR wasn't available or returned 0 boxes.
+    // Finalize geometry + adaptive colors BEFORE Layer 2 text refinement so Layer 2 boxes align 100% with Layer 1
+    let layer1FinalBlocks = [];
+    if (blocks.length > 0) {
+      blocks = finalizeBlocksGeometryAndColors(blocks, bitmap, fullWidth, fullHeight, adaptiveBubbleColors);
+      layer1FinalBlocks = cloneBlocksArray(blocks.filter((b) => b.layer !== 2));
+    }
+
+    // 3) Layer 2 AI batch refinement on remaining Layer 1 boxes (with >= 50% preservation guard)
     if (useLayer2AI) {
       if (blocks.length > 0) {
-        try {
-          notifyImageProgress(tabId, imgUrl, tiles.length, tiles.length, "ai");
-          vlTrace("IMG:5-LAYER2-BATCH:START", {
-            totalBoxes: blocks.length,
-            sample: blocks.slice(0, 3).map((b) => ({ id: b.id, s: b.sourceText, l1: b.translatedText }))
-          });
-          const refined = await refineImageBoxesWithLayer2AI(blocks, {
-            styleProfile,
-            sourceLang,
-            glossary,
-            chapterContext: runningContext,
-            settings
-          });
-          blocks = refined.blocks;
-          if (refined.model) usedModel = refined.model;
-          if (refined.sceneSummary) lastSceneSummary = refined.sceneSummary;
-          layerUsed = 2;
-          vlTrace("IMG:5-LAYER2-BATCH:OK", { model: usedModel, boxes: blocks.length });
-        } catch (batchErr) {
-          vlTraceError("IMG:5-LAYER2-BATCH:FALLBACK-TO-L1", {
-            error: batchErr instanceof Error ? batchErr.message : String(batchErr)
-          });
-          fallbackFromLayer2 = true;
-          layerUsed = 1;
-        }
-      } else {
-        // Vision AI fallback when offline OCR found 0 text boxes or offline OCR is unavailable
-        completedTiles = 0;
-        const visionCollected = [];
-        const canParallelAiTiles = !chapterContextEnabled && tiles.length > 1;
-        if (canParallelAiTiles) {
-          const concurrency = 2;
-          let cursor = 0;
-          const runWorker = async () => {
-            while (cursor < tiles.length) {
-              const idx = cursor++;
-              const res = await runVisionFallbackForTile(idx, runningContext, null, null);
-              for (let k = 0; k < res.mappedTileBlocks.length; k++) visionCollected.push(res.mappedTileBlocks[k]);
-              if (res.sceneSummary) lastSceneSummary = res.sceneSummary;
-              if (res.glossaryHints.length > 0) allGlossaryHints = allGlossaryHints.concat(res.glossaryHints);
+        const l1NeedRefine = blocks.filter((b) => b.layer !== 2);
+        if (l1NeedRefine.length > 0) {
+          const preRefineBlocks = cloneBlocksArray(blocks);
+          const preValidCount = preRefineBlocks.filter((b) => b && b.boxType !== "skip").length;
+          try {
+            notifyImageProgress(tabId, imgUrl, tiles.length, tiles.length, "ai");
+            vlTrace("IMG:5-LAYER2-BATCH:START", {
+              totalBoxes: l1NeedRefine.length,
+              sample: l1NeedRefine.slice(0, 3).map((b) => ({ id: b.id, s: b.sourceText, l1: b.translatedText }))
+            });
+            const refined = await refineImageBoxesWithLayer2AI(l1NeedRefine, {
+              styleProfile,
+              readingMode: resolvedReadingMode,
+              imageSceneMode,
+              sourceLang,
+              glossary,
+              chapterContext: runningContext,
+              settings
+            });
+            const refinedMap = new Map(refined.blocks.map((rb) => [rb.id, rb]));
+            const candidateBlocks = MangaUtils.filterBlocksBySfx(
+              blocks.map((b) => refinedMap.get(b.id) || b),
+              includeSfx
+            );
+            const postValidCount = candidateBlocks.filter((b) => b && b.boxType !== "skip").length;
+
+            if (preValidCount >= 2 && postValidCount < Math.ceil(preValidCount * 0.5)) {
+              const msg = `Layer 2 refine giảm còn ${postValidCount}/${preValidCount} block (<50%), giữ nguyên Lớp 1.`;
+              debugStats.layer2Error = debugStats.layer2Error || msg;
+              blocks = preRefineBlocks;
+              fallbackFromLayer2 = true;
+              layerUsed = blocks.some((b) => b.layer === 2) ? 2 : 1;
+            } else {
+              blocks = candidateBlocks;
+              if (refined.model) usedModel = refined.model;
+              if (refined.sceneSummary) lastSceneSummary = refined.sceneSummary;
+              layerUsed = 2;
+              vlTrace("IMG:5-LAYER2-BATCH:OK", { model: usedModel, boxes: blocks.length });
             }
-          };
-          await Promise.all(Array.from({ length: Math.min(concurrency, tiles.length) }, runWorker));
-        } else {
-          for (let tIdx = 0; tIdx < tiles.length; tIdx++) {
-            const res = await runVisionFallbackForTile(tIdx, runningContext, null, null);
-            for (let k = 0; k < res.mappedTileBlocks.length; k++) visionCollected.push(res.mappedTileBlocks[k]);
-            if (res.sceneSummary) lastSceneSummary = res.sceneSummary;
-            if (res.glossaryHints.length > 0) allGlossaryHints = allGlossaryHints.concat(res.glossaryHints);
-            if (tiles.length > 1 && res.mappedTileBlocks.length > 0) {
-              runningContext = MangaUtils.updateChapterContext(
-                runningContext,
-                pageUrl,
-                res.mappedTileBlocks,
-                lastSceneSummary,
-                allGlossaryHints
-              );
-            }
+          } catch (batchErr) {
+            const errMsg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+            if (!debugStats.layer2Error) debugStats.layer2Error = errMsg;
+            vlTraceError("IMG:5-LAYER2-BATCH:FALLBACK-TO-L1", { error: errMsg });
+            blocks = preRefineBlocks;
+            fallbackFromLayer2 = true;
+            layerUsed = blocks.some((b) => b.layer === 2) ? 2 : 1;
           }
+        } else {
+          layerUsed = 2;
         }
-        blocks = MangaUtils.deduplicateTiledBlocks(visionCollected);
-        blocks = MangaUtils.mergeOverlappingAndAdjacentBoxes(blocks, {
-          iouThreshold: 0.3,
-          containmentThreshold: 0.6,
-          mergeAdjacentSameRow: true
-        });
-        blocks = MangaUtils.filterBlocksBySfx(blocks, includeSfx);
-        blocks = MangaUtils.normalizeReadingOrder(blocks, sourceLang);
+      } else if (visionFallbackErrors.length > 0 && !debugStats.layer2Error) {
+        debugStats.layer2Error = visionFallbackErrors[0];
       }
     }
 
-    // Expand narrow vertical CJK boxes gently (skip locked text-anchored regions) + trim inner overlaps
-    const aspectRatio = fullHeight / Math.max(1, fullWidth);
-    const allBboxes = blocks.map((b) => b.bbox);
-    blocks = blocks.map((b, idx) =>
-      Object.assign({}, b, {
-        bbox: b.lockedRegion
-          ? b.bbox
-          : MangaUtils.expandVerticalBubbleBox(b.bbox, b.boxType, allBboxes, idx, aspectRatio)
-      })
-    );
-    blocks = MangaUtils.resolveBubbleOverlaps(blocks);
-
-    // Sample true bubble background & text colors directly from full image pixels (WCAG contrast verified)
-    if (adaptiveBubbleColors && bitmap && blocks.length > 0) {
-      const sampleScale = Math.min(1, 900 / Math.max(1, fullWidth), 2400 / Math.max(1, fullHeight));
-      const sampleW = Math.max(1, Math.round(fullWidth * sampleScale));
-      const sampleH = Math.max(1, Math.round(fullHeight * sampleScale));
-      const sampleCanvas = new OffscreenCanvas(sampleW, sampleH);
-      const sctx = sampleCanvas.getContext("2d", { willReadFrequently: true });
-      sctx.drawImage(bitmap, 0, 0, sampleW, sampleH);
-      const imgData = sctx.getImageData(0, 0, sampleW, sampleH);
-
-      blocks = blocks.map((b) => {
-        const sampled = MangaUtils.sampleBubbleColorsFromRgba(
-          imgData.data,
-          sampleW,
-          sampleH,
-          b.bbox,
-          { boxType: b.boxType }
-        );
-        return Object.assign({}, b, sampled);
-      });
+    debugStats.finalBlocks = blocks.length;
+    if (visionFallbackErrors.length > 0 && !debugStats.layer2Error) {
+      debugStats.layer2Error = visionFallbackErrors.join(" | ");
     }
 
     const nextContext = MangaUtils.updateChapterContext(
@@ -1786,20 +2974,22 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
       allGlossaryHints
     );
 
-    vlTrace("IMG:PIPELINE:DONE", {
+    vlTrace("IMG:PIPELINE:DONE", Object.assign({
       layer: layerUsed,
       fallbackFromLayer2,
       ocrEngine: ocrEngineUsed,
-      model: usedModel || ocrEngineUsed,
-      blocks: blocks.length
-    });
+      model: usedModel || ocrEngineUsed
+    }, debugStats));
 
     return {
       blocks,
+      layer1Blocks: layer1FinalBlocks,
       tileCount: tiles.length,
       model: usedModel || ocrEngineUsed,
       layer: layerUsed,
       fallbackFromLayer2,
+      visionFallbackError: visionFallbackErrors.length > 0 ? visionFallbackErrors.join(" | ") : "",
+      debugStats,
       missingZhPack: anyMissingZhPack,
       ocrEngine: ocrEngineUsed,
       nextContext,
@@ -1842,6 +3032,7 @@ function hasValidProLicense(settings) {
 async function handleTranslateTexts(payload) {
   const settings = await getSettings();
   const styleProfile = payload.styleProfile || settings.styleProfile;
+  const readingMode = normalizeReadingMode(payload.readingMode, settings);
   const sourceLang = payload.sourceLang || settings.sourceLang;
   const glossary = Array.isArray(payload.glossary) ? payload.glossary : settings.glossary;
   const texts = Array.isArray(payload.texts) ? payload.texts : [];
@@ -1865,7 +3056,7 @@ async function handleTranslateTexts(payload) {
 
   for (let i = 0; i < texts.length; i++) {
     const t = String(texts[i] || "").trim();
-    const key = `${engineTag}|${styleProfile}|${sourceLang}|${glossSig}|${t}`;
+    const key = `${engineTag}|${styleProfile}|${readingMode}|${sourceLang}|${glossSig}|${t}`;
     if (TEXT_CACHE.has(key)) {
       results[i] = TEXT_CACHE.get(key);
       cacheHits++;
@@ -1879,7 +3070,7 @@ async function handleTranslateTexts(payload) {
   if (uncachedTexts.length > 0) {
     try {
       // Layer 1 ALWAYS runs offline first (Chinese primary -> Japanese secondary -> English basic)
-      const layer1 = await translateLayer1Offline(uncachedTexts, sourceLang, glossary);
+      const layer1 = await translateLayer1Offline(uncachedTexts, sourceLang, glossary, { readingMode });
       let translated = layer1.translations;
 
       // Layer 2 AI refinement (Pro + API Key only; otherwise PASS!)
@@ -1891,7 +3082,8 @@ async function handleTranslateTexts(payload) {
             sourceLang,
             glossary,
             settings,
-            layer1.translations
+            layer1.translations,
+            readingMode
           );
           actualLayer = 2;
         } catch {
@@ -1906,7 +3098,7 @@ async function handleTranslateTexts(payload) {
         const tr =
           typeof translated[k] === "string" && translated[k].trim() ? translated[k].trim() : src;
         results[idx] = tr;
-        const key = `${engineTag}|${styleProfile}|${sourceLang}|${glossSig}|${src}`;
+        const key = `${engineTag}|${styleProfile}|${readingMode}|${sourceLang}|${glossSig}|${src}`;
         setLru(TEXT_CACHE, key, tr, TEXT_CACHE_MAX);
       }
     } catch (err) {
@@ -1917,7 +3109,7 @@ async function handleTranslateTexts(payload) {
     }
   }
 
-  return { ok: true, translations: results, cacheHits, engine: engineTag, layer: actualLayer };
+  return { ok: true, translations: results, cacheHits, engine: engineTag, layer: actualLayer, readingMode };
 }
 
 async function handleTranslateImage(payload, sender) {
@@ -1925,6 +3117,8 @@ async function handleTranslateImage(payload, sender) {
   const isPro = hasValidProLicense(settings);
   const hasAI = hasConfiguredAI(settings);
   const styleProfile = payload.styleProfile || settings.styleProfile;
+  const readingMode = normalizeReadingMode(payload.readingMode, settings);
+  const imageMode = payload.imageMode || settings.imageMode || "auto";
   const sourceLang = payload.sourceLang || settings.sourceLang;
   // Unified 2-layer toggle: respect styleProfile ("vietphrase" = Layer 1 Offline only) identically for text and images
   const useLayer2AI = isPro && hasAI && styleProfile !== "vietphrase";
@@ -1939,6 +3133,7 @@ async function handleTranslateImage(payload, sender) {
   const imgUrl = typeof payload.imgUrl === "string" ? payload.imgUrl : "";
   const pageUrl =
     payload.pageUrl || (sender && sender.tab && sender.tab.url) || "";
+  const imageSceneMode = MangaUtils.resolveImageSceneMode(imageMode, pageUrl, sourceLang, readingMode);
   const tabId = sender && sender.tab && sender.tab.id ? sender.tab.id : 0;
   const forceRefresh = Boolean(payload.forceRefresh);
 
@@ -1948,7 +3143,10 @@ async function handleTranslateImage(payload, sender) {
 
   const glossSig = glossary.map((g) => `${g.source}=${g.target}`).join(";");
   const tierSig = useLayer2AI ? `l2:${settings.aiProvider}:${settings.aiQuality}` : "l1:offline";
-  const cacheKey = `${tierSig}|${styleProfile}|${sourceLang}|sfx:${includeSfx}|${glossSig}|${imgUrl}`;
+  const cacheKey = `${tierSig}|${styleProfile}|${readingMode}|${imageSceneMode}|${sourceLang}|sfx:${includeSfx}|${glossSig}|${imgUrl}`;
+  const layer1BaseKey = `l1base|${imageSceneMode}|${sourceLang}|sfx:${includeSfx}|${imgUrl}`;
+  const reuseLayer1Cache = Boolean(payload.reuseLayer1Cache);
+
   if (!forceRefresh && imgUrl && IMAGE_CACHE.has(cacheKey)) {
     const quota = isPro ? null : await getFreeImageQuotaState();
     return { ok: true, blocks: IMAGE_CACHE.get(cacheKey), fromCache: true, layer: useLayer2AI ? 2 : 1, quota };
@@ -1963,6 +3161,150 @@ async function handleTranslateImage(payload, sender) {
         quota,
         error: `Bạn đã dùng hết ${quota.limit}/${quota.limit} lượt dịch ảnh miễn phí hôm nay (dịch thô Lớp 1). Quay lại ngày mai hoặc nâng cấp Pro BYOK (49k) để mở khóa không giới hạn & AI Lớp 2.`
       };
+    }
+  }
+
+  const existingContext =
+    chapterContextEnabled && tabId ? TAB_CHAPTER_CONTEXT.get(tabId) || null : null;
+
+  // Reuse Layer 1 OCR layout + original text (`sourceText`) from memory cache or content state
+  // whenever upgrading Layer 1 -> Layer 2 or changing style/glossary without re-OCRing from scratch.
+  const canReuseLayer1 = !forceRefresh || reuseLayer1Cache;
+  let cachedBase = null;
+  if (canReuseLayer1) {
+    if (imgUrl && IMAGE_LAYER1_CACHE.has(layer1BaseKey)) {
+      cachedBase = IMAGE_LAYER1_CACHE.get(layer1BaseKey);
+    } else if (reuseLayer1Cache && Array.isArray(payload.baseBlocks) && payload.baseBlocks.length > 0) {
+      const sanitized = sanitizeReusableBaseBlocks(payload.baseBlocks);
+      if (sanitized.length > 0) {
+        cachedBase = { blocks: sanitized, tileCount: 1, ocrEngine: "cached-base", missingZhPack: false };
+      }
+    }
+  }
+
+  if (cachedBase && Array.isArray(cachedBase.blocks) && cachedBase.blocks.length > 0) {
+    const startedAt = Date.now();
+    try {
+      let baseBlocks = cloneBlocksArray(cachedBase.blocks);
+      const sources = baseBlocks.map((b) => String(b.sourceText || "").trim());
+      const l1 = await translateLayer1Offline(sources, sourceLang, glossary, {
+        isOcr: true,
+        readingMode
+      });
+      baseBlocks = baseBlocks.map((b, idx) =>
+        Object.assign({}, b, {
+          translatedText: (l1.translations && l1.translations[idx]) || b.translatedText || b.sourceText,
+          detectedLang: String((l1.langs && l1.langs[idx]) || b.detectedLang || "AUTO").toUpperCase(),
+          layer: 1
+        })
+      );
+
+      if (imgUrl) {
+        setLru(
+          IMAGE_LAYER1_CACHE,
+          layer1BaseKey,
+          {
+            blocks: cloneBlocksArray(baseBlocks),
+            tileCount: cachedBase.tileCount || 1,
+            ocrEngine: cachedBase.ocrEngine || "cached-base",
+            missingZhPack: Boolean(cachedBase.missingZhPack)
+          },
+          IMAGE_LAYER1_CACHE_MAX
+        );
+      }
+
+      let finalBlocks = baseBlocks;
+      let layerUsed = 1;
+      let fallbackFromLayer2 = false;
+      let usedModel = cachedBase.ocrEngine || "offline";
+      let sceneSummary = "";
+      let layer2Error = "";
+
+      if (useLayer2AI) {
+        const preValidCount = baseBlocks.filter((b) => b && b.boxType !== "skip").length;
+        try {
+          notifyImageProgress(tabId, imgUrl, cachedBase.tileCount || 1, cachedBase.tileCount || 1, "ai");
+          const refined = await refineImageBoxesWithLayer2AI(baseBlocks, {
+            styleProfile,
+            readingMode,
+            imageSceneMode,
+            sourceLang,
+            glossary,
+            chapterContext: existingContext,
+            settings
+          });
+          const candidateBlocks = MangaUtils.filterBlocksBySfx(refined.blocks, includeSfx);
+          const postValidCount = candidateBlocks.filter((b) => b && b.boxType !== "skip").length;
+          if (preValidCount >= 2 && postValidCount < Math.ceil(preValidCount * 0.5)) {
+            layer2Error = `Layer 2 cached refine giảm còn ${postValidCount}/${preValidCount} block (<50%), giữ Lớp 1.`;
+            fallbackFromLayer2 = true;
+            layerUsed = 1;
+          } else {
+            finalBlocks = candidateBlocks;
+            if (refined.model) usedModel = refined.model;
+            if (refined.sceneSummary) sceneSummary = refined.sceneSummary;
+            layerUsed = 2;
+          }
+        } catch (batchErr) {
+          layer2Error = batchErr instanceof Error ? batchErr.message : String(batchErr);
+          vlTraceError("IMG:5-LAYER2-BATCH:CACHED-FALLBACK-TO-L1", { error: layer2Error });
+          fallbackFromLayer2 = true;
+          layerUsed = 1;
+        }
+      }
+
+      const nextContext = MangaUtils.updateChapterContext(
+        existingContext,
+        pageUrl,
+        finalBlocks,
+        sceneSummary,
+        []
+      );
+      if (chapterContextEnabled && tabId && nextContext) {
+        TAB_CHAPTER_CONTEXT.set(tabId, nextContext);
+      }
+      if (imgUrl && !fallbackFromLayer2) {
+        setLru(IMAGE_CACHE, cacheKey, finalBlocks, IMAGE_CACHE_MAX);
+      }
+
+      let quota = null;
+      if (!isPro) {
+        quota = await consumeFreeImageQuota();
+      }
+
+      return {
+        ok: true,
+        blocks: finalBlocks,
+        tileCount: cachedBase.tileCount || 1,
+        model: usedModel,
+        layer: layerUsed,
+        fallbackFromLayer2,
+        debugStats: {
+          imageSceneMode,
+          useLayer2AI,
+          tiles: cachedBase.tileCount || 1,
+          detectedBubbles: 0,
+          rawOcrLines: baseBlocks.length,
+          l1Blocks: baseBlocks.length,
+          skippedBlocks: 0,
+          visionCollageRegions: 0,
+          visionTileCalled: 0,
+          finalBlocks: finalBlocks.length,
+          layer2Error
+        },
+        missingZhPack: Boolean(cachedBase.missingZhPack),
+        ocrEngine: cachedBase.ocrEngine || "cached-base",
+        quota,
+        sceneSummary,
+        contextLines: nextContext ? nextContext.recentLines.length : 0,
+        fromCache: !useLayer2AI,
+        reusedLayer1: true,
+        latencyMs: Date.now() - startedAt
+      };
+    } catch (reuseErr) {
+      vlTraceError("IMG:LAYER1-CACHE-REUSE-ERR", {
+        error: reuseErr instanceof Error ? reuseErr.message : String(reuseErr)
+      });
     }
   }
 
@@ -2028,13 +3370,12 @@ async function handleTranslateImage(payload, sender) {
     }
   }
 
-  const existingContext =
-    chapterContextEnabled && tabId ? TAB_CHAPTER_CONTEXT.get(tabId) || null : null;
-
   try {
     const startedAt = Date.now();
     const result = await translateMangaImagePipeline(blob, fallbackBase64, mimeType, {
       styleProfile,
+      readingMode,
+      imageMode,
       sourceLang,
       glossary,
       includeSfx,
@@ -2050,6 +3391,20 @@ async function handleTranslateImage(payload, sender) {
 
     if (chapterContextEnabled && tabId && result.nextContext) {
       TAB_CHAPTER_CONTEXT.set(tabId, result.nextContext);
+    }
+
+    if (imgUrl && Array.isArray(result.layer1Blocks) && result.layer1Blocks.length > 0) {
+      setLru(
+        IMAGE_LAYER1_CACHE,
+        layer1BaseKey,
+        {
+          blocks: result.layer1Blocks,
+          tileCount: result.tileCount,
+          ocrEngine: result.ocrEngine,
+          missingZhPack: Boolean(result.missingZhPack)
+        },
+        IMAGE_LAYER1_CACHE_MAX
+      );
     }
 
     if (imgUrl && !result.fallbackFromLayer2) {
@@ -2068,6 +3423,8 @@ async function handleTranslateImage(payload, sender) {
       model: result.model,
       layer: result.layer,
       fallbackFromLayer2: Boolean(result.fallbackFromLayer2),
+      visionFallbackError: result.visionFallbackError || "",
+      debugStats: result.debugStats || null,
       missingZhPack: Boolean(result.missingZhPack),
       ocrEngine: result.ocrEngine,
       quota,
@@ -2186,6 +3543,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "vl:clear-cache") {
     TEXT_CACHE.clear();
     IMAGE_CACHE.clear();
+    IMAGE_LAYER1_CACHE.clear();
     sendResponse({ ok: true });
     return false;
   }

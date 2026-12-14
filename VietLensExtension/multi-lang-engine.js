@@ -244,7 +244,17 @@
     ["ばかり", "toàn là"],
     ["ほど", "đến mức"],
     ["くらい", "khoảng"],
-    ["ぐらい", "khoảng"]
+    ["ぐらい", "khoảng"],
+    ["って", "là"],
+    ["やしなぁ", "mà nhỉ"],
+    ["やし", "mà"],
+    ["こと", "chuyện"],
+    ["はず", "chắc chắn"],
+    ["らしい", "hình như"],
+    ["もん", "mà"],
+    ["やん", "đấy thôi"],
+    ["やろ", "chắc vậy"],
+    ["へん", "không"]
   ]);
 
   const JA_DEMONSTRATIVES = new Map([
@@ -337,7 +347,68 @@
     ["んっ", "ư..."],
     ["っっ", "hự!"],
     ["くっ", "hừ"],
-    ["ぐっ", "khự"]
+    ["ぐっ", "khự"],
+    ["まあ", "chà"],
+    ["まぁ", "chà"],
+    ["なぁ", "nhỉ"],
+    ["なあ", "nhỉ"],
+    ["わぁ", "đấy"],
+    ["わあ", "đấy"],
+    ["ウチ", "tiệm tôi"],
+    ["サービス", "khuyến mãi"],
+    ["アドバイス", "lời khuyên"],
+    ["お客さん", "quý khách"],
+    ["お得意さん", "khách quen"],
+    ["お代", "tiền công"],
+    ["代わり", "đổi lại"],
+    ["ほんま", "thật sự"],
+    ["さき", "lúc nãy"],
+    ["オイル", "dầu"],
+    ["塗りこむ", "bôi thấm"],
+    ["塗り込む", "bôi thấm"],
+    ["こむ", "vào"],
+    ["込む", "vào"],
+    ["全裸", "khỏa thân"],
+    ["拘束台", "giường trói"],
+    ["拘束", "trói chặt"],
+    ["固定する", "cố định"],
+    ["固定", "cố định"],
+    ["足の裏", "lòng bàn chân"],
+    ["痒み剤", "thuốc gây ngứa"],
+    ["自白する", "thú nhận"],
+    ["自白", "thú nhận"],
+    ["放置", "bỏ mặc"],
+    ["徹底的", "triệt để"],
+    ["甘々", "ngọt ngào"],
+    ["時折", "thỉnh thoảng"],
+    ["混ぜる", "trộn lẫn"],
+    ["錯乱", "rối loạn"],
+    ["思考", "tư duy"],
+    ["促す", "thúc giục"],
+    ["あし", "tôi"],
+    ["どーぞ", "xin mời"],
+    ["どうぞ", "xin mời"],
+    ["好きに", "tùy thích"],
+    ["ふふ", "hì hì"],
+    ["ふふっ", "hì hì"],
+    ["フフ", "hì hì"],
+    ["フフッ", "hì hì"],
+    ["使用", "sử dụng"],
+    ["完全", "hoàn toàn"],
+    ["完璧", "hoàn hảo"],
+    ["素手厳禁", "cấm chạm tay trần"],
+    ["素手", "tay trần"],
+    ["厳禁", "nghiêm cấm"],
+    ["かゆみ", "ngứa ngáy"],
+    ["感度上昇", "tăng độ nhạy cảm"],
+    ["感度", "độ nhạy"],
+    ["上昇", "tăng cao"],
+    ["超強力", "siêu mạnh"],
+    ["強力", "cực mạnh"],
+    ["媚薬粘液", "chất nhờn kích dục"],
+    ["粘液", "chất nhờn"],
+    ["にゅる", "nhầy nhụa"],
+    ["ヒュッ", "Vút!"]
   ]);
 
   const JA_PUNCT_MAP = new Map([
@@ -415,6 +486,10 @@
     _lookupDict(term, glossMap) {
       if (!term) return null;
       if (glossMap && glossMap.has(term)) return glossMap.get(term);
+      // Never map isolated single Hiragana chars (e.g. "ち", "め", "て") to random Kanji nouns ("máu", "mắt")
+      if (term.length === 1 && HIRAGANA_RE.test(term)) {
+        return JA_MANGA_CORE_MAP.has(term) ? JA_MANGA_CORE_MAP.get(term) : null;
+      }
       if (this._dict.has(term)) return this._dict.get(term);
       if (JA_MANGA_CORE_MAP.has(term)) return JA_MANGA_CORE_MAP.get(term);
       return null;
@@ -571,6 +646,24 @@
 
       // Common manga conversational expressions, idioms & loanwords
       const mangaPhrases = [
+        [/おおおお+ん[!！?？]*/g, "Ô ô ô!!"],
+        [/ウチの商品/g, "hàng của tiệm tôi"],
+        [/そういうの/g, "chuyện kiểu đó"],
+        [/その代わり/g, "đổi lại"],
+        [/やってません/g, "không làm đâu"],
+        [/困ります(?:わぁ|わ)?/g, "khó xử quá"],
+        [/試したい/g, "muốn thử"],
+        [/っちゅーことで/g, "coi như thế đi"],
+        [/はずんでもらいます/g, "phải trả hậu hĩnh đấy"],
+        [/もらいます(?:よ|わ)?/g, "sẽ nhận lấy"],
+        [/お得意さんやしなぁ/g, "vì là khách quen mà nhỉ"],
+        [/甘々な責め/g, "sự trêu chọc ngọt ngào"],
+        [/思考の錯乱/g, "rối loạn tư duy"],
+        [/好きに(?:して|どうぞ|どーぞ)?/g, "tùy thích đi"],
+        [/[ふフ]{2,}[っッ]?/g, "hì hì"],
+        [/fufu[っッ]?/gi, "hì hì"],
+        [/っちゅ[ーう]/g, "gọi là"],
+        [/そう(?:よ|だよ)/g, "ừ đấy"],
         [/あっ+やあ+…*/g, "Á á..."],
         [/^(?:あ|あっ)[、,\s…]*$/g, "Á!"],
         [/^っっ+$/g, "Hự!"],
@@ -644,11 +737,15 @@
       s = s.replace(/ですか/g, " \u0001phải không?\u0002");
       s = s.replace(/ですね/g, " \u0001nhỉ\u0002");
       s = s.replace(/ですよ/g, " \u0001đấy\u0002");
+      s = s.replace(/ますわぁ|ますよ/g, " \u0001đấy\u0002");
+      s = s.replace(/ません(?:よ|ね)?/g, " \u0001không đâu\u0002");
+      s = s.replace(/ます(?=[。！？!?\s…,.]|$)/g, "");
       s = s.replace(/です/g, "");
       s = s.replace(/(?:なんだ|のだ|んだ|だ)(?=[。！？!?\s…,.]|$)/g, "");
       s = s.replace(/(?:っ\s*て|って)/g, " ");
       s = s.replace(/(?:…|\.\.\.)\s*て(?=\s|$|[このそのあの])/g, "… ý là ");
       s = s.replace(/え(?=[？?])/g, " \u0001hả\u0002");
+      s = s.replace(/([A-Za-z])[っッ]+(?=[。！？!?\s…,.]|$)/g, "$1");
       s = s.replace(/[っ]+(?=[。！？!?\s…,.]|$)/g, "");
       return s;
     }
@@ -1228,8 +1325,13 @@
       };
     }
 
-    loadFromTexts({ vpTsv, lnTsv, hvTsv, namesTsv, namesOverrideTsv, vpSmoothTsv, javiTsv, enviTsv }) {
-      this.zh.loadFromTexts(vpTsv, lnTsv, hvTsv, namesTsv, { namesOverrideTsv, vpSmoothTsv });
+    loadFromTexts({ vpTsv, lnTsv, hvTsv, namesTsv, namesOverrideTsv, vpSmoothTsv, thuanVietTsv, thuanVietText, javiTsv, enviTsv }) {
+      this.zh.loadFromTexts(vpTsv, lnTsv, hvTsv, namesTsv, {
+        namesOverrideTsv,
+        vpSmoothTsv,
+        thuanVietTsv,
+        thuanVietText
+      });
       if (javiTsv) this.ja.loadFromText(javiTsv);
       if (enviTsv) this.en.loadFromText(enviTsv);
       this._loaded = this.zh.stats.loaded || this.ja.stats.loaded || this.en.stats.loaded;
@@ -1251,10 +1353,11 @@
           readGzipText("dict/names.tsv.gz").catch(() => ""),
           readGzipText("dict/names_override.tsv.gz").catch(() => ""),
           readGzipText("dict/vietphrase_smooth.tsv.gz").catch(() => ""),
+          readGzipText("dict/thuanviet_override.tsv.gz").catch(() => ""),
           readGzipText("dict/javi.tsv.gz").catch(() => ""),
           readGzipText("dict/envi.tsv.gz").catch(() => "")
         ])
-          .then(([vpTsv, lnTsv, hvTsv, namesTsv, namesOverrideTsv, vpSmoothTsv, javiTsv, enviTsv]) => {
+          .then(([vpTsv, lnTsv, hvTsv, namesTsv, namesOverrideTsv, vpSmoothTsv, thuanVietTsv, javiTsv, enviTsv]) => {
             this.loadFromTexts({
               vpTsv,
               lnTsv,
@@ -1262,6 +1365,7 @@
               namesTsv,
               namesOverrideTsv,
               vpSmoothTsv,
+              thuanVietTsv,
               javiTsv,
               enviTsv
             });
@@ -1280,8 +1384,9 @@
       const isOcr = Boolean(options && options.isOcr);
       const lang = detectLanguage(raw, preferredLang || "auto", options);
 
-      // Pixiv Japanese protection: if user explicitly chose Chinese ("zh") and text is Japanese (Kana), skip!
-      if (preferredLang === "zh" && lang === "ja") {
+      // Pixiv Japanese protection: on web text when user explicitly chose Chinese ("zh"), skip pure Kana;
+      // for image/OCR mode (`isOcr`), always route Japanese Kana directly to Japanese->Vietnamese (never Chinese VietPhrase).
+      if (preferredLang === "zh" && lang === "ja" && !isOcr) {
         return { text: raw, lang: "ja", skipped: true };
       }
 
@@ -1290,7 +1395,19 @@
         return { text: this.zh.translate(prepared, glossary, options) || raw, lang: "zh", normalizedSource: prepared };
       }
       if (lang === "ja") {
-        return { text: this.ja.translate(raw, glossary) || raw, lang: "ja" };
+        let preparedJa = raw;
+        if (isOcr) {
+          const jaGapRe = /([\u3040-\u30ff\u3400-\u9fff、。！？「」…・])[\s\u3000]+([\u3040-\u30ff\u3400-\u9fff、。！？「」…・])/g;
+          preparedJa = preparedJa
+            .replace(/([\u3040-\u30ff\u3400-\u9fff、,])\r?\n+([\u3040-\u30ff\u3400-\u9fff])/g, "$1$2")
+            .replace(/[\s\u3000]+([。！？!?,、])/g, "$1");
+          for (let pass = 0; pass < 4; pass++) {
+            const nextJa = preparedJa.replace(jaGapRe, "$1$2");
+            if (nextJa === preparedJa) break;
+            preparedJa = nextJa;
+          }
+        }
+        return { text: this.ja.translate(preparedJa, glossary) || raw, lang: "ja" };
       }
       if (lang === "en") {
         return { text: this.en.translate(raw, glossary) || raw, lang: "en" };

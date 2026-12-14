@@ -16,6 +16,8 @@ const DEFAULT_SETTINGS = {
   themeMode: "dark",
   displayMode: "replace",
   styleProfile: "vietphrase",
+  readingMode: "thuanviet",
+  imageMode: "auto",
   sourceLang: "auto",
   autoDomains: [],
   mangaAutoTranslate: false,
@@ -58,8 +60,11 @@ const btnTogglePage = document.getElementById("btn-toggle-page");
 const btnRetranslate = document.getElementById("btn-retranslate");
 const chkAutoDomain = document.getElementById("chk-auto-domain");
 const modeButtons = Array.from(document.querySelectorAll("#mode-group .seg-btn"));
+const readingModeButtons = Array.from(document.querySelectorAll("#reading-mode-group .seg-btn"));
+const elReadingModeHint = document.getElementById("reading-mode-hint");
 const selectStyle = document.getElementById("select-style");
 const selectLang = document.getElementById("select-lang");
+const selectImageMode = document.getElementById("select-image-mode");
 const selectQuality = document.getElementById("select-quality");
 const chkMangaAuto = document.getElementById("chk-manga-auto");
 const chkImgHover = document.getElementById("chk-img-hover");
@@ -89,6 +94,9 @@ const btnResetDevices = document.getElementById("btn-reset-devices");
 const elLicenseInfo = document.getElementById("license-info");
 const elDeviceId = document.getElementById("device-id-label");
 const elImageQuotaInfo = document.getElementById("image-quota-info");
+const elLayer2WarningBanner = document.getElementById("layer2-warning-banner");
+const elLayer2WarningText = document.getElementById("layer2-warning-text");
+const btnEnableLayer2 = document.getElementById("btn-enable-layer2");
 const elOfflineCapsInfo = document.getElementById("offline-caps-info");
 let cachedCapabilities = null;
 
@@ -170,7 +178,10 @@ function renderQuotaAndCapabilities() {
 
   if (hasLicense) {
     if (hasAiKey) {
-      elImageQuotaInfo.textContent = "Pro BYOK: Không giới hạn ảnh · Lớp 1 Offline + Lớp 2 AI.";
+      elImageQuotaInfo.textContent =
+        settings.styleProfile === "vietphrase"
+          ? "Pro BYOK: Đủ điều kiện Lớp 2 AI nhưng đang chọn chế độ chỉ dùng Lớp 1 Offline."
+          : "Pro BYOK: Không giới hạn ảnh · Đang bật Lớp 1 Offline + Lớp 2 AI (kèm Vision Fallback).";
     } else {
       elImageQuotaInfo.textContent = "Pro BYOK: Không giới hạn ảnh · Chưa có API Key (tự Pass sang Lớp 1 Offline).";
     }
@@ -181,10 +192,26 @@ function renderQuotaAndCapabilities() {
     elImageQuotaInfo.textContent = "Miễn phí: 10 lượt ảnh/ngày (chỉ dịch thô Lớp 1 Offline).";
   }
 
+  if (elLayer2WarningBanner) {
+    const isOfflineOnlyStyle = settings.styleProfile === "vietphrase";
+    elLayer2WarningBanner.classList.toggle("hidden", !isOfflineOnlyStyle);
+    if (isOfflineOnlyStyle && elLayer2WarningText) {
+      elLayer2WarningText.textContent =
+        hasLicense && hasAiKey
+          ? "Đang tắt Lớp 2 & Vision Fallback do đang chọn chế độ chỉ dùng VietPhrase offline."
+          : "Đang chọn chỉ dùng VietPhrase offline (Lớp 2 & Vision Fallback đang tắt; cần Pro + API Key để bật).";
+    }
+    if (btnEnableLayer2) {
+      btnEnableLayer2.classList.toggle("hidden", !(hasLicense && hasAiKey));
+    }
+  }
+
   if (!cachedCapabilities) return;
   const parts = [];
   const d = cachedCapabilities.dicts || {};
-  if (d.zh && d.zh.loaded) parts.push("Trung✓");
+  if (d.zh && d.zh.loaded) {
+    parts.push(d.zh.thuanVietCount > 0 ? "Trung+ThuầnViệt✓" : "Trung✓");
+  }
   if (d.ja && d.ja.loaded) parts.push("Nhật✓");
   if (d.en && d.en.loaded) parts.push("Anh✓");
 
@@ -263,8 +290,24 @@ function renderSettingsUi() {
   modeButtons.forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.mode === settings.displayMode);
   });
+  const activeReadingMode = settings.readingMode === "novel" ? "novel" : "thuanviet";
+  readingModeButtons.forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.readingMode === activeReadingMode);
+  });
+  if (elReadingModeHint) {
+    elReadingModeHint.textContent =
+      activeReadingMode === "novel"
+        ? "Đọc truyện (VietPhrase): giữ văn phong kiếm hiệp, tiên hiệp, manhua cổ trang."
+        : "Thuần Việt 100%: tối ưu web, mua sắm, Pixiv, game, đời thường.";
+  }
   selectStyle.value = settings.styleProfile;
   selectLang.value = settings.sourceLang;
+  if (selectImageMode) {
+    selectImageMode.value =
+      settings.imageMode === "ecommerce" || settings.imageMode === "comic"
+        ? settings.imageMode
+        : "auto";
+  }
   selectQuality.value = settings.aiQuality === "pro" ? "pro" : "balanced";
   chkMangaAuto.checked = Boolean(settings.mangaAutoTranslate);
   chkImgHover.checked = settings.showImageHoverButton !== false;
@@ -389,15 +432,44 @@ modeButtons.forEach((btn) => {
   });
 });
 
+readingModeButtons.forEach((btn) => {
+  btn.addEventListener("click", () => {
+    settings.readingMode = btn.dataset.readingMode === "novel" ? "novel" : "thuanviet";
+    renderSettingsUi();
+    saveSettingsAndSync();
+  });
+});
+
 selectStyle.addEventListener("change", () => {
   settings.styleProfile = selectStyle.value;
+  updateEngineBadge();
+  renderQuotaAndCapabilities();
   saveSettingsAndSync();
 });
+
+if (btnEnableLayer2) {
+  btnEnableLayer2.addEventListener("click", () => {
+    settings.styleProfile = "google-smooth";
+    selectStyle.value = "google-smooth";
+    chrome.runtime.sendMessage({ type: "vl:clear-cache" });
+    updateEngineBadge();
+    renderQuotaAndCapabilities();
+    saveSettingsAndSync();
+  });
+}
 
 selectLang.addEventListener("change", () => {
   settings.sourceLang = selectLang.value;
   saveSettingsAndSync();
 });
+
+if (selectImageMode) {
+  selectImageMode.addEventListener("change", () => {
+    settings.imageMode = selectImageMode.value;
+    chrome.runtime.sendMessage({ type: "vl:clear-cache" });
+    saveSettingsAndSync();
+  });
+}
 
 selectQuality.addEventListener("change", () => {
   settings.aiQuality = selectQuality.value;

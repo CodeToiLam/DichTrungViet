@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -550,4 +553,577 @@ test("manga regression: rejects dark coats & oversized border gutters and keeps 
   assert.equal(lockedOut.length, 2);
   assert.ok(Math.abs(lockedOut[0].bbox[1] - 800) <= 2, "Big bubble stays anchored on text");
   assert.ok(Math.abs(lockedOut[1].bbox[1] - 745) <= 2, "Small bubble stays anchored on text");
+});
+
+test("offscreen clusterDetBoxesIntoRegions merges uneven sibling columns and splits curved/pinched touching bubbles", () => {
+  // 1) Zoomed panel bubble covering ~40% area must still be detected by detectSpeechBubblesFromRgba
+  const zw = 200;
+  const zh = 280;
+  const zRgba = new Uint8ClampedArray(zw * zh * 4).fill(255);
+  for (let y = 0; y < zh; y++) {
+    for (let x = 0; x < zw; x++) {
+      const idx = (y * zw + x) * 4;
+      const inBigOval = ((x - 100) / 72) ** 2 + ((y - 140) / 118) ** 2 <= 1;
+      const v = inBigOval ? 255 : 28;
+      zRgba[idx] = v;
+      zRgba[idx + 1] = v;
+      zRgba[idx + 2] = v;
+    }
+  }
+  const zoomedBubbles = utils.detectSpeechBubblesFromRgba(zRgba, zw, zh);
+  assert.equal(zoomedBubbles.length, 1, "Close-up speech bubble (~40% area) should be detected");
+
+  // 2) Load real offscreen.js helpers in isolated VM sandbox
+  const offscreenPath = path.resolve(import.meta.dirname, "../../VietLensExtension/offscreen.js");
+  const offscreenCode = fs.readFileSync(offscreenPath, "utf8");
+  const sandbox: Record<string, any> = {
+    console,
+    Math,
+    Number,
+    String,
+    Array,
+    Boolean,
+    Object,
+    Set,
+    Map,
+    Uint8ClampedArray,
+    Uint8Array,
+    Int32Array,
+    document: { createElement: () => ({}) },
+    chrome: { runtime: { onMessage: { addListener: () => {} } } },
+    globalThis: {}
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(offscreenCode, sandbox);
+
+  const dw = 400;
+  const dh = 600;
+
+  // Case A: Tall left column + shorter right sibling column inside ONE plain white bubble -> must merge
+  const singleBubblePx = new Uint8ClampedArray(dw * dh * 4).fill(255);
+  const detSameBubble = [
+    { bbox: [130, 260, 820, 350] }, // tall left column
+    { bbox: [180, 395, 450, 445] }  // shorter right column (e.g. これを見ろ。 / ならまずは)
+  ];
+  const mergedCols = sandbox.clusterDetBoxesIntoRegions(
+    detSameBubble,
+    [],
+    dw,
+    dh,
+    { data: singleBubblePx },
+    dw,
+    dh
+  );
+  assert.equal(mergedCols.length, 1, "Shorter right column inside same bubble must merge with tall left column");
+  assert.equal(mergedCols[0].colCount, 2);
+
+  // Case B: Two touching bubbles separated by a CURVED 2px black arc -> must stay split
+  const curvedPx = new Uint8ClampedArray(dw * dh * 4).fill(255);
+  for (let y = 0; y < dh; y++) {
+    // Draw a curved diagonal dark arc between x ≈ 108..122 over y = 250..560
+    if (y >= 240 && y <= 560) {
+      const t = (y - 400) / 160;
+      const cx = Math.round(118 - 10 * t * t);
+      for (let dx = -1; dx <= 1; dx++) {
+        const pxX = cx + dx;
+        if (pxX >= 0 && pxX < dw) {
+          const off = (y * dw + pxX) * 4;
+          curvedPx[off] = 20;
+          curvedPx[off + 1] = 20;
+          curvedPx[off + 2] = 20;
+        }
+      }
+    }
+  }
+  const smallHeartBox = [560, 140, 880, 250]; // x: 56..100 px
+  const mainBubbleBox = [140, 320, 880, 480]; // x: 128..192 px
+  assert.equal(
+    sandbox.hasDarkDividerBetween({ data: curvedPx }, dw, dh, smallHeartBox, mainBubbleBox),
+    true,
+    "Curved dark outline between touching bubbles must be detected"
+  );
+  const splitCurved = sandbox.clusterDetBoxesIntoRegions(
+    [{ bbox: smallHeartBox }, { bbox: mainBubbleBox }],
+    [],
+    dw,
+    dh,
+    { data: curvedPx },
+    dw,
+    dh
+  );
+  assert.equal(splitCurved.length, 2, "Touching bubbles separated by curved outline must not merge");
+
+  // Case C: Concave top/bottom pinch between two open-throat touching ovals -> must stay split
+  const pinchPx = new Uint8ClampedArray(dw * dh * 4).fill(255);
+  // Gap center x = 200; top pinch pokes down over y = 120..240 (between 200..400 normalized = 120..240 px)
+  for (let y = 100; y <= 235; y++) {
+    for (let x = 192; x <= 208; x++) {
+      const off = (y * dw + x) * 4;
+      pinchPx[off] = 25;
+      pinchPx[off + 1] = 25;
+      pinchPx[off + 2] = 25;
+    }
+  }
+  const leftLobe = [200, 340, 820, 470];  // x: 136..188
+  const rightLobe = [180, 530, 740, 660]; // x: 212..264
+  assert.equal(
+    sandbox.hasDarkDividerBetween({ data: pinchPx }, dw, dh, leftLobe, rightLobe),
+    true,
+    "Concave pinch between touching ovals must be detected as a divider"
+  );
+});
+
+test("background Layer 2 reuses Layer 1 OCR cache, passes s+l1, and preserves exact Layer 1 bbox/order", async () => {
+  const extDir = path.resolve(import.meta.dirname, "../../VietLensExtension");
+  const bgCode = fs.readFileSync(path.join(extDir, "background.js"), "utf8");
+  const vpMod = require("../../VietLensExtension/vietphrase-engine.js");
+  const mlMod = require("../../VietLensExtension/multi-lang-engine.js");
+  const vpResolved = vpMod && vpMod.VietPhraseEngine ? vpMod : (globalThis as any).VietLensVietPhrase;
+  const mlResolved = mlMod && mlMod.MultiLangEngine ? mlMod : (globalThis as any).VietLensMultiLang;
+  const seededEngine = new mlResolved.MultiLangEngine();
+  seededEngine.loadFromTexts({
+    vpTsv: "大号被夹\tQuý danh bị kẹp\n孕婴可用\tChửa anh có thể dùng\n",
+    hvTsv: "大\tđại\n号\thiệu\n",
+    thuanVietTsv: "大号被夹\tkẹp chăn cỡ lớn\n孕婴可用\tan toàn cho mẹ và bé\n"
+  });
+
+  let capturedOpenAiPayload: any = null;
+  const storageData: Record<string, any> = {
+    vietlensSettings: {
+      aiProvider: "openai-compatible",
+      openaiBaseUrl: "https://example.invalid/v1",
+      openaiApiKey: "sk-test",
+      openaiModel: "test-model",
+      styleProfile: "google-smooth",
+      readingMode: "thuanviet",
+      sourceLang: "zh",
+      licenseKey: "PRO-TEST",
+      licenseState: { valid: true, expiresAt: Date.now() + 86400_000 }
+    }
+  };
+
+  const sandbox: Record<string, any> = {
+    console,
+    Math,
+    Number,
+    String,
+    Array,
+    Boolean,
+    Object,
+    Set,
+    Map,
+    Date,
+    Promise,
+    JSON,
+    URL,
+    Error,
+    RegExp,
+    Uint8Array,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    navigator: { userAgent: "Chrome" },
+    btoa: (s: string) => Buffer.from(s, "binary").toString("base64"),
+    atob: (s: string) => Buffer.from(s, "base64").toString("binary"),
+    importScripts: () => {},
+    VietLensMangaUtils: utils,
+    VietLensVietPhrase: vpResolved,
+    VietLensMultiLang: Object.assign({}, mlResolved, {
+      MultiLangEngine: function () {
+        return seededEngine;
+      }
+    }),
+    fetch: async (_url: string, init?: any) => {
+      const body = init && init.body ? JSON.parse(init.body) : {};
+      capturedOpenAiPayload = body;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: "test-model",
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  sceneSummary: "Ảnh sản phẩm Taobao",
+                  items: [
+                    { id: "l1-box-1", t: "**Kẹp chăn**\ncỡ lớn" },
+                    { id: "l1-box-2", t: "- An toàn cho mẹ & bé" }
+                  ]
+                })
+              }
+            }
+          ]
+        })
+      };
+    },
+    chrome: {
+      storage: {
+        local: {
+          get: async (k: string) => (k ? { [k]: storageData[k] } : storageData),
+          set: async (obj: Record<string, any>) => Object.assign(storageData, obj)
+        }
+      },
+      runtime: {
+        onInstalled: { addListener: () => {} },
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg: any) => {
+          if (msg && msg.type === "vl:offscreen-capabilities") {
+            return {
+              ok: true,
+              caps: { hasTextDetector: false, hasWasmOcr: true, hasPpocr: true }
+            };
+          }
+          return { ok: false };
+        },
+        connectNative: () => {
+          throw new Error("native messaging host not found");
+        },
+        getContexts: async () => [{ contextType: "OFFSCREEN_DOCUMENT" }]
+      },
+      offscreen: {
+        createDocument: async () => {}
+      },
+      tabs: {
+        onUpdated: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+        sendMessage: async () => {}
+      },
+      contextMenus: { onClicked: { addListener: () => {} }, create: () => {} },
+      commands: { onCommand: { addListener: () => {} } }
+    },
+    globalThis: {}
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(bgCode, sandbox);
+
+  // 1) isOfflineOcrLikelyAvailable must treat built-in WASM OCR as ready even without WinOCR/TextDetector
+  const ocrReady = await sandbox.isOfflineOcrLikelyAvailable();
+  assert.equal(ocrReady, true, "WASM OCR must keep Layer 1 OCR available when Layer 2 AI is enabled");
+
+  // 2) Reusing Layer 1 cached baseBlocks must pass BOTH s + l1 and keep exact bbox/order/colors
+  const layer1BaseBlocks = [
+    {
+      id: "l1-box-1",
+      order: 1,
+      blockType: "dialogue",
+      boxType: "bubble",
+      sourceText: "大号被夹",
+      translatedText: "Quý danh bị kẹp",
+      bbox: [120, 480, 310, 740],
+      bgColor: "rgb(255, 255, 255)",
+      textColor: "#111827",
+      lockedRegion: true
+    },
+    {
+      id: "l1-box-2",
+      order: 2,
+      blockType: "dialogue",
+      boxType: "narration",
+      sourceText: "孕婴可用",
+      translatedText: "Chửa anh có thể dùng",
+      bbox: [410, 150, 590, 430],
+      bgColor: "rgb(15, 23, 42)",
+      textColor: "#f8fafc",
+      lockedRegion: true
+    }
+  ];
+
+  const resp = await sandbox.handleTranslateImage({
+    imgUrl: "https://example.invalid/taobao-01.jpg",
+    styleProfile: "google-smooth",
+    readingMode: "thuanviet",
+    sourceLang: "zh",
+    forceRefresh: true,
+    reuseLayer1Cache: true,
+    baseBlocks: layer1BaseBlocks
+  });
+
+  assert.equal(resp.ok, true);
+  assert.equal(resp.layer, 2);
+  assert.equal(resp.reusedLayer1, true);
+  assert.equal(resp.blocks.length, 2);
+  // Exact bboxes, order & sampled colors preserved from Layer 1
+  assert.deepEqual(resp.blocks[0].bbox, [120, 480, 310, 740]);
+  assert.deepEqual(resp.blocks[1].bbox, [410, 150, 590, 430]);
+  assert.equal(resp.blocks[0].bgColor, "rgb(255, 255, 255)");
+  assert.equal(resp.blocks[1].bgColor, "rgb(15, 23, 42)");
+  assert.equal(resp.blocks[0].translatedText, "Kẹp chăn cỡ lớn");
+  assert.equal(resp.blocks[1].translatedText, "An toàn cho mẹ & bé");
+
+  // Verify AI prompt received BOTH s (original) and l1 (current engine draft)
+  const userMsg = capturedOpenAiPayload?.messages?.[1]?.content || "";
+  assert.match(userMsg, /"s":"大号被夹"/);
+  assert.match(userMsg, /"l1":"Kẹp chăn cỡ lớn"/i);
+  assert.match(userMsg, /"s":"孕婴可用"/);
+  assert.match(userMsg, /"l1":"An toàn cho mẹ và bé"/i);
+});
+
+test("detectSpeechBubblesFromRgba retains large border-touching bubbles with interior ink while rejecting blank gutters", () => {
+  const w = 220;
+  const h = 220;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    rgba[i * 4] = 95;
+    rgba[i * 4 + 1] = 100;
+    rgba[i * 4 + 2] = 110;
+    rgba[i * 4 + 3] = 255;
+  }
+
+  // Large white speech bubble touching top + right borders (y = 0..120, x = 110..220, areaRatio ~ 0.27)
+  // WITH dark handwritten strokes inside -> MUST be kept!
+  for (let y = 0; y < 120; y++) {
+    for (let x = 110; x < w; x++) {
+      const idx = (y * w + x) * 4;
+      rgba[idx] = 248;
+      rgba[idx + 1] = 248;
+      rgba[idx + 2] = 248;
+    }
+  }
+  for (let y = 26; y < 94; y++) {
+    for (let x = 135; x < 195; x++) {
+      if ((x + y) % 7 === 0 || (x >= 160 && x <= 163)) {
+        const idx = (y * w + x) * 4;
+        rgba[idx] = 15;
+        rgba[idx + 1] = 15;
+        rgba[idx + 2] = 15;
+      }
+    }
+  }
+
+  // Blank white gutter touching bottom + left borders (y = 130..220, x = 0..90) with NO interior ink -> MUST be rejected!
+  for (let y = 130; y < h; y++) {
+    for (let x = 0; x < 90; x++) {
+      const idx = (y * w + x) * 4;
+      rgba[idx] = 252;
+      rgba[idx + 1] = 252;
+      rgba[idx + 2] = 252;
+    }
+  }
+
+  const detected = utils.detectSpeechBubblesFromRgba(rgba, w, h);
+  const keptTopRight = detected.find((b: any) => b.touchesBorder && b.bbox[1] >= 450 && b.bbox[2] >= 500);
+  const leakedBottomLeft = detected.find((b: any) => b.touchesBorder && b.bbox[0] >= 550 && b.bbox[3] <= 450);
+
+  assert.ok(keptTopRight, "Large border-touching speech bubble with interior ink must be retained");
+  assert.equal(leakedBottomLeft, undefined, "Blank border-touching gutter without ink must still be rejected");
+});
+
+test("isRepetitiveOcrGarbage and isLikelySfxText catch repeated vowel/CJK OCR garbage like 'Á a a a' and '阿啊啊啊啊啊'", () => {
+  assert.equal(utils.isRepetitiveOcrGarbage("阿啊啊啊啊啊", "Á a a a a a"), true);
+  assert.equal(utils.isRepetitiveOcrGarbage("", "Á a a a a a á a a a"), true);
+  assert.equal(utils.isRepetitiveOcrGarbage("唔啊啊啊", "Ư a a a"), true);
+  assert.equal(utils.isRepetitiveOcrGarbage("", "Ư ư"), true);
+  assert.equal(utils.isLikelySfxText("阿啊啊啊啊啊", "Á a a a a a á a a a"), true);
+  assert.equal(utils.isLikelySfxText("唔啊啊啊", "Ư a a a"), true);
+
+  // Genuine normal dialogue must NOT be flagged as repetitive OCR garbage
+  assert.equal(utils.isRepetitiveOcrGarbage("とめでぇ!!", "Dừng lại điii!!"), false);
+  assert.equal(utils.isRepetitiveOcrGarbage("住手！", "Dừng tay!"), false);
+  assert.equal(utils.isRepetitiveOcrGarbage("啊", "À"), false);
+});
+
+test("expandVerticalBubbleBox expands single-occupant inBubble boxes to ~68% bubble width + ink cover padding", () => {
+  const bubbleBbox = [100, 100, 500, 500]; // width=400, height=400
+  const narrowText = [130, 270, 470, 330]; // skinny 60-unit vertical column in center
+  const expanded = utils.expandVerticalBubbleBox(narrowText, "normal", [narrowText], 0, 1.4, {
+    inBubble: true,
+    bubbleBbox,
+    bubbleClusterCount: 1,
+    isDarkBubble: false
+  });
+  const expandedW = expanded[3] - expanded[1];
+  assert.ok(expandedW >= 256 && expandedW <= 290, `Expected 64-72% of 400 = 256..288, got ${expandedW}`);
+  assert.ok(expanded[1] >= 100 + 400 * 0.14 - 0.5, "Must keep >=14% left margin inside bubble");
+  assert.ok(expanded[3] <= 500 - 400 * 0.14 + 0.5, "Must keep >=14% right margin inside bubble");
+  assert.ok(expanded[0] < narrowText[0] && expanded[2] > narrowText[2], "Must add vertical cover padding");
+});
+
+test("isOcrGarbageBlock filters outside-bubble 1-char & high-noise fragments while NEVER deleting valid Japanese sentences", () => {
+  assert.equal(utils.isOcrGarbageBlock("?", "?", false), true);
+  assert.equal(utils.isOcrGarbageBlock("ゆ", "ゆ", false), true);
+  assert.equal(utils.isOcrGarbageBlock("の", "Của", false), true);
+  assert.equal(utils.isOcrGarbageBlock("Vv? ヽ ゝ 々", "Vv? ヽ ゝ 々", false), true);
+  assert.equal(utils.isOcrGarbageBlock("Vv tun ヽ ふ ? ゝ", "Vv tun tốt ヽ ふ ? ゝ", false), true);
+
+  // Valid Japanese text with >= 4 CJK/Kana chars must NEVER be deleted even if !inBubble and residual Kana remains
+  assert.equal(utils.isOcrGarbageBlock("ふし おお まま", "ふし Nghe đây おお まま", false), false);
+  assert.equal(utils.isOcrGarbageBlock("1.対象を全裸で拘束台に固定する。", "1.対象を全裸で...", false), false);
+  assert.equal(utils.isOcrGarbageBlock("まあ、そういうこと", "Chà, đại loại vậy", false), false);
+
+  // Inside real speech bubbles, valid Kana is kept, while pure symbol / hallucination noise is dropped
+  assert.equal(utils.isOcrGarbageBlock("ゆ", "ゆ", true), false);
+  assert.equal(utils.isOcrGarbageBlock("?", "?", true), true);
+  assert.equal(utils.isOcrGarbageBlock("か", "?", true), true);
+  assert.equal(utils.isOcrGarbageBlock("?? 内", "?? Bên trong", true), true);
+  assert.equal(utils.isOcrGarbageBlock("か か 内", "?? Bên trong", true), true);
+  assert.equal(utils.isOcrGarbageBlock("Vn Ln nn 良[", "Vn Ln nn tốt[", true), true);
+  assert.equal(utils.isOcrGarbageBlock("Vv tun", "Vn Ln nn tốt[", true), true);
+  assert.equal(
+    utils.normalizeComicBoxType("sfx", "sfx", "comic", {
+      sourceText: "ヒュッ",
+      translatedText: "Vút!",
+      inBubble: true,
+      isDarkBubble: false
+    }),
+    "scream"
+  );
+});
+
+test("detectSpeechBubblesFromRgba seals 1px thin oval outline inside wide panel and keeps 3-edge scream bubble with ink", () => {
+  const w = 1280;
+  const h = 800;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  // Fill entire image white (like a comic panel)
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = 255;
+    rgba[i + 1] = 255;
+    rgba[i + 2] = 255;
+    rgba[i + 3] = 255;
+  }
+
+  // Draw a 1px dark black oval centered at (960, 400), rx=180, ry=320
+  const cx = 960;
+  const cy = 400;
+  const rx = 180;
+  const ry = 320;
+  for (let y = cy - ry - 2; y <= cy + ry + 2; y++) {
+    for (let x = cx - rx - 2; x <= cx + rx + 2; x++) {
+      const dist = ((x - cx) * (x - cx)) / (rx * rx) + ((y - cy) * (y - cy)) / (ry * ry);
+      if (dist >= 0.985 && dist <= 1.015) {
+        const idx = (y * w + x) * 4;
+        rgba[idx] = 10;
+        rgba[idx + 1] = 10;
+        rgba[idx + 2] = 10;
+      }
+    }
+  }
+  // Draw interior vertical text ink inside oval
+  for (let y = 200; y < 600; y++) {
+    for (let x = 945; x < 975; x++) {
+      if ((x + y) % 9 === 0) {
+        const idx = (y * w + x) * 4;
+        rgba[idx] = 15;
+        rgba[idx + 1] = 15;
+        rgba[idx + 2] = 15;
+      }
+    }
+  }
+
+  const detectedOval = utils.detectSpeechBubblesFromRgba(rgba, w, h);
+  assert.ok(detectedOval.length >= 1, "1px oval inside 1280x800 white panel must be sealed and detected");
+
+  // Now test a narrow 260x500 bubble touching top, bottom, and left borders (67% width) with interior ink (like おおおおおん!!)
+  const w2 = 260;
+  const h2 = 500;
+  const rgba2 = new Uint8ClampedArray(w2 * h2 * 4);
+  for (let y = 0; y < h2; y++) {
+    for (let x = 0; x < w2; x++) {
+      const idx = (y * w2 + x) * 4;
+      const inBubble = x <= 172;
+      rgba2[idx] = inBubble ? 252 : 70;
+      rgba2[idx + 1] = inBubble ? 252 : 70;
+      rgba2[idx + 2] = inBubble ? 252 : 70;
+      rgba2[idx + 3] = 255;
+      if (x >= 173 && x <= 176) {
+        rgba2[idx] = 15;
+        rgba2[idx + 1] = 15;
+        rgba2[idx + 2] = 15;
+      }
+    }
+  }
+  for (let y = 40; y < 440; y++) {
+    for (let x = 40; x < 140; x++) {
+      if ((x + y) % 8 === 0) {
+        const idx = (y * w2 + x) * 4;
+        rgba2[idx] = 15;
+        rgba2[idx + 1] = 15;
+        rgba2[idx + 2] = 15;
+      }
+    }
+  }
+  const detected3Edge = utils.detectSpeechBubblesFromRgba(rgba2, w2, h2);
+  assert.ok(detected3Edge.length >= 1, "3-edge touching scream bubble with interior ink must be kept");
+  assert.ok(Array.isArray(detectedOval[0].contour) && detectedOval[0].contour.length >= 6, "Bubble contour polygon must be extracted");
+});
+
+test("detectSpeechBubblesFromRgba rejects blank enclosed white panel gaps (>=320px) and expandVerticalBubbleBox never shifts off source text", () => {
+  const w = 360;
+  const h = 400;
+  const rgba = new Uint8ClampedArray(w * h * 4).fill(255);
+  // Draw closed panel rectangle border [20..380, 20..340] leaving an empty white left panel gap [20..380, 20..180]
+  for (let y = 20; y <= 380; y++) {
+    for (let x = 20; x <= 340; x++) {
+      const isFrame = y <= 23 || y >= 377 || x <= 23 || x >= 337 || (x >= 178 && x <= 181);
+      if (isFrame) {
+        const idx = (y * w + x) * 4;
+        rgba[idx] = 15; rgba[idx + 1] = 15; rgba[idx + 2] = 15;
+      }
+    }
+  }
+  // Draw interior text ink ONLY in the right bubble [x: 200..320, y: 60..340]
+  for (let y = 60; y < 340; y++) {
+    for (let x = 230; x < 290; x++) {
+      if ((x + y) % 8 === 0) {
+        const idx = (y * w + x) * 4;
+        rgba[idx] = 15; rgba[idx + 1] = 15; rgba[idx + 2] = 15;
+      }
+    }
+  }
+  const detected = utils.detectSpeechBubblesFromRgba(rgba, w, h);
+  const blankLeft = detected.find((b: any) => (b.bbox[1] + b.bbox[3]) / 2 < 450);
+  assert.equal(blankLeft, undefined, "Blank white panel gap with 0 ink must NOT be detected as speech bubble");
+
+  // Even if an offset bubbleBbox is passed, expandVerticalBubbleBox never shrinks past original [x1..x2]
+  const srcBox = [100, 185, 400, 205];
+  const expanded = utils.expandVerticalBubbleBox(srcBox, "normal", [srcBox], 0, 1.4, {
+    inBubble: true,
+    bubbleBbox: [40, 45, 440, 195],
+    bubbleClusterCount: 1,
+    isDarkBubble: false
+  });
+  assert.ok(expanded[1] <= 185 && expanded[3] >= 205, "Must never shift box off its own original text [185..205]");
+
+  // Bright oval bubble surrounded by dark green/purple corners MUST still sample bright white paper, not dark corners
+  const sw = 120;
+  const sh = 160;
+  const sRgba = new Uint8ClampedArray(sw * sh * 4);
+  for (let y = 0; y < sh; y++) {
+    for (let x = 0; x < sw; x++) {
+      const idx = (y * sw + x) * 4;
+      const dist = ((x - 60) / 52) ** 2 + ((y - 80) / 74) ** 2;
+      if (dist <= 1) {
+        sRgba[idx] = 254; sRgba[idx + 1] = 254; sRgba[idx + 2] = 254;
+      } else {
+        // Dark teal/purple outside oval
+        sRgba[idx] = 20; sRgba[idx + 1] = 45; sRgba[idx + 2] = 42;
+      }
+      sRgba[idx + 3] = 255;
+    }
+  }
+  const sampled = utils.sampleBubbleColorsFromRgba(sRgba, sw, sh, [50, 50, 950, 950], {
+    boxType: "bubble",
+    inBubble: true,
+    isDarkBubble: false
+  });
+  assert.equal(sampled.isDarkBg, false, "Bright oval speech bubble must never be colored dark from corner background");
+  assert.equal(sampled.textColor, "#111827");
+});
+
+test("isRepetitiveOcrGarbage and filterBlocksBySfx preserve elongated Hiragana scream with exclamation like おおおおおん!!", () => {
+  assert.equal(utils.isRepetitiveOcrGarbage("おおおおおん!!", "Ô ô ô!!"), false);
+  assert.equal(utils.isLikelySfxText("おおおおおん!!", "Ô ô ô!!"), false);
+  const kept = utils.filterBlocksBySfx(
+    [{ id: "1", text: "Ô ô ô!!", sourceText: "おおおおおん!!", boxType: "scream", inBubble: true }],
+    false
+  );
+  assert.equal(kept.length, 1);
+  assert.equal(
+    utils.normalizeComicBoxType("sfx", "dialogue", "comic", {
+      sourceText: "はずんでもらいますよ？",
+      translatedText: "Phải trả hậu hĩnh đấy nhé?",
+      inBubble: true
+    }),
+    "normal"
+  );
 });

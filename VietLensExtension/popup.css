@@ -223,6 +223,10 @@ body {
   border-radius: 8px;
 }
 
+.segmented.segmented-2 {
+  grid-template-columns: repeat(2, 1fr);
+}
+
 .seg-btn {
   border: none;
   border-radius: 6px;
@@ -286,6 +290,26 @@ body {
   font-size: 11px;
   color: var(--text-soft);
   line-height: 1.4;
+}
+
+.warn-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.warn-banner .btn-small {
+  flex-shrink: 0;
+  padding: 4px 8px;
+  font-size: 11px;
 }
 
 .details-box {

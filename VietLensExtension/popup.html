@@ -46,6 +46,18 @@
         </div>
       </div>
 
+      <!-- Reading Mode / Dictionary Style Profile -->
+      <div class="field">
+        <div class="field-label">Văn phong từ điển &amp; AI</div>
+        <div class="segmented segmented-2" id="reading-mode-group" role="group" aria-label="Chế độ văn phong">
+          <button type="button" data-reading-mode="thuanviet" class="seg-btn active">Thuần Việt</button>
+          <button type="button" data-reading-mode="novel" class="seg-btn">Đọc truyện (VP)</button>
+        </div>
+        <div id="reading-mode-hint" class="micro-note">
+          Thuần Việt 100%: tối ưu web, mua sắm, Pixiv, game, đời thường.
+        </div>
+      </div>
+
       <!-- Style & Language -->
       <div class="two-col">
         <div class="field">
@@ -78,8 +90,21 @@
         <div id="image-quota-info" class="micro-note">
           Miễn phí: 10 ảnh/ngày (dịch thô Lớp 1 Offline). Pro: Mở khóa Lớp 2 AI.
         </div>
+        <div id="layer2-warning-banner" class="warn-banner hidden">
+          <span id="layer2-warning-text">Đang tắt Lớp 2 &amp; Vision Fallback do đang chọn chế độ chỉ dùng VietPhrase offline.</span>
+          <button id="btn-enable-layer2" type="button" class="btn-small">Bật 2 lớp AI</button>
+        </div>
         <div id="offline-caps-info" class="micro-note">
           Đang kiểm tra từ điển Trung · Nhật · Anh &amp; OCR offline...
+        </div>
+
+        <div class="field">
+          <div class="field-label">Chế độ dịch ảnh</div>
+          <select id="select-image-mode" class="select">
+            <option value="auto">Tự động theo trang (Taobao / Pixiv)</option>
+            <option value="ecommerce">Thương mại (Taobao / 1688 / Tmall)</option>
+            <option value="comic">Truyện &amp; Minh họa (Pixiv / Manga)</option>
+          </select>
         </div>
 
         <div class="field">
@@ -108,7 +133,7 @@
         </label>
         <label class="checkbox-row">
           <input id="chk-include-sfx" type="checkbox" />
-          <span>Hiện cả tiếng động vẽ tay (SFX)</span>
+          <span>Dịch SFX (chú thích cạnh nét vẽ gốc)</span>
         </label>
 
         <div class="context-row">

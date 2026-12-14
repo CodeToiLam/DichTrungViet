@@ -25,6 +25,23 @@
   transition: opacity 160ms ease;
 }
 
+.vl-ext-vn-wrap {
+  word-break: normal !important;
+  overflow-wrap: normal !important;
+  -webkit-line-break: normal !important;
+}
+
+.vl-ext-vn-nowrap-fix {
+  white-space: nowrap !important;
+  word-break: normal !important;
+  overflow-wrap: normal !important;
+  width: auto !important;
+  min-width: max-content !important;
+  max-width: none !important;
+  flex-shrink: 0 !important;
+  writing-mode: horizontal-tb !important;
+}
+
 #vl-ext-overlay-portal {
   position: absolute;
   top: 0;
@@ -50,7 +67,7 @@
   position: absolute;
   box-sizing: border-box;
   background: var(--vl-bubble-bg-css, var(--vl-bubble-bg));
-  color: var(--vl-bubble-fg);
+  color: var(--vl-bubble-fg) !important;
   border: none;
   border-radius: 10px;
   padding: 6%;
@@ -58,7 +75,7 @@
   align-items: center;
   justify-content: center;
   text-align: center;
-  font-family: "Be Vietnam Pro", "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-family: "Be Vietnam Pro", "Nunito", "Comic Neue", "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
   font-weight: 600;
   line-height: 1.22;
   letter-spacing: -0.01em;
@@ -67,20 +84,79 @@
   white-space: pre-line;
   overflow: hidden;
   cursor: pointer;
-  /* Crisp 1px feathering matching bubble paper with zero outer cloud spillover */
-  box-shadow: 0 0 1px 0 var(--vl-bubble-bg);
+  /* Soft 2px feathering matching bubble paper to cover stray edge ink without outer spillover */
+  box-shadow: 0 0 2px 1px var(--vl-bubble-bg);
   pointer-events: auto;
   user-select: text;
   transition: opacity 130ms ease;
 }
 
+/* Full speech-bubble interior fill hugging detected border */
+.vl-ext-bubble-mask {
+  position: absolute;
+  pointer-events: none;
+  box-sizing: border-box;
+  z-index: 1;
+  transition: opacity 130ms ease;
+}
+
+.vl-ext-img-layer.vl-peeking-original .vl-ext-bubble-mask,
 .vl-ext-img-layer.vl-peeking-original .vl-ext-img-bubble {
   opacity: 0 !important;
   pointer-events: none !important;
 }
 
-.vl-ext-img-bubble.vl-bubble-dialogue {
-  border-radius: 36% / 28%;
+/* Text container centered over original text inside an already-masked speech bubble */
+.vl-ext-img-bubble.vl-bubble-masked-text,
+.vl-ext-img-bubble.vl-bubble-masked-text.vl-box-normal {
+  background: transparent !important;
+  box-shadow: none !important;
+  z-index: 2;
+  padding: 3% 5%;
+}
+
+.vl-ext-img-bubble.vl-bubble-masked-text::before,
+.vl-ext-img-bubble.vl-bubble-masked-text.vl-box-normal::before {
+  display: none !important;
+}
+
+.vl-ext-img-bubble.vl-bubble-dialogue,
+.vl-ext-img-bubble.vl-box-normal {
+  background: transparent;
+  box-shadow: none;
+  border-radius: 48% / 42%;
+  padding: 7% 9%;
+  overflow: visible;
+  isolation: isolate;
+}
+
+.vl-ext-img-bubble.vl-bubble-dialogue::before,
+.vl-ext-img-bubble.vl-box-normal::before {
+  content: "";
+  position: absolute;
+  inset: -2% -1%;
+  border-radius: 50% / 44%;
+  background: var(--vl-bubble-bg-css, var(--vl-bubble-bg));
+  -webkit-mask-image: radial-gradient(ellipse 98% 98% at 50% 50%, #000 72%, rgba(0, 0, 0, 0.84) 86%, transparent 100%);
+  mask-image: radial-gradient(ellipse 98% 98% at 50% 50%, #000 72%, rgba(0, 0, 0, 0.84) 86%, transparent 100%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.vl-ext-img-bubble.vl-box-scream {
+  font-weight: 800;
+  font-style: italic;
+  text-transform: uppercase;
+  letter-spacing: 0.01em;
+  paint-order: stroke fill;
+  -webkit-text-stroke: 1.5px var(--vl-bubble-bg, #ffffff);
+}
+
+.vl-ext-img-bubble.vl-box-whisper {
+  font-weight: 500;
+  font-style: italic;
+  letter-spacing: 0;
+  opacity: 0.92;
 }
 
 .vl-ext-img-bubble.vl-bubble-narration {
@@ -95,22 +171,26 @@
   box-shadow: 0 0 1px 0 var(--vl-bubble-bg);
 }
 
-.vl-ext-img-bubble.vl-bubble-sfx {
+.vl-ext-img-bubble.vl-bubble-sfx,
+.vl-ext-img-bubble.vl-box-sfx {
   background: transparent;
   box-shadow: none;
   border-radius: 4px;
+  padding: 2px 4px;
+  overflow: visible;
+  color: var(--vl-sfx-fg, #0f172a);
   font-weight: 800;
   font-style: italic;
-  text-transform: uppercase;
-  text-shadow:
-    -1.5px -1.5px 0 var(--vl-bubble-bg),
-    1.5px -1.5px 0 var(--vl-bubble-bg),
-    -1.5px 1.5px 0 var(--vl-bubble-bg),
-    1.5px 1.5px 0 var(--vl-bubble-bg),
-    0 2px 6px rgba(0, 0, 0, 0.35);
+  line-height: 1.15;
+  paint-order: stroke fill;
+  -webkit-text-stroke: 3px var(--vl-sfx-stroke, #ffffff);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.38);
 }
 
 .vl-ext-bubble-inner {
+  position: relative;
+  z-index: 1;
+  color: inherit !important;
   display: block;
   width: 100%;
   max-height: 100%;

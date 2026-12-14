@@ -35,8 +35,9 @@ function loadRealEngine() {
   const hvTsv = readOptionalGz(dictDir, "hanviet.tsv.gz");
   const namesTsv = readOptionalGz(dictDir, "names.tsv.gz");
   const namesOverrideTsv = readOptionalGz(dictDir, "names_override.tsv.gz");
+  const thuanVietTsv = readOptionalGz(dictDir, "thuanviet_override.tsv.gz");
   const engine = new VietPhraseEngine();
-  engine.loadFromTexts(vpTsv, lnTsv, hvTsv, namesTsv, { namesOverrideTsv });
+  engine.loadFromTexts(vpTsv, lnTsv, hvTsv, namesTsv, { namesOverrideTsv, thuanVietTsv });
   return { engine, hasFullVp };
 }
 
@@ -226,4 +227,48 @@ test("VietPhraseEngine translates manhua dialogue, e-commerce UI, and conditiona
   assert.match(story, /thì,/i);
   assert.doesNotMatch(story, /lời của ta/i);
   assert.doesNotMatch(story, /[{}|]/);
+});
+
+test("VietPhraseEngine separates ThuanViet mode from Novel mode cleanly and converts currency/large numbers", () => {
+  const { engine } = loadRealEngine();
+  assert.ok(engine.stats.thuanVietCount >= 600, "Expected 600+ ThuanViet Override entries");
+
+  // E-commerce & Taobao phrases in ThuanViet mode vs Novel mode
+  assert.match(engine.translate("大号被夹", [], { readingMode: "thuanviet" }), /kẹp chăn cỡ lớn/i);
+  assert.match(engine.translate("孕婴可用", [], { readingMode: "thuanviet" }), /an toàn cho mẹ và bé/i);
+  assert.match(engine.translate("烘被除螨", [], { readingMode: "thuanviet" }), /sấy chăn diệt mạt bụi/i);
+  assert.match(engine.translate("控温10元", [], { readingMode: "thuanviet" }), /chỉnh nhiệt độ 10 Tệ/i);
+  assert.match(engine.translate("上号秒发", [], { readingMode: "thuanviet" }), /vào tài khoản giao ngay/i);
+  assert.match(engine.translate("DOU音币", [], { readingMode: "thuanviet" }), /xu Douyin/i);
+
+  // Literary Han-Viet style must stay intact in Novel mode while converted in ThuanViet mode
+  const novelVoice = engine.translate("她的声音和身影", [], { readingMode: "novel" });
+  const tvVoice = engine.translate("她的声音和身影", [], { readingMode: "thuanviet" });
+  assert.match(novelVoice, /thanh âm/i);
+  assert.match(novelVoice, /thân ảnh/i);
+  assert.match(tvVoice, /giọng nói/i);
+  assert.match(tvVoice, /bóng dáng/i);
+
+  // Currency & large Chinese numbers without breaking idioms
+  assert.match(engine.translate("1万元", [], { readingMode: "thuanviet" }), /10 nghìn Tệ/i);
+  assert.match(engine.translate("1万元", [], { readingMode: "novel" }), /1 vạn tệ/i);
+  assert.match(engine.translate("1千万粉丝", [], { readingMode: "thuanviet" }), /10 triệu/i);
+  assert.match(engine.translate("千万不要", [], { readingMode: "thuanviet" }), /tuyệt đối đừng/i);
+  assert.match(engine.translate("10元", [], { readingMode: "novel" }), /10 tệ/i);
+
+  // Expanded Danbooru/Pixiv/ACGN/NSFW & modern internet slang coverage
+  assert.ok(engine.stats.namesOverrideCount >= 10_000, "Expected 10k+ Names Override entries");
+  assert.ok(engine.stats.thuanVietCount >= 7_000, "Expected 7k+ ThuanViet entries");
+  assert.match(engine.translate("步兵 无修 圣光", [], { readingMode: "thuanviet" }), /không che.*bản không che.*tia sáng che/i);
+  assert.match(engine.translate("生肉 熟肉", [], { readingMode: "thuanviet" }), /bản raw chưa dịch.*bản đã dịch/i);
+  assert.match(engine.translate("扶她 阿黑颜 后入式", [], { readingMode: "thuanviet" }), /futa.*ahegao.*tư thế doggy/i);
+  assert.match(engine.translate("社死 摸鱼 内卷 大模型", [], { readingMode: "thuanviet" }), /quê muốn độn thổ.*trốn việc.*cày đua.*LLM/i);
+  assert.match(engine.translate("碧蓝档案的博丽灵梦和雷电将军", [], { readingMode: "thuanviet" }), /Blue Archive.*Hakurei Reimu.*Raiden Shogun/);
+
+  // Taobao categories, brands & measure words must never be hijacked by ACGN synonyms or Norse gods
+  assert.match(engine.translate("女鞋 / 男鞋 / 运动鞋", [], { readingMode: "thuanviet" }), /Giày nữ \/ giày nam \/ giày thể thao/i);
+  assert.match(engine.translate("女装 / 男装 / 童装", [], { readingMode: "thuanviet" }), /Thời trang nữ \/ thời trang nam \/ thời trang trẻ em/i);
+  assert.doesNotMatch(engine.translate("女装", [], { readingMode: "thuanviet" }), /giả trang/i);
+  assert.match(engine.translate("维达超韧软抽纸100抽 实惠装 瓶装", [], { readingMode: "thuanviet" }), /Vinda.*100 tờ.*gói tiết kiệm.*đóng chai/i);
+  assert.match(engine.translate("维达", [], { readingMode: "novel" }), /Vidar/);
 });

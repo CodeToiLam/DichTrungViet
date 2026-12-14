@@ -99,6 +99,18 @@ test("Japanese offline engine handles deconjugation, possessive swap, Shinjitai 
   assert.doesNotMatch(j3.text, /[桜駅]/);
 
   assert.equal(katakanaToRomaji("ドラゴン"), "doragon");
+
+  // Casual manga dialogue, Kansai-ben, Katakana words, and elongated Hiragana scream
+  const j4 = engine.translate("ウチの商品を、ウチで試したいって？", "ja", [], { isOcr: true });
+  assert.doesNotMatch(j4.text, /uchi|たい/i);
+  const j5 = engine.translate("おおおおおん!!", "ja", [], { isOcr: true });
+  assert.match(j5.text, /Ô ô/i);
+  const j6 = engine.translate("サービスっちゅーことで。その代わり、お代はしっかりはずんでもらいますよ？", "ja", [], { isOcr: true });
+  assert.doesNotMatch(j6.text, /saabisu|っちゅ|ます|はずんで/i);
+  const j7 = engine.translate("… まあ、お 得意 さん やし なぁ\nサービス っちゅー こと で。\nその 代わり、お 代 は しっかり\nはず んで も らい ます よ？", "ja", [], { isOcr: true });
+  assert.doesNotMatch(j7.text, /saabisu|máu|まあ|なぁ|はず|ます/i);
+  const j8 = engine.translate("好きにどーぞ。フフッ", "ja", [], { isOcr: true });
+  assert.doesNotMatch(j8.text, /どーぞ|フフ/);
 });
 
 test("English offline engine handles contractions, lemmatization, phrasal expressions, and adj-noun swap", () => {

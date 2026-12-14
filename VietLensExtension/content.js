@@ -30,6 +30,8 @@
   var settings = {
     displayMode: "replace",
     styleProfile: "vietphrase",
+    readingMode: "thuanviet",
+    imageMode: "auto",
     sourceLang: "auto",
     autoDomains: [],
     mangaAutoTranslate: false,
@@ -227,7 +229,7 @@
   }
 
   function makeCacheKey(text) {
-    return settings.styleProfile + "|" + settings.sourceLang + "|" + text;
+    return settings.styleProfile + "|" + (settings.readingMode || "thuanviet") + "|" + settings.sourceLang + "|" + text;
   }
 
   function isSkippedElement(el) {
@@ -292,6 +294,48 @@
     entry.bilingualNode = null;
   }
 
+  function applyNarrowInlineFix(el, text, origCore) {
+    if (!el || !el.classList || !text || text.length > 26 || /\n/.test(text)) return;
+    if (origCore && origCore.length > 10) return;
+    if (
+      BLOCK_TAGS.has(el.tagName) &&
+      el.querySelector &&
+      el.querySelector("p,div,ul,ol,table,section,article,h1,h2,h3,h4,h5,h6")
+    ) {
+      return;
+    }
+    try {
+      var rect = el.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.width >= 120) return;
+      var cs = window.getComputedStyle(el);
+      var fontSize = parseFloat(cs.fontSize) || 12;
+      var lineH = parseFloat(cs.lineHeight);
+      if (!Number.isFinite(lineH) || lineH <= 0) lineH = fontSize * 1.35;
+      var wrappedTall =
+        rect.height > lineH * 2.25 ||
+        (rect.width < 52 && rect.height > rect.width * 1.45);
+      if (wrappedTall) {
+        el.classList.add("vl-ext-vn-nowrap-fix");
+        var parent = el.parentElement;
+        if (
+          parent &&
+          parent.classList &&
+          (parent.tagName === "A" ||
+            parent.tagName === "SPAN" ||
+            parent.tagName === "BUTTON" ||
+            parent.tagName === "LI")
+        ) {
+          var pRect = parent.getBoundingClientRect();
+          if (pRect && pRect.width > 0 && pRect.width < 120 && pRect.height > lineH * 2.25) {
+            parent.classList.add("vl-ext-vn-nowrap-fix");
+          }
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
   function applyEntryDisplay(entry) {
     isApplyingTranslation++;
     try {
@@ -315,6 +359,11 @@
         }
         if (!pageActive || settings.displayMode === "original" || !entry.translated) {
           removeBilingualNode(entry);
+          entry.parentEl.classList.remove("vl-ext-vn-wrap");
+          entry.parentEl.classList.remove("vl-ext-vn-nowrap-fix");
+          if (entry.parentEl.parentElement && entry.parentEl.parentElement.classList) {
+            entry.parentEl.parentElement.classList.remove("vl-ext-vn-nowrap-fix");
+          }
           for (var g = 0; g < entry.nodes.length; g++) {
             var gn = entry.nodes[g];
             if (gn.node && gn.node.parentNode && gn.node.nodeValue !== gn.originalRaw) {
@@ -326,6 +375,7 @@
 
         if (settings.displayMode === "replace") {
           removeBilingualNode(entry);
+          entry.parentEl.classList.add("vl-ext-vn-wrap");
           var firstNode = entry.nodes[0];
           var replacedGroup = entry.lead + entry.translated + entry.trail;
           if (firstNode.node && firstNode.node.parentNode && firstNode.node.nodeValue !== replacedGroup) {
@@ -337,6 +387,7 @@
               trailNode.node.nodeValue = "";
             }
           }
+          applyNarrowInlineFix(entry.parentEl, entry.translated, entry.core);
           return;
         }
 
@@ -370,6 +421,13 @@
 
       if (!pageActive || settings.displayMode === "original" || !entry.translated) {
         removeBilingualNode(entry);
+        if (entry.parentEl && entry.parentEl.classList) {
+          entry.parentEl.classList.remove("vl-ext-vn-wrap");
+          entry.parentEl.classList.remove("vl-ext-vn-nowrap-fix");
+          if (entry.parentEl.parentElement && entry.parentEl.parentElement.classList) {
+            entry.parentEl.parentElement.classList.remove("vl-ext-vn-nowrap-fix");
+          }
+        }
         if (entry.node.nodeValue !== entry.originalRaw) {
           entry.node.nodeValue = entry.originalRaw;
         }
@@ -378,10 +436,14 @@
 
       if (settings.displayMode === "replace") {
         removeBilingualNode(entry);
+        if (entry.parentEl && entry.parentEl.classList) {
+          entry.parentEl.classList.add("vl-ext-vn-wrap");
+        }
         var replaced = entry.lead + entry.translated + entry.trail;
         if (entry.node.nodeValue !== replaced) {
           entry.node.nodeValue = replaced;
         }
+        applyNarrowInlineFix(entry.parentEl, entry.translated, entry.core);
         return;
       }
 
@@ -506,6 +568,7 @@
         type: "vl:translate-texts",
         texts: batchTexts,
         styleProfile: settings.styleProfile,
+        readingMode: settings.readingMode || "thuanviet",
         sourceLang: settings.sourceLang,
         glossary: settings.glossary
       },
@@ -977,10 +1040,12 @@
     applyAllDisplayModes();
   }
 
-  function retranslateTranslatedImages() {
+  function retranslateTranslatedImages(reuseLayer1Layout) {
     trackedImages.forEach(function (st, img) {
       if (st && st.translated && !st.loading) {
-        translateSingleImage(img, true);
+        translateSingleImage(img, true, null, {
+          reuseLayer1Layout: Boolean(reuseLayer1Layout)
+        });
       }
     });
   }
@@ -1099,16 +1164,21 @@
    * Auto-fit typography with 8% (6–10%) safe padding, word-based wrapText,
    * and bottom descender clearance so Vietnamese text never splits mid-word or clips.
    */
-  function fitBubbleTypography(div, innerSpan, boxW, boxH, initialFontPx, rawText) {
+  function fitBubbleTypography(div, innerSpan, boxW, boxH, initialFontPx, rawText, fitOpts) {
+    var opts = fitOpts || {};
     var text = String(rawText != null ? rawText : innerSpan.textContent || "").trim();
     if (!text) return text;
+    if (opts.uppercase) {
+      text = text.toUpperCase();
+    }
 
     var isTinyBox = boxW < 48 || boxH < 40;
     var isSmallBox = boxW < 76 || boxH < 56;
     var minFont = isTinyBox ? 4.5 : isSmallBox ? 4.8 : 5.5;
-    var maxCap = Math.max(14, Math.min(22, boxH * 0.26));
+    var maxCapScale = Number(opts.maxCapScale) > 0 ? Number(opts.maxCapScale) : 1;
+    var maxCap = Math.max(14, Math.min(28, boxH * 0.28 * maxCapScale));
     var maxFont = Math.max(minFont, Math.min(maxCap, initialFontPx));
-    var paddingRatio = isSmallBox ? 0.08 : 0.06;
+    var paddingRatio = opts.paddingRatio != null ? Number(opts.paddingRatio) : isSmallBox ? 0.08 : 0.06;
     var minPadPx = isTinyBox ? 1 : 2;
     var padX = Math.max(minPadPx, Math.round(boxW * paddingRatio));
     var padY = Math.max(minPadPx, Math.round(boxH * paddingRatio));
@@ -1116,8 +1186,9 @@
 
     var ctx = getMeasureTextContext();
     var cs = window.getComputedStyle ? window.getComputedStyle(div) : null;
-    var fontFamily = (cs && cs.fontFamily) || '"Be Vietnam Pro", "Segoe UI", system-ui, sans-serif';
+    var fontFamily = (cs && cs.fontFamily) || '"Be Vietnam Pro", "Nunito", "Comic Neue", "Segoe UI", system-ui, sans-serif';
     var fontWeight = (cs && cs.fontWeight) || "600";
+    var fontStyle = (cs && cs.fontStyle) || "normal";
 
     var applyCandidate = function (fontPx) {
       var lh = fontPx <= 10.5 ? 1.2 : 1.24;
@@ -1125,7 +1196,7 @@
       div.style.lineHeight = String(lh);
       var availW = Math.max(8, (div.clientWidth || boxW) - padX * 2);
       if (ctx) {
-        ctx.font = fontWeight + " " + fontPx.toFixed(1) + "px " + fontFamily;
+        ctx.font = fontStyle + " " + fontWeight + " " + fontPx.toFixed(1) + "px " + fontFamily;
       }
       var lines = wrapTextByWords(ctx, text, availW);
       var wrapped = lines.join("\n");
@@ -1198,7 +1269,25 @@
     return bestWrapped;
   }
 
+  function cssColorLuminance(cssStr) {
+    if (!cssStr) return 1;
+    var m = String(cssStr).match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+    if (m) {
+      return (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255;
+    }
+    var hex = String(cssStr).trim().match(/^#([0-9a-f]{6})$/i);
+    if (hex) {
+      var n = parseInt(hex[1], 16);
+      return (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
+    }
+    return 1;
+  }
+
   function renderImageBubbles(img, state) {
+    var oldMasks = state.layer.querySelectorAll(".vl-ext-bubble-mask");
+    for (var m = 0; m < oldMasks.length; m++) {
+      oldMasks[m].remove();
+    }
     var oldBubbles = state.layer.querySelectorAll(".vl-ext-img-bubble");
     for (var i = 0; i < oldBubbles.length; i++) {
       oldBubbles[i].remove();
@@ -1211,17 +1300,113 @@
     var rect = img.getBoundingClientRect();
     var imgW = rect.width || 600;
     var imgH = rect.height || 800;
+    var utils = globalThis.VietLensMangaUtils;
+    var drawnBubbleMasks = new Set();
+    var targetComicFontPx = Math.max(12.5, Math.min(17.5, Math.round(imgW * 0.0145 * 10) / 10));
+
+    // Track occupied bubble boxes so SFX callout labels never overlap speech bubbles
+    var occupiedBboxes = [];
+    for (var k = 0; k < state.blocks.length; k++) {
+      var ob = state.blocks[k];
+      if (!ob || !Array.isArray(ob.bbox) || ob.bbox.length < 4) continue;
+      var obt = String(ob.boxType || "").toLowerCase();
+      var oblk = String(ob.blockType || "").toLowerCase();
+      if (obt === "skip" || oblk === "skip" || obt === "sfx" || oblk === "sfx") continue;
+      occupiedBboxes.push(ob.bbox);
+    }
 
     for (var j = 0; j < state.blocks.length; j++) {
       var b = state.blocks[j];
       if (!b || !Array.isArray(b.bbox) || b.bbox.length < 4) continue;
       var blockType = String(b.blockType || "dialogue").toLowerCase();
-      if (!settings.includeSfx && blockType === "sfx") continue;
+      var boxType = String(b.boxType || "").toLowerCase();
+      if (boxType === "skip" || blockType === "skip") continue;
+      var isSfx = boxType === "sfx" || blockType === "sfx";
+      if (!settings.includeSfx && isSfx) continue;
 
-      var y1 = b.bbox[0],
-        x1 = b.bbox[1],
-        y2 = b.bbox[2],
-        x2 = b.bbox[3];
+      var text = String(b.translatedText || "").trim();
+      if (!text) continue;
+
+      var isDialogueShape = !isSfx && boxType !== "narration" && boxType !== "banner";
+      var hasFullBubbleMask =
+        isDialogueShape &&
+        b.inBubble &&
+        Array.isArray(b.bubbleBbox) &&
+        b.bubbleBbox.length >= 4;
+
+      var renderBbox = b.bbox;
+      if (isSfx && utils && typeof utils.computeSfxAnnotationPlacement === "function") {
+        renderBbox = utils.computeSfxAnnotationPlacement(b.bbox, occupiedBboxes, text.length);
+        occupiedBboxes.push(renderBbox);
+      } else if (hasFullBubbleMask) {
+        // Draw solid border-hugging mask covering the whole speech bubble interior ONCE
+        var bb = b.bubbleBbox;
+        var maskKey = bb.join(",");
+        var maskBg = settings.adaptiveBubbleColors && b.bgColor ? b.bgColor : "rgb(255, 255, 255)";
+        if (!b.isDarkBubble && cssColorLuminance(maskBg) < 0.55) {
+          maskBg = "rgb(255, 255, 255)";
+        }
+        if (!drawnBubbleMasks.has(maskKey)) {
+          drawnBubbleMasks.add(maskKey);
+          var mTopPct = Math.max(0, bb[0] / 10);
+          var mLeftPct = Math.max(0, bb[1] / 10);
+          var mHeightPct = Math.max(1.4, (bb[2] - bb[0]) / 10);
+          var mWidthPct = Math.max(1.4, (bb[3] - bb[1]) / 10);
+          var maskDiv = document.createElement("div");
+          maskDiv.className = "vl-ext-bubble-mask";
+          maskDiv.setAttribute("data-vl-skip", "1");
+          maskDiv.style.left = mLeftPct.toFixed(2) + "%";
+          maskDiv.style.top = mTopPct.toFixed(2) + "%";
+          maskDiv.style.width = mWidthPct.toFixed(2) + "%";
+          maskDiv.style.height = mHeightPct.toFixed(2) + "%";
+          maskDiv.style.background = maskBg;
+          if (Array.isArray(b.bubbleContour) && b.bubbleContour.length >= 6 && bb[2] > bb[0] && bb[3] > bb[1]) {
+            var polyPts = [];
+            for (var pIdx = 0; pIdx < b.bubbleContour.length; pIdx++) {
+              var pt = b.bubbleContour[pIdx];
+              var pxPct = Math.max(0, Math.min(100, ((pt[1] - bb[1]) / (bb[3] - bb[1])) * 100));
+              var pyPct = Math.max(0, Math.min(100, ((pt[0] - bb[0]) / (bb[2] - bb[0])) * 100));
+              polyPts.push(pxPct.toFixed(1) + "% " + pyPct.toFixed(1) + "%");
+            }
+            maskDiv.style.clipPath = "polygon(" + polyPts.join(", ") + ")";
+          } else {
+            maskDiv.style.borderRadius = "48% / 44%";
+          }
+          state.layer.appendChild(maskDiv);
+        }
+
+        // Center text cleanly around original text anchor while fitting safely inside the filled speech bubble
+        var anchor = Array.isArray(b.sourceAnchorBbox) && b.sourceAnchorBbox.length >= 4 ? b.sourceAnchorBbox : b.bbox;
+        var aCx = (anchor[1] + anchor[3]) / 2;
+        var bw = Math.max(10, bb[3] - bb[1]);
+        var bh = Math.max(10, bb[2] - bb[0]);
+        if ((Number(b.bubbleClusterCount) || 1) <= 1) {
+          var safeL = bb[1] + bw * 0.13;
+          var safeR = bb[3] - bw * 0.13;
+          var targetW = Math.max(b.bbox[3] - b.bbox[1], bw * 0.68);
+          var tx1 = aCx - targetW / 2;
+          var tx2 = aCx + targetW / 2;
+          if (tx1 < safeL) {
+            tx2 = Math.min(safeR, tx2 + (safeL - tx1));
+            tx1 = safeL;
+          }
+          if (tx2 > safeR) {
+            tx1 = Math.max(safeL, tx1 - (tx2 - safeR));
+            tx2 = safeR;
+          }
+          renderBbox = [
+            Math.max(bb[0] + bh * 0.06, Math.min(b.bbox[0], anchor[0])),
+            Math.min(b.bbox[1], tx1),
+            Math.min(bb[2] - bh * 0.06, Math.max(b.bbox[2], anchor[2])),
+            Math.max(b.bbox[3], tx2)
+          ];
+        }
+      }
+
+      var y1 = renderBbox[0],
+        x1 = renderBbox[1],
+        y2 = renderBbox[2],
+        x2 = renderBbox[3];
       var leftPct = Math.max(0, x1 / 10);
       var topPct = Math.max(0, y1 / 10);
       var widthPct = Math.max(1.4, (x2 - x1) / 10);
@@ -1229,19 +1414,23 @@
 
       var boxW = (widthPct / 100) * imgW;
       var boxH = (heightPct / 100) * imgH;
-      var text = String(b.translatedText || "").trim();
-      if (!text) continue;
 
       var div = document.createElement("div");
-      var shapeClass =
-        blockType === "sfx"
-          ? "vl-bubble-sfx"
-          : b.boxType === "narration" || blockType === "narration"
-          ? "vl-bubble-narration"
-          : b.boxType === "banner"
-          ? "vl-bubble-banner"
-          : "vl-bubble-dialogue";
-      div.className = "vl-ext-img-bubble " + shapeClass;
+      var isScream = !isSfx && boxType === "scream";
+      var isWhisper = !isSfx && boxType === "whisper";
+      var shapeClass = isSfx
+        ? "vl-bubble-sfx vl-box-sfx"
+        : boxType === "narration" || blockType === "narration"
+        ? "vl-bubble-narration"
+        : boxType === "banner"
+        ? "vl-bubble-banner"
+        : isScream
+        ? "vl-bubble-dialogue vl-box-scream"
+        : isWhisper
+        ? "vl-bubble-dialogue vl-box-whisper"
+        : "vl-bubble-dialogue vl-box-normal";
+
+      div.className = "vl-ext-img-bubble " + shapeClass + (hasFullBubbleMask ? " vl-bubble-masked-text" : "");
       div.setAttribute("data-vl-skip", "1");
       div.style.left = leftPct.toFixed(2) + "%";
       div.style.top = topPct.toFixed(2) + "%";
@@ -1250,17 +1439,37 @@
 
       var bgColor =
         settings.adaptiveBubbleColors && b.bgColor ? b.bgColor : "rgb(255, 255, 255)";
+      if (hasFullBubbleMask && !b.isDarkBubble && cssColorLuminance(bgColor) < 0.55) {
+        bgColor = "rgb(255, 255, 255)";
+      }
       var bgCss =
-        settings.adaptiveBubbleColors && b.bgGradient ? b.bgGradient : bgColor;
-      var fgColor =
-        settings.adaptiveBubbleColors && b.textColor ? b.textColor : "#111827";
+        settings.adaptiveBubbleColors && b.bgGradient && cssColorLuminance(bgColor) >= 0.55
+          ? b.bgGradient
+          : bgColor;
+      var effectiveDarkBg = cssColorLuminance(bgColor) < 0.45;
+      var fgColor = effectiveDarkBg
+        ? isWhisper
+          ? "#cbd5e1"
+          : "#f8fafc"
+        : isWhisper
+        ? "#374151"
+        : settings.adaptiveBubbleColors && b.textColor
+        ? b.textColor
+        : "#111827";
+      if (effectiveDarkBg && cssColorLuminance(fgColor) < 0.55) {
+        fgColor = "#f8fafc";
+      }
       div.style.setProperty("--vl-bubble-bg", bgColor);
       div.style.setProperty("--vl-bubble-bg-css", bgCss);
       div.style.setProperty("--vl-bubble-fg", fgColor);
 
-      if (shapeClass === "vl-bubble-dialogue") {
-        var radiusPx = Math.max(10, Math.round(Math.min(boxW, boxH) * 0.34));
-        div.style.borderRadius = radiusPx + "px";
+      if (isSfx) {
+        var sfxFg = b.isDarkBg ? "#ffffff" : "#0f172a";
+        var sfxStroke = b.strokeColor || (b.isDarkBg ? "#0b0f19" : "#ffffff");
+        div.style.setProperty("--vl-sfx-fg", sfxFg);
+        div.style.setProperty("--vl-sfx-stroke", sfxStroke);
+      } else if (shapeClass.indexOf("vl-bubble-dialogue") !== -1) {
+        div.style.borderRadius = "48% / 42%";
       }
 
       div.title = b.sourceText
@@ -1269,15 +1478,28 @@
 
       var inner = document.createElement("span");
       inner.className = "vl-ext-bubble-inner";
-      inner.textContent = text;
+      inner.textContent = isScream ? text.toUpperCase() : text;
       div.appendChild(inner);
       state.layer.appendChild(div);
 
       var lineCount = Math.max(1, Number(b.lineCount) || 1);
       var sourceLineH = boxH / lineCount;
       var areaEst = Math.sqrt((boxW * boxH) / Math.max(10, text.length * 0.95));
-      var initialFont = Math.max(10.5, Math.min(28, Math.max(sourceLineH * 0.72, areaEst)));
-      var wrappedText = fitBubbleTypography(div, inner, boxW, boxH, initialFont, text);
+      var baseInitial = isDialogueShape
+        ? Math.max(11.5, Math.min(targetComicFontPx, Math.max(targetComicFontPx * 0.9, Math.min(sourceLineH * 0.72, areaEst))))
+        : Math.max(10.5, Math.min(26, Math.max(sourceLineH * 0.72, areaEst)));
+      var initialFont = isScream
+        ? Math.min(isDialogueShape ? 22 : 30, baseInitial * 1.18)
+        : isWhisper
+        ? Math.max(8.5, baseInitial * 0.88)
+        : isSfx
+        ? Math.max(11, Math.min(18, baseInitial * 0.95))
+        : baseInitial;
+      var wrappedText = fitBubbleTypography(div, inner, boxW, boxH, initialFont, text, {
+        uppercase: isScream,
+        maxCapScale: isScream ? 1.2 : 1,
+        paddingRatio: isSfx ? 0.04 : hasFullBubbleMask ? 0.04 : shapeClass.indexOf("vl-bubble-dialogue") !== -1 ? 0.09 : undefined
+      });
       if (b.sourceText) {
         (function (bubbleEl, spanEl, origTxt, trTxt) {
           var showingOrig = false;
@@ -1286,7 +1508,7 @@
             showingOrig = !showingOrig;
             spanEl.textContent = showingOrig ? origTxt : trTxt;
           });
-        })(div, inner, b.sourceText, wrappedText || text);
+        })(div, inner, b.sourceText, wrappedText || (isScream ? text.toUpperCase() : text));
       }
     }
   }
@@ -1545,7 +1767,7 @@
     }
   }
 
-  function translateSingleImage(img, forceRefresh, onDone) {
+  function translateSingleImage(img, forceRefresh, onDone, extraOpts) {
     var state = trackImage(img);
     if (!state || state.loading) {
       if (onDone) onDone();
@@ -1565,12 +1787,16 @@
       return;
     }
 
-    var capturedBase64 = captureImageAsJpegBase64(img);
+    var reuseLayer1Layout =
+      Boolean(extraOpts && extraOpts.reuseLayer1Layout) &&
+      Array.isArray(state.blocks) &&
+      state.blocks.length > 0;
+    var capturedBase64 = reuseLayer1Layout ? null : captureImageAsJpegBase64(img);
 
     state.src = imgUrl;
     state.queued = false;
     state.loading = true;
-    state.progressText = "Đang chuẩn bị ảnh...";
+    state.progressText = reuseLayer1Layout ? "Đang tinh chỉnh AI..." : "Đang chuẩn bị ảnh...";
     syncImageLayerPosition(img, state);
     updateImageToolbar(state);
 
@@ -1599,10 +1825,14 @@
           mimeType: capturedBase64 ? "image/jpeg" : undefined,
           pageUrl: window.location.href,
           styleProfile: settings.styleProfile,
+          readingMode: settings.readingMode || "thuanviet",
+          imageMode: settings.imageMode || "auto",
           sourceLang: settings.sourceLang,
           glossary: settings.glossary,
           includeSfx: settings.includeSfx,
-          forceRefresh: Boolean(forceRefresh)
+          forceRefresh: Boolean(forceRefresh),
+          reuseLayer1Cache: reuseLayer1Layout,
+          baseBlocks: reuseLayer1Layout ? state.blocks : undefined
         },
         function (resp) {
           if (settled) return;
@@ -1632,6 +1862,18 @@
           syncImageLayerPosition(img, state);
           renderImageBubbles(img, state);
           updateImageToolbar(state);
+          if (resp.debugStats) {
+            console.info("[VietLens Image]", resp.debugStats);
+          } else {
+            console.info("[VietLens Image]", {
+              fromCache: Boolean(resp.fromCache),
+              layer: resp.layer,
+              finalBlocks: state.blocks.length
+            });
+          }
+          if (resp.visionFallbackError) {
+            console.warn("[VietLens][VisionFallback]", resp.visionFallbackError);
+          }
           if (resp.fallbackFromLayer2) {
             showToast("AI Lớp 2 tạm lỗi/mất mạng — đã giữ bản dịch Lớp 1 Offline.", 3200);
           } else if (resp.missingZhPack && state.blocks.length === 0) {
@@ -1915,6 +2157,7 @@
       hostname: window.location.hostname,
       displayMode: settings.displayMode,
       styleProfile: settings.styleProfile,
+      readingMode: settings.readingMode || "thuanviet",
       sourceLang: settings.sourceLang,
       mangaAutoTranslate: settings.mangaAutoTranslate,
       translatedTextCount: translatedTextCount,
@@ -2017,6 +2260,8 @@
 
     if (msg.type === "vl:apply-settings") {
       var prevStyle = settings.styleProfile;
+      var prevReadingMode = settings.readingMode || "thuanviet";
+      var prevImageMode = settings.imageMode || "auto";
       var prevLang = settings.sourceLang;
       var prevGloss = JSON.stringify(settings.glossary || []);
       var prevSfx = Boolean(settings.includeSfx);
@@ -2043,14 +2288,20 @@
 
       var needRetranslate =
         prevStyle !== settings.styleProfile ||
+        prevReadingMode !== (settings.readingMode || "thuanviet") ||
+        prevImageMode !== (settings.imageMode || "auto") ||
         prevLang !== settings.sourceLang ||
         prevGloss !== JSON.stringify(settings.glossary || []);
 
       if (needRetranslate) {
+        var canReuseImageOcr =
+          prevLang === settings.sourceLang &&
+          prevSfx === Boolean(settings.includeSfx) &&
+          prevImageMode === (settings.imageMode || "auto");
         if (pageActive) {
           retranslatePage();
         } else {
-          retranslateTranslatedImages();
+          retranslateTranslatedImages(canReuseImageOcr);
           applyAllDisplayModes();
         }
       } else {
