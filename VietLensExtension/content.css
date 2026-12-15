@@ -27,19 +27,21 @@
 
 .vl-ext-vn-wrap {
   word-break: normal !important;
-  overflow-wrap: normal !important;
+  overflow-wrap: break-word !important;
   -webkit-line-break: normal !important;
+  writing-mode: horizontal-tb !important;
 }
 
 .vl-ext-vn-nowrap-fix {
   white-space: nowrap !important;
-  word-break: normal !important;
+  word-break: keep-all !important;
   overflow-wrap: normal !important;
   width: auto !important;
   min-width: max-content !important;
   max-width: none !important;
   flex-shrink: 0 !important;
   writing-mode: horizontal-tb !important;
+  text-orientation: mixed !important;
 }
 
 #vl-ext-overlay-portal {
@@ -50,6 +52,10 @@
   height: 0;
   z-index: 2147483000;
   pointer-events: none;
+  color-scheme: only light !important;
+  forced-color-adjust: none !important;
+  filter: none !important;
+  mix-blend-mode: normal !important;
 }
 
 .vl-ext-img-layer {
@@ -57,6 +63,11 @@
   pointer-events: none;
   box-sizing: border-box;
   overflow: visible;
+  color-scheme: only light !important;
+  forced-color-adjust: none !important;
+  filter: none !important;
+  mix-blend-mode: normal !important;
+  isolation: isolate !important;
 }
 
 /* Base comic overlay bubble — adaptive paper/ink colors & soft feathered edge */
@@ -68,6 +79,13 @@
   box-sizing: border-box;
   background: var(--vl-bubble-bg-css, var(--vl-bubble-bg));
   color: var(--vl-bubble-fg) !important;
+  -webkit-text-fill-color: var(--vl-bubble-fg) !important;
+  color-scheme: only light !important;
+  forced-color-adjust: none !important;
+  filter: none !important;
+  backdrop-filter: none !important;
+  mix-blend-mode: normal !important;
+  text-shadow: none;
   border: none;
   border-radius: 10px;
   padding: 6%;
@@ -75,7 +93,7 @@
   align-items: center;
   justify-content: center;
   text-align: center;
-  font-family: "Be Vietnam Pro", "Nunito", "Comic Neue", "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-family: "VietLensComicNormal", "Be Vietnam Pro", "Nunito", "Comic Neue", "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
   font-weight: 600;
   line-height: 1.22;
   letter-spacing: -0.01em;
@@ -97,13 +115,94 @@
   pointer-events: none;
   box-sizing: border-box;
   z-index: 1;
+  color-scheme: only light !important;
+  forced-color-adjust: none !important;
+  filter: none !important;
+  backdrop-filter: none !important;
+  mix-blend-mode: normal !important;
+  opacity: 1;
   transition: opacity 130ms ease;
 }
 
+/* Selective Ink Wipe canvas overlay (transparent everywhere except wiped ink inside solid bubbles) */
+.vl-ext-clean-canvas {
+  position: absolute;
+  pointer-events: none;
+  box-sizing: border-box;
+  z-index: 1;
+  color-scheme: only light !important;
+  forced-color-adjust: none !important;
+  filter: none !important;
+  mix-blend-mode: normal !important;
+  opacity: 1;
+  transition: opacity 130ms ease;
+}
+
+.vl-ext-img-layer.vl-peeking-original .vl-ext-clean-canvas,
 .vl-ext-img-layer.vl-peeking-original .vl-ext-bubble-mask,
 .vl-ext-img-layer.vl-peeking-original .vl-ext-img-bubble {
   opacity: 0 !important;
   pointer-events: none !important;
+}
+
+/* Text container centered over canvas-wiped solid speech bubble (zero border occlusion) */
+.vl-ext-img-bubble.vl-bubble-canvas-wiped,
+.vl-ext-img-bubble.vl-bubble-canvas-wiped.vl-box-normal,
+.vl-ext-img-bubble.vl-bubble-canvas-wiped.vl-box-scream,
+.vl-ext-img-bubble.vl-bubble-canvas-wiped.vl-box-whisper {
+  background: transparent !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+  z-index: 2;
+  padding: 2% 3%;
+  overflow: visible;
+}
+
+.vl-ext-img-bubble.vl-bubble-canvas-wiped::before,
+.vl-ext-img-bubble.vl-bubble-canvas-wiped.vl-box-normal::before {
+  display: none !important;
+}
+
+/* Unboxed / patterned-background text (no canvas wipe; soft semi-transparent backdrop hides source text cleanly) */
+.vl-ext-img-bubble.vl-bubble-artwork-backdrop,
+.vl-ext-img-bubble.vl-bubble-artwork-backdrop.vl-box-normal,
+.vl-ext-img-bubble.vl-bubble-artwork-backdrop.vl-box-scream,
+.vl-ext-img-bubble.vl-bubble-artwork-backdrop.vl-box-whisper {
+  background: var(--vl-art-backdrop, rgba(255, 255, 255, 0.97)) !important;
+  box-shadow: 0 0 6px 3px var(--vl-art-backdrop, rgba(255, 255, 255, 0.88)) !important;
+  border-radius: 8px !important;
+  z-index: 2;
+  padding: 4% 6%;
+  overflow: visible;
+  paint-order: stroke fill;
+  -webkit-text-stroke: 2px var(--vl-art-stroke, rgba(255, 255, 255, 0.92));
+}
+
+.vl-ext-img-bubble.vl-bubble-artwork-backdrop::before,
+.vl-ext-img-bubble.vl-bubble-artwork-backdrop.vl-box-normal::before {
+  display: none !important;
+}
+
+/* Telea FMM inpainted unboxed / gradient text (artwork strokes wiped smoothly on canvas, legible outlined Vietnamese) */
+.vl-ext-img-bubble.vl-bubble-telea-wiped,
+.vl-ext-img-bubble.vl-bubble-telea-wiped.vl-box-normal,
+.vl-ext-img-bubble.vl-bubble-telea-wiped.vl-box-scream,
+.vl-ext-img-bubble.vl-bubble-telea-wiped.vl-box-whisper,
+.vl-ext-img-bubble.vl-bubble-telea-wiped.vl-bubble-narration {
+  background: transparent !important;
+  box-shadow: none !important;
+  border: none !important;
+  border-radius: 0 !important;
+  z-index: 2;
+  padding: 2% 3%;
+  overflow: visible;
+  paint-order: stroke fill;
+  -webkit-text-stroke: 3.5px var(--vl-art-stroke, rgba(255, 255, 255, 0.96));
+}
+
+.vl-ext-img-bubble.vl-bubble-telea-wiped::before,
+.vl-ext-img-bubble.vl-bubble-telea-wiped.vl-box-normal::before {
+  display: none !important;
 }
 
 /* Text container centered over original text inside an already-masked speech bubble */
@@ -144,6 +243,7 @@
 }
 
 .vl-ext-img-bubble.vl-box-scream {
+  font-family: "VietLensComicScream", "VietLensComicNormal", "Be Vietnam Pro", "Nunito", "Comic Neue", "Segoe UI", system-ui, sans-serif;
   font-weight: 800;
   font-style: italic;
   text-transform: uppercase;
@@ -173,12 +273,13 @@
 
 .vl-ext-img-bubble.vl-bubble-sfx,
 .vl-ext-img-bubble.vl-box-sfx {
-  background: transparent;
-  box-shadow: none;
+  background: transparent !important;
+  box-shadow: none !important;
   border-radius: 4px;
   padding: 2px 4px;
   overflow: visible;
-  color: var(--vl-sfx-fg, #0f172a);
+  color: var(--vl-sfx-fg, #0f172a) !important;
+  -webkit-text-fill-color: var(--vl-sfx-fg, #0f172a) !important;
   font-weight: 800;
   font-style: italic;
   line-height: 1.15;
@@ -191,6 +292,10 @@
   position: relative;
   z-index: 1;
   color: inherit !important;
+  -webkit-text-fill-color: inherit !important;
+  color-scheme: only light !important;
+  forced-color-adjust: none !important;
+  filter: none !important;
   display: block;
   width: 100%;
   max-height: 100%;

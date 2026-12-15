@@ -32,6 +32,7 @@ const DEFAULT_SETTINGS = {
   aiProvider: "gemini", // "gemini" | "openai-compatible"
   aiQuality: "balanced", // "balanced" (gemini-3.5-flash-lite) | "pro" (gemini-4-hydrogen)
   geminiApiKey: "",
+  googleCloudVisionApiKey: "",
   openaiPreset: "openrouter", // "openrouter" | "groq" | "deepseek" | "custom"
   openaiBaseUrl: "https://openrouter.ai/api/v1",
   openaiApiKey: "",
@@ -1047,7 +1048,7 @@ async function translateBatchWithAI(texts, styleProfile, sourceLang, glossary, s
 // Fix #4: 2-Beat Read-Order + Story Coherence + Chapter Context Memory
 // ============================================================================
 
-function buildMangaPrompts(styleProfile, sourceLang, glossary, includeSfx, chapterContext, tileMeta, layer1Hints, readingMode, imageSceneMode) {
+function buildMangaPrompts(styleProfile, sourceLang, glossary, includeSfx, chapterContext, tileMeta, layer1Hints, readingMode, imageSceneMode, pixelHintBubbles) {
   const mode = normalizeReadingMode(readingMode);
   const isThuanViet = mode === "thuanviet";
   const isComicMode = imageSceneMode === "comic";
@@ -1081,10 +1082,10 @@ function buildMangaPrompts(styleProfile, sourceLang, glossary, includeSfx, chapt
       : [
           'Phân loại type & boxType CHÍNH XÁC theo từng vùng:',
           '- Thoại thường trong bóng thoại: type="dialogue", boxType="normal".',
-          '- Thoại hét to / hoảng loạn / bóng thoại gai góc / chữ viết tay ngoáy nhiều nét / có "!!", "!?" hoặc Katakana ngắn nằm TRONG bóng thoại trắng (như とめでぇ!!, おおおおおん!!, ヒュッ nằm TRONG bóng thoại hay chạm mép khung): type="dialogue", boxType="scream" (BẮT BUỘC DỊCH, KHÔNG được bỏ qua hay xếp vào sfx).',
-          '- Thì thầm / suy nghĩ nhỏ: type="dialogue", boxType="whisper".',
-          '- Hộp dẫn chuyện chữ nhật hoặc chữ nhãn cảnh báo/chú thích minh họa có ý nghĩa trên thẻ tối màu / khung tranh (như 素手厳禁, 超強力, 媚薬粘液): type="narration", boxType="narration" hoặc "banner" (BẮT BUỘC DỊCH, không bỏ qua).',
-          '- Hiệu ứng âm thanh vẽ nghệ thuật tràn TRÊN NỀN TRANH (ngoài bóng thoại), chữ trang trí, logo, watermark, chữ ký họa sĩ: BỎ QUA HOÀN TOÀN.'
+          '- Thoại hét to / hoảng loạn / bóng thoại gai góc / chữ viết tay ngoáy nhiều nét / có "!!", "!?" hoặc Katakana ngắn nằm TRONG bóng thoại trắng (như とめでぇ!!, おおおおおん!!, ヒュッ, ぶ厚っっ!! nằm TRONG bóng thoại hay chạm mép khung): type="dialogue", boxType="scream" (BẮT BUỘC DỊCH, KHÔNG được bỏ qua hay xếp vào sfx).',
+          '- Chữ viết tay ngắn trong bóng thoại nhỏ (dù chỉ 1–2 chữ như ほ, ま、おぁっ, っつ, ふう, ふー, あっやぁ, はいっ, 言わないっ): BẮT BUỘC trích xuất & dịch với type="dialogue", boxType="normal" hoặc "whisper" (TUYỆT ĐỐI KHÔNG xếp vào sfx hay bỏ sót).',
+          '- Hộp dẫn chuyện chữ nhật hoặc chữ nhãn cảnh báo/chú thích minh họa không có khung bóng thoại trên thẻ tối màu / khung tranh (như 素手厳禁, かゆみ、感度上昇, 超強力 媚薬粘液, にゅる〜): type="narration", boxType="narration" hoặc "banner" (BẮT BUỘC DỊCH, không bỏ qua).',
+          '- Hiệu ứng âm thanh vẽ nghệ thuật thuần túy tràn TRÊN NỀN TRANH (ngoài bóng thoại), chữ trang trí, logo, watermark, chữ ký họa sĩ: BỎ QUA HOÀN TOÀN.'
         ].join("\n")
     : includeSfx
     ? 'Chế độ Thương mại (Taobao/1688): Phân loại boxType: "normal" (thoại/mô tả), "narration" (hộp chữ nhật), "banner" (tiêu đề/nhãn tự do trên ảnh sản phẩm), "skip" (logo/watermark/mã số thuần).'
@@ -1119,6 +1120,14 @@ function buildMangaPrompts(styleProfile, sourceLang, glossary, includeSfx, chapt
         "3) Giữ nguyên các con số, kích thước, thương hiệu và tên tiếng Anh. BỎ QUA HOÀN TOÀN các vùng chỉ chứa số, ký tự Latin hoặc dấu câu không có chữ Hán/Kana nếu ngôn ngữ nguồn không phải tiếng Anh."
       ];
 
+  const pixelBubbleHintBlock =
+    isComicMode && Array.isArray(pixelHintBubbles) && pixelHintBubbles.length > 0
+      ? `Gợi ý vùng bóng thoại đã tách sẵn bằng pixel (MỖI mã B là 1 bóng thoại riêng biệt — hãy giữ tách riêng, KHÔNG gộp 2 mã B vào chung 1 block; bỏ qua nếu là nền tranh không có chữ, và bổ sung thêm các chữ viết tay / chữ không khung còn thiếu): ${pixelHintBubbles
+          .slice(0, 34)
+          .map((pb, idx) => `B${idx + 1}:[${pb.bbox.join(",")}]`)
+          .join(", ")}`
+      : "";
+
   const systemInstruction = [
     isThuanViet
       ? "Bạn là LỚP DỊCH THỨ 2 (AI dịch ảnh Thuần Việt 100%) đọc trực tiếp chữ trên ảnh."
@@ -1129,8 +1138,9 @@ function buildMangaPrompts(styleProfile, sourceLang, glossary, includeSfx, chapt
       ? "Ưu tiên phát hiện ngôn ngữ theo thứ tự: Tiếng Trung (chính) -> Tiếng Nhật (phụ) -> Tiếng Anh."
       : `Ưu tiên ngôn ngữ gốc: ${sourceLang.toUpperCase()}.`,
     sfxRule,
-    "QUAN TRỌNG VỀ TỌA ĐỘ HỘP (CHỐNG LỆCH BÓNG THOẠI):",
-    "- Gom toàn bộ các dòng chữ nằm trong CÙNG 1 bóng thoại hoặc cùng 1 khối tiêu đề thành 1 block duy nhất.",
+    "QUAN TRỌNG VỀ TỌA ĐỘ HỘP (BẮT BUỘC TÁCH BÓNG THOẠI ĐÔI / CHỐNG GỘP):",
+    "- LUẬT TÁCH BÓNG THOẠI ĐÔI / DÍNH NHAU: Khi thấy 2 hoặc 3 bóng thoại dính liền nhau, chạm viền hoặc nối eo hình số 8 (kể cả cùng kích cỡ hay 1 bóng to kèm 1 bóng nhỏ 1–2 chữ như はいっ, 言わないっ, あっやぁ, ほ, ふう, シナ…え？), BẮT BUỘC tách thành 2–3 block riêng biệt tương ứng từng hình bầu dục/tròn; tọa độ [y1, x1, y2, x2] chỉ bao riêng từng bầu dục đó. TUYỆT ĐỐI KHÔNG gộp 2 bóng thoại dính nhau thành 1 block.",
+    "- Chỉ gom các dòng chữ nằm trong CÙNG 1 hình bầu dục bóng thoại đơn lẻ thành 1 block.",
     "- Trả về tọa độ [y1, x1, y2, x2] (0..1000) bao trọn LÒNG BÓNG THOẠI (vùng nền trống bên trong bóng thoại/hộp dẫn chuyện), KHÔNG bó hẹp sát chữ dọc khiến hộp bị gầy và cao lênh khênh.",
     '- Gán boxType chuẩn: ' +
       (isComicMode
@@ -1139,6 +1149,7 @@ function buildMangaPrompts(styleProfile, sourceLang, glossary, includeSfx, chapt
     "- Gán order là số thứ tự đọc 1, 2, 3...",
     "- Trả thêm sceneSummary (1 câu tiếng Việt ngắn gọn tóm tắt bối cảnh ảnh) và glossaryHints (tối đa 5 ghi chú tên nhân vật/xưng hô hoặc thuật ngữ mới phát hiện).",
     tileHint,
+    pixelBubbleHintBlock,
     glossaryBlock,
     contextBlock,
     layer1HintBlock
@@ -1147,7 +1158,7 @@ function buildMangaPrompts(styleProfile, sourceLang, glossary, includeSfx, chapt
     .join("\n");
 
   const userPrompt =
-    'Trả về JSON theo cấu trúc: {"sceneSummary":"...","glossaryHints":["..."],"blocks":[{"order":1,"type":"dialogue","boxType":"bubble","s":"chữ gốc","t":"bản dịch tiếng Việt","l":"ZH","y1":100,"x1":200,"y2":260,"x2":450,"lc":2}]}. Chỉ dịch chữ ngoại ngữ có ý nghĩa trên ảnh.';
+    'Trả về JSON theo cấu trúc: {"sceneSummary":"...","glossaryHints":["..."],"blocks":[{"order":1,"type":"dialogue","boxType":"normal","s":"chữ gốc","t":"bản dịch tiếng Việt","l":"ZH","y1":100,"x1":200,"y2":260,"x2":450,"lc":2}]}. Chỉ dịch chữ ngoại ngữ có ý nghĩa trên ảnh.';
 
   return { systemInstruction, userPrompt };
 }
@@ -1457,6 +1468,7 @@ async function callVisionProviderForTile(cleanedBase64, mimeType, prompts, setti
           ]
         }
       ],
+      safetySettings: GEMINI_SAFETY_NONE,
       generationConfig: {
         responseMimeType: "application/json",
         responseSchema: schemaOverride || MANGA_RESPONSE_SCHEMA
@@ -1478,6 +1490,14 @@ function buildCropCollagePrompts(regionsMeta, styleProfile, sourceLang, glossary
           .join("\n")}`
       : "";
   const contextBlock = MangaUtils.formatChapterContextPrompt(chapterContext);
+
+  const pixelBubbleHintBlock =
+    isComicMode && Array.isArray(pixelHintBubbles) && pixelHintBubbles.length > 0
+      ? `Gợi ý vùng bóng thoại đã tách sẵn bằng pixel (MỖI mã B là 1 bóng thoại riêng biệt — hãy giữ tách riêng, KHÔNG gộp 2 mã B vào chung 1 block; bỏ qua nếu là nền tranh không có chữ, và bổ sung thêm các chữ viết tay / chữ không khung còn thiếu): ${pixelHintBubbles
+          .slice(0, 34)
+          .map((pb, idx) => `B${idx + 1}:[${pb.bbox.join(",")}]`)
+          .join(", ")}`
+      : "";
 
   const systemInstruction = [
     "Bạn là AI đọc & dịch chữ viết tay nguệch ngoạc / chữ dọc trong các ô bóng thoại truyện tranh được đánh số ID rõ ràng trên ảnh ghép (collage).",
@@ -1666,6 +1686,7 @@ async function cropRegionsAndRecognizeWithVision(bitmap, tile, regions, options)
       edgeMarginScore: remapped.edgeMarginScore,
       lineCount: Math.max(1, Math.round(sourceText.length / 6)),
       lockedRegion: true,
+      imageSceneMode: "comic",
       layer: 2,
       fromCache: false,
       _model: model
@@ -1682,6 +1703,95 @@ async function cropRegionsAndRecognizeWithVision(bitmap, tile, regions, options)
   return outBlocks;
 }
 
+async function runGoogleCloudVisionOcrOnTile(tileBase64, apiKey, sourceLang) {
+  const cleanKey = String(apiKey || "").trim();
+  if (!cleanKey || !tileBase64) return null;
+  const languageHints =
+    sourceLang === "ja" ? ["ja"] : sourceLang === "zh" ? ["zh"] : sourceLang === "en" ? ["en"] : ["ja", "zh", "en"];
+
+  const endpoint = `https://vision.googleapis.com/v1/images:annotate?key=${encodeURIComponent(cleanKey)}`;
+  const resp = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      requests: [
+        {
+          image: { content: tileBase64 },
+          features: [{ type: "DOCUMENT_TEXT_DETECTION" }],
+          imageContext: { languageHints }
+        }
+      ]
+    })
+  });
+  if (!resp.ok) {
+    const errTxt = await resp.text().catch(() => "");
+    throw new Error(`Cloud Vision HTTP ${resp.status}: ${errTxt.slice(0, 140)}`);
+  }
+  const data = await resp.json();
+  const r0 = data && Array.isArray(data.responses) ? data.responses[0] : null;
+  if (r0 && r0.error && r0.error.message) {
+    throw new Error(`Cloud Vision: ${r0.error.message}`);
+  }
+  const full = r0 && r0.fullTextAnnotation;
+  const page = full && Array.isArray(full.pages) ? full.pages[0] : null;
+  if (!page || !Array.isArray(page.blocks)) return { lines: [] };
+
+  const pw = Math.max(1, Number(page.width) || 1000);
+  const ph = Math.max(1, Number(page.height) || 1000);
+  const lines = [];
+
+  for (let b = 0; b < page.blocks.length; b++) {
+    const blk = page.blocks[b];
+    if (!blk || !Array.isArray(blk.paragraphs)) continue;
+    for (let p = 0; p < blk.paragraphs.length; p++) {
+      const para = blk.paragraphs[p];
+      if (!para || !Array.isArray(para.words)) continue;
+      let text = "";
+      for (let w = 0; w < para.words.length; w++) {
+        const word = para.words[w];
+        if (!word || !Array.isArray(word.symbols)) continue;
+        let wTxt = "";
+        for (let s = 0; s < word.symbols.length; s++) {
+          const sym = word.symbols[s];
+          wTxt += sym.text || "";
+          const br = sym.property && sym.property.detectedBreak && sym.property.detectedBreak.type;
+          if (br === "SPACE" || br === "SURE_SPACE") wTxt += " ";
+        }
+        text += wTxt;
+      }
+      text = text.replace(/\s+/g, " ").trim();
+      if (!text) continue;
+
+      const boxVerts =
+        (para.boundingBox && para.boundingBox.vertices) ||
+        (blk.boundingBox && blk.boundingBox.vertices) ||
+        [];
+      if (boxVerts.length < 2) continue;
+      let minX = pw, minY = ph, maxX = 0, maxY = 0;
+      for (let v = 0; v < boxVerts.length; v++) {
+        const vx = Number(boxVerts[v].x || 0);
+        const vy = Number(boxVerts[v].y || 0);
+        if (vx < minX) minX = vx;
+        if (vx > maxX) maxX = vx;
+        if (vy < minY) minY = vy;
+        if (vy > maxY) maxY = vy;
+      }
+      const ny1 = Math.max(0, Math.min(1000, Math.round((minY / ph) * 10000) / 10));
+      const nx1 = Math.max(0, Math.min(1000, Math.round((minX / pw) * 10000) / 10));
+      const ny2 = Math.max(ny1 + 2, Math.min(1000, Math.round((maxY / ph) * 10000) / 10));
+      const nx2 = Math.max(nx1 + 2, Math.min(1000, Math.round((maxX / pw) * 10000) / 10));
+      const conf = Number.isFinite(para.confidence) ? Math.round(para.confidence * 100) : 95;
+      lines.push({
+        text,
+        conf,
+        score: Math.round((conf / 100) * 1000) / 1000,
+        bbox: [ny1, nx1, ny2, nx2]
+      });
+    }
+  }
+  return { lines };
+}
+
 async function runOfflineOcrOnTile(
   tileBase64,
   tileMime,
@@ -1692,7 +1802,8 @@ async function runOfflineOcrOnTile(
   glossary,
   readingMode,
   imageSceneMode,
-  useLayer2AI
+  useLayer2AI,
+  cloudVisionApiKey
 ) {
   let ocrLines = [];
   let lowConfRegionsFromWasm = [];
@@ -1703,16 +1814,32 @@ async function runOfflineOcrOnTile(
 
   vlTrace("IMG:2-OCR:START", { tileW, tileH, mime: tileMime, sourceLang, base64Len: tileBase64 ? tileBase64.length : 0 });
 
-  // Detect speech bubble contours first so both WASM OCR and clustering can crop/snap cleanly
-  const detectedBubbles =
-    tileRgba && tileW > 40 && tileH > 40
+  // Detect speech bubble contours only for comic/manga scenes (in e-commerce images, partial pill shapes
+  // clip/shrink wide headlines like 抗菌防霉 and trigger slow empty-patch Tesseract crops).
+  let detectedBubbles =
+    imageSceneMode === "comic" && tileRgba && tileW > 40 && tileH > 40
       ? MangaUtils.detectSpeechBubblesFromRgba(tileRgba, tileW, tileH)
       : [];
+
+  // 0) Optional BYOK Google Cloud Vision API (Google Lens-grade paragraph segmentation & OCR)
+  if (cloudVisionApiKey) {
+    try {
+      const cvRes = await runGoogleCloudVisionOcrOnTile(tileBase64, cloudVisionApiKey, sourceLang);
+      if (cvRes && Array.isArray(cvRes.lines) && cvRes.lines.length > 0) {
+        ocrLines = cvRes.lines;
+        ocrEngine = "google-cloud-vision";
+      }
+    } catch (cvErr) {
+      const cvMsg = cvErr instanceof Error ? cvErr.message : String(cvErr);
+      ocrErrors.push(cvMsg);
+      vlTraceError("IMG:2-OCR:CLOUD-VISION", { error: cvMsg });
+    }
+  }
 
   // 1) Browser built-in Shape Detection API (TextDetector via offscreen)
   // Note: Skip TextDetector on comic/manga pages unless explicit English, because on Windows
   // without vertical CJK support it hallucinates short Latin tokens like "YeS." on vertical Japanese bubbles.
-  const allowBrowserTextDetector = imageSceneMode !== "comic" || sourceLang === "en";
+  const allowBrowserTextDetector = ocrLines.length === 0 && (imageSceneMode !== "comic" || sourceLang === "en");
   const brOcr = allowBrowserTextDetector
     ? await sendToOffscreen({
         type: "vl:offscreen-ocr",
@@ -1839,7 +1966,7 @@ async function runOfflineOcrOnTile(
         bubbles: detectedBubbles,
         imageSceneMode
       },
-      35000
+      60000
     );
     if (wasmRes && wasmRes.ok) {
       if (!forceWasmVerticalRetry || (Array.isArray(wasmRes.lines) && wasmRes.lines.length > 0)) {
@@ -1849,6 +1976,9 @@ async function runOfflineOcrOnTile(
         }
         if (Array.isArray(wasmRes.lowConfRegions)) {
           lowConfRegionsFromWasm = wasmRes.lowConfRegions;
+        }
+        if (Array.isArray(wasmRes.bubbles) && wasmRes.bubbles.length > 0) {
+          detectedBubbles = wasmRes.bubbles;
         }
       }
       vlTrace("IMG:2-OCR:WASM", {
@@ -2023,13 +2153,22 @@ async function runOfflineOcrOnTile(
   }
 
   const extraGarbageRegions = [];
+  const isEcommerceMode = imageSceneMode === "ecommerce";
   const blocks = clustered.map((c, idx) => {
     const srcText = preparedTexts[idx] || c.sourceText;
     const trText = translations[idx] || srcText;
-    const inBubble = Boolean(c.inBubble);
+    let inBubble = Boolean(c.inBubble);
     const isRepetitive = MangaUtils.isRepetitiveOcrGarbage(srcText, trText);
     const isGarbageNoise = MangaUtils.isOcrGarbageBlock(srcText, trText, inBubble);
-    const isNonBubbleGarbage = isRepetitive && (!inBubble || c.boxType === "banner");
+    // Treat genuine repetitive Kana/CJK SFX walls as sfx, while discarding pure gibberish repeats (e.g. "「かかかか" -> "kakakaka")
+    const isPureGibberishRepeat =
+      isGarbageNoise &&
+      isRepetitive &&
+      (String(srcText || "").replace(/\s+/g, "").length <= 10 || /^[a-z"'«»\s]+$/i.test(String(trText || "").trim()));
+    let isNonBubbleGarbage =
+      isRepetitive &&
+      !isPureGibberishRepeat &&
+      (!inBubble || c.boxType === "banner" || (!isEcommerceMode && !/[!！?？]/.test(srcText)));
 
     let resolvedBoxType = MangaUtils.classifyBlockBoxType(
       {
@@ -2040,22 +2179,29 @@ async function runOfflineOcrOnTile(
       },
       imageSceneMode
     );
+    if (isEcommerceMode && !isGarbageNoise) {
+      // On e-commerce product cards, never draw giant comic speech-bubble balloons over product photos:
+      // keep tight rectangular banners hugging ONLY the actual text glyphs.
+      inBubble = false;
+      resolvedBoxType = resolvedBoxType === "narration" ? "narration" : "banner";
+    }
     if (isGarbageNoise && !isNonBubbleGarbage) {
       resolvedBoxType = "skip";
       if (isComicWithVision && Array.isArray(c.bbox)) {
         extraGarbageRegions.push({
           bbox: c.bbox.slice(),
-          isDark: false,
+          isDark: Boolean(c.isDarkBubble),
           ocrText: srcText,
           confidence: 0.2
         });
       }
     } else if (isNonBubbleGarbage) {
       resolvedBoxType = "sfx";
+      inBubble = false;
       if (isComicWithVision && Array.isArray(c.bbox)) {
         extraGarbageRegions.push({
           bbox: c.bbox.slice(),
-          isDark: false,
+          isDark: Boolean(c.isDarkBubble),
           ocrText: srcText,
           confidence: 0.25
         });
@@ -2074,6 +2220,7 @@ async function runOfflineOcrOnTile(
       order: idx + 1,
       blockType: resolvedBlockType,
       boxType: resolvedBoxType,
+      imageSceneMode,
       sourceText: srcText,
       translatedText: trText,
       detectedLang: String(langs[idx] || "AUTO").toUpperCase(),
@@ -2081,14 +2228,38 @@ async function runOfflineOcrOnTile(
       lineCount: c.lineCount || 1,
       lockedRegion: Boolean(c.lockedRegion),
       inBubble,
-      bubbleBbox: Array.isArray(c.bubbleBbox) ? c.bubbleBbox.slice() : undefined,
-      bubbleContour: Array.isArray(c.bubbleContour) ? c.bubbleContour.map((p) => p.slice()) : undefined,
+      bubbleBbox: inBubble && Array.isArray(c.bubbleBbox) ? c.bubbleBbox.slice() : undefined,
+      bubbleContour: inBubble && Array.isArray(c.bubbleContour) ? c.bubbleContour.map((p) => p.slice()) : undefined,
       sourceAnchorBbox: Array.isArray(c.sourceAnchorBbox) ? c.sourceAnchorBbox.slice() : undefined,
-      bubbleClusterCount: Number(c.bubbleClusterCount) || 0,
+      bubbleClusterCount: inBubble ? Number(c.bubbleClusterCount) || 0 : 0,
       isDarkBubble: Boolean(c.isDarkBubble),
       _isRepetitiveBg: isNonBubbleGarbage
     };
   });
+
+  // Detect repeated short outside-bubble background text walls (e.g. 3+ standalone "かゆい" outside bubbles)
+  const bgWallCounts = new Map();
+  for (let i = 0; i < blocks.length; i++) {
+    const blk = blocks[i];
+    if (!blk || blk.boxType === "skip" || blk._isRepetitiveBg) continue;
+    const compact = String(blk.sourceText || "").replace(/[\s・…~～\-.,]+/g, "");
+    if (compact.length >= 2 && compact.length <= 4 && !/[!！?？。]/.test(blk.sourceText || "") && /^[\u3040-\u30FF\u30FC]+$/.test(compact)) {
+      bgWallCounts.set(compact, (bgWallCounts.get(compact) || 0) + 1);
+    }
+  }
+  for (let i = 0; i < blocks.length; i++) {
+    const blk = blocks[i];
+    if (!blk || blk.boxType === "skip") continue;
+    const compact = String(blk.sourceText || "").replace(/[\s・…~～\-.,]+/g, "");
+    if ((bgWallCounts.get(compact) || 0) >= 3) {
+      blk._isRepetitiveBg = true;
+      blk.boxType = "sfx";
+      blk.blockType = "sfx";
+      blk.inBubble = false;
+      blk.bubbleBbox = undefined;
+      blk.bubbleContour = undefined;
+    }
+  }
 
   const nonGarbageBlocks = blocks.filter((b) => !b._isRepetitiveBg && b.boxType !== "skip");
   const skippedCount = blocks.filter((b) => b.boxType === "skip").length;
@@ -2167,15 +2338,49 @@ function cloneBlocksArray(blocks) {
   );
 }
 
+function enforceBlocksContrastInvariant(blocks, adaptiveBubbleColors) {
+  if (!Array.isArray(blocks) || blocks.length === 0) return blocks || [];
+  if (typeof MangaUtils.resolveAccessibleBubbleColors !== "function") return blocks;
+  return blocks.map((b) => {
+    if (!b) return b;
+    const isSfx = b.boxType === "sfx" || b.blockType === "sfx";
+    const isWhisper = !isSfx && b.boxType === "whisper";
+    const resolved = MangaUtils.resolveAccessibleBubbleColors({
+      bgColor: b.bgColor,
+      bgGradient: b.bgGradient,
+      textColor: b.textColor,
+      inBubble: Boolean(b.inBubble),
+      isDarkBubble: Boolean(b.isDarkBubble),
+      isSfx,
+      isWhisper,
+      adaptiveBubbleColors: adaptiveBubbleColors !== false,
+      boxType: b.boxType,
+      imageSceneMode: b.imageSceneMode
+    });
+    return Object.assign({}, b, {
+      bgColor: resolved.bgColor,
+      bgHex: resolved.bgHex,
+      bgGradient: resolved.bgGradient,
+      textColor: resolved.textColor,
+      strokeColor: resolved.strokeColor,
+      isDarkBg: resolved.isDarkBg,
+      maskSource: resolved.maskSource
+    });
+  });
+}
+
 function finalizeBlocksGeometryAndColors(rawBlocks, bitmap, fullWidth, fullHeight, adaptiveBubbleColors) {
   let blocks = cloneBlocksArray(rawBlocks);
   if (blocks.length === 0) return blocks;
 
   // Expand narrow vertical CJK boxes and single-occupant oval bubbles to ~68% width + safe ink-cover padding
+  // (Skip boxes already snapped to Distance Transform Safe Area via snapBoxToBubbleByCenter)
   const aspectRatio = fullHeight / Math.max(1, fullWidth);
   const allBboxes = blocks.map((b) => b.bbox);
   blocks = blocks.map((b, idx) => {
-    const canExpand = !b.lockedRegion || (b.inBubble && Array.isArray(b.bubbleBbox) && !b.isDarkBubble);
+    const canExpand =
+      !b._safeAreaLocked &&
+      (!b.lockedRegion || (b.inBubble && Array.isArray(b.bubbleBbox) && !b.isDarkBubble));
     return Object.assign({}, b, {
       bbox: canExpand
         ? MangaUtils.expandVerticalBubbleBox(b.bbox, b.boxType, allBboxes, idx, aspectRatio, b)
@@ -2186,42 +2391,383 @@ function finalizeBlocksGeometryAndColors(rawBlocks, bitmap, fullWidth, fullHeigh
 
   // Sample true bubble background & text colors directly from full image pixels (WCAG contrast verified)
   if (adaptiveBubbleColors && bitmap && blocks.length > 0 && typeof OffscreenCanvas !== "undefined") {
-    const sampleScale = Math.min(1, 900 / Math.max(1, fullWidth), 2400 / Math.max(1, fullHeight));
-    const sampleW = Math.max(1, Math.round(fullWidth * sampleScale));
-    const sampleH = Math.max(1, Math.round(fullHeight * sampleScale));
-    const sampleCanvas = new OffscreenCanvas(sampleW, sampleH);
-    const sctx = sampleCanvas.getContext("2d", { willReadFrequently: true });
-    sctx.drawImage(bitmap, 0, 0, sampleW, sampleH);
-    const imgData = sctx.getImageData(0, 0, sampleW, sampleH);
+    const needSample = blocks.some((b) => !b._safeAreaLocked);
+    if (needSample) {
+      const sampleScale = Math.min(1, 900 / Math.max(1, fullWidth), 2400 / Math.max(1, fullHeight));
+      const sampleW = Math.max(1, Math.round(fullWidth * sampleScale));
+      const sampleH = Math.max(1, Math.round(fullHeight * sampleScale));
+      const sampleCanvas = new OffscreenCanvas(sampleW, sampleH);
+      const sctx = sampleCanvas.getContext("2d", { willReadFrequently: true });
+      sctx.drawImage(bitmap, 0, 0, sampleW, sampleH);
+      const imgData = sctx.getImageData(0, 0, sampleW, sampleH);
 
-    blocks = blocks.map((b) => {
-      const sampleTarget =
-        b.inBubble && Array.isArray(b.bubbleBbox) && b.bubbleBbox.length >= 4 ? b.bubbleBbox : b.bbox;
-      const sampled = MangaUtils.sampleBubbleColorsFromRgba(
-        imgData.data,
-        sampleW,
-        sampleH,
-        sampleTarget,
-        {
-          boxType: b.boxType,
-          inBubble: Boolean(b.inBubble),
-          isDarkBubble: Boolean(b.isDarkBubble)
-        }
-      );
-      if (b.inBubble && !b.isDarkBubble && sampled.isDarkBg) {
-        return Object.assign({}, b, sampled, {
-          bgColor: "rgb(255, 255, 255)",
-          bgHex: "#ffffff",
-          bgGradient: "",
-          textColor: "#111827",
-          isDarkBg: false
-        });
-      }
-      return Object.assign({}, b, sampled);
-    });
+      blocks = blocks.map((b) => {
+        if (b._safeAreaLocked) return b;
+        const sampleTarget =
+          b.inBubble && Array.isArray(b.bubbleBbox) && b.bubbleBbox.length >= 4 ? b.bubbleBbox : b.bbox;
+        const sampled = MangaUtils.sampleBubbleColorsFromRgba(
+          imgData.data,
+          sampleW,
+          sampleH,
+          sampleTarget,
+          {
+            boxType: b.boxType,
+            inBubble: Boolean(b.inBubble),
+            isDarkBubble: Boolean(b.isDarkBubble)
+          }
+        );
+        return Object.assign({}, b, sampled);
+      });
+    }
   }
 
-  return blocks;
+  return enforceBlocksContrastInvariant(blocks, adaptiveBubbleColors);
+}
+
+/**
+ * Selective Ink Wipe per tile (memory-safe for tall webtoons):
+ * Draws ONLY the tile's surviving `isSolidBubble` blocks onto a transparent OffscreenCanvas,
+ * wiping ink pixels whose RGB Manhattan distance from `medianBgColor` exceeds threshold
+ * (+2px anti-aliasing dilation strictly guarded by `dist >= 2` so black borders & spikes stay 100% intact).
+ */
+async function buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, fullHeight) {
+  if (!bitmap || !Array.isArray(tiles) || tiles.length === 0 || !Array.isArray(blocks) || blocks.length === 0) {
+    return [];
+  }
+  if (typeof OffscreenCanvas === "undefined") return [];
+
+  const blocksByTile = new Map();
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (!b || b.boxType === "sfx" || b.blockType === "sfx" || b.boxType === "skip") {
+      if (b && b._snap) delete b._snap;
+      if (b && b._tileIdx != null) delete b._tileIdx;
+      continue;
+    }
+    const isSolid = Boolean(b.isSolidBubble && b._snap && b._snap.mask && b._snap.dist);
+    const hasTelea =
+      !isSolid &&
+      Array.isArray(b.bbox) &&
+      b.bbox.length >= 4 &&
+      typeof MangaUtils.extractStrokeMaskOtsu === "function" &&
+      typeof MangaUtils.inpaintTeleaFMMPatch === "function";
+
+    if (!isSolid && !hasTelea) {
+      if (b._snap) delete b._snap;
+      if (b._tileIdx != null) delete b._tileIdx;
+      continue;
+    }
+
+    let tIdx = Number.isFinite(b._tileIdx) ? b._tileIdx : -1;
+    if (tIdx < 0 && Array.isArray(b.bbox)) {
+      const cyPx = (((b.bbox[0] + b.bbox[2]) / 2) / 1000) * fullHeight;
+      let bestDist = Infinity;
+      for (let ti = 0; ti < tiles.length; ti++) {
+        const tl = tiles[ti];
+        if (!tl || tl.rawFallback) continue;
+        const mid = tl.y + tl.height / 2;
+        const d = Math.abs(cyPx - mid);
+        if (d < bestDist) {
+          bestDist = d;
+          tIdx = ti;
+        }
+      }
+      if (tIdx < 0) tIdx = 0;
+    }
+    if (!blocksByTile.has(tIdx)) blocksByTile.set(tIdx, []);
+    blocksByTile.get(tIdx).push(b);
+  }
+
+  const cleanOverlays = [];
+  const inkThreshold = 30;
+  const minBorderDist = 1.0;
+
+  for (const [tIdx, tileBlocks] of blocksByTile.entries()) {
+    const tile = tiles[tIdx];
+    if (!tile || tile.rawFallback) {
+      for (const b of tileBlocks) {
+        delete b._snap;
+        delete b._tileIdx;
+      }
+      continue;
+    }
+
+    const maxSendWidth = 1280;
+    const scale = tile.width > maxSendWidth ? maxSendWidth / tile.width : 1;
+    const tileW = Math.max(1, Math.round(tile.width * scale));
+    const tileH = Math.max(1, Math.round(tile.height * scale));
+
+    const srcCanvas = new OffscreenCanvas(tileW, tileH);
+    const sctx = srcCanvas.getContext("2d", { willReadFrequently: true });
+    sctx.drawImage(bitmap, tile.x, tile.y, tile.width, tile.height, 0, 0, tileW, tileH);
+    const tileRgba = sctx.getImageData(0, 0, tileW, tileH).data;
+
+    const wipeCanvas = new OffscreenCanvas(tileW, tileH);
+    const wctx = wipeCanvas.getContext("2d");
+    const outImgData = wctx.createImageData(tileW, tileH);
+    const outData = outImgData.data;
+    let paintedCount = 0;
+
+    // Assign Voronoi-clipped chamber polygons ONLY when two solid bubbles share overlapping interior flood-fill masks
+    const solidBlocks = tileBlocks.filter((tb) => tb && tb.isSolidBubble && tb._snap && tb._snap.tileW === tileW && tb._snap.tileH === tileH);
+    const computeMaskOverlapRatio = (sA, sB) => {
+      const ix1 = Math.max(sA.offsetX, sB.offsetX);
+      const iy1 = Math.max(sA.offsetY, sB.offsetY);
+      const ix2 = Math.min(sA.offsetX + sA.width, sB.offsetX + sB.width);
+      const iy2 = Math.min(sA.offsetY + sA.height, sB.offsetY + sB.height);
+      if (ix2 <= ix1 || iy2 <= iy1) return 0;
+      let both = 0, areaA = 0, areaB = 0;
+      for (let i = 0; i < sA.mask.length; i++) if (sA.mask[i]) areaA++;
+      for (let i = 0; i < sB.mask.length; i++) if (sB.mask[i]) areaB++;
+      for (let y = iy1; y < iy2; y++) {
+        const ay = (y - sA.offsetY) * sA.width;
+        const by = (y - sB.offsetY) * sB.width;
+        for (let x = ix1; x < ix2; x++) {
+          if (sA.mask[ay + x - sA.offsetX] && sB.mask[by + x - sB.offsetX]) both++;
+        }
+      }
+      return both / Math.max(1, Math.min(areaA, areaB));
+    };
+    if (solidBlocks.length >= 2 && typeof MangaUtils.partitionBubblePolygonsVoronoi === "function") {
+      for (let i = 0; i < solidBlocks.length; i++) {
+        const bi = solidBlocks[i];
+        const snapI = bi._snap;
+        const polyI =
+          Array.isArray(snapI.maskContourPx) && snapI.maskContourPx.length >= 3
+            ? snapI.maskContourPx
+            : MangaUtils.generateEllipseContour(snapI.width, snapI.height).map((p) => ({
+                x: snapI.offsetX + p.x,
+                y: snapI.offsetY + p.y
+              }));
+        const peers = [snapI.anchorCenter];
+        for (let j = 0; j < solidBlocks.length; j++) {
+          if (i === j) continue;
+          const sj = solidBlocks[j]._snap;
+          if (computeMaskOverlapRatio(snapI, sj) >= 0.25) {
+            peers.push(sj.anchorCenter);
+          }
+        }
+        if (peers.length >= 2) {
+          const cells = MangaUtils.partitionBubblePolygonsVoronoi(polyI, peers, 6);
+          if (cells && cells[0] && cells[0].length >= 3) {
+            snapI.voronoiPolyPx = cells[0];
+          }
+        } else {
+          snapI.voronoiPolyPx = polyI;
+        }
+      }
+    } else if (solidBlocks.length === 1 && solidBlocks[0]._snap.maskContourPx) {
+      solidBlocks[0]._snap.voronoiPolyPx = solidBlocks[0]._snap.maskContourPx;
+    }
+
+    for (let k = 0; k < tileBlocks.length; k++) {
+      const b = tileBlocks[k];
+      const snap = b._snap;
+      const ocrLineBoxesFull = b._ocrLineBoxesFull;
+      delete b._snap;
+      delete b._tileIdx;
+      delete b._ocrLineBoxesFull;
+
+      if (b.isSolidBubble && snap && snap.tileW === tileW && snap.tileH === tileH) {
+        const w = snap.width;
+        const h = snap.height;
+        const ox = snap.offsetX;
+        const oy = snap.offsetY;
+        const mask = snap.mask;
+        const dist = snap.wipeDist || snap.dist;
+        const bgR = snap.medianBgColor.r;
+        const bgG = snap.medianBgColor.g;
+        const bgB = snap.medianBgColor.b;
+        const cellPoly = snap.voronoiPolyPx;
+        if (Array.isArray(cellPoly) && cellPoly.length >= 3 && typeof MangaUtils.remapContourToFull === "function") {
+          const normCell = cellPoly.map((p) => [(p.y / tileH) * 1000, (p.x / tileW) * 1000]);
+          b.voronoiContour = MangaUtils.remapContourToFull(normCell, tile, fullHeight);
+        }
+
+        const inkMask = new Uint8Array(w * h);
+        let hasInk = false;
+        for (let ly = 0; ly < h; ly++) {
+          const gy = oy + ly;
+          if (gy < 0 || gy >= tileH) continue;
+          const row = ly * w;
+          const tRow = gy * tileW;
+          for (let lx = 0; lx < w; lx++) {
+            const idx = row + lx;
+            if (!mask[idx] || dist[idx] < minBorderDist) continue;
+            const gx = ox + lx;
+            if (gx < 0 || gx >= tileW) continue;
+            if (cellPoly && !MangaUtils.pointInPolygonXY(gx + 0.5, gy + 0.5, cellPoly)) continue;
+            const off = (tRow + gx) * 4;
+            const diff =
+              Math.abs(tileRgba[off] - bgR) +
+              Math.abs(tileRgba[off + 1] - bgG) +
+              Math.abs(tileRgba[off + 2] - bgB);
+            if (diff > inkThreshold) {
+              inkMask[idx] = 1;
+              hasInk = true;
+            }
+          }
+        }
+
+        if (hasInk) {
+          // Dilate inkMask by 2px (radius <= sqrt(5)) strictly inside mask & dist >= minBorderDist & Voronoi territory
+          for (let ly = 0; ly < h; ly++) {
+            const row = ly * w;
+            for (let lx = 0; lx < w; lx++) {
+              if (!inkMask[row + lx]) continue;
+              const yMin = Math.max(0, ly - 2);
+              const yMax = Math.min(h - 1, ly + 2);
+              const xMin = Math.max(0, lx - 2);
+              const xMax = Math.min(w - 1, lx + 2);
+              for (let ny = yMin; ny <= yMax; ny++) {
+                const dy = ny - ly;
+                const nRow = ny * w;
+                const gy = oy + ny;
+                if (gy < 0 || gy >= tileH) continue;
+                const gRow = gy * tileW;
+                for (let nx = xMin; nx <= xMax; nx++) {
+                  const dx = nx - lx;
+                  if (dx * dx + dy * dy > 5) continue;
+                  const nIdx = nRow + nx;
+                  if (!mask[nIdx] || dist[nIdx] < minBorderDist) continue;
+                  const gx = ox + nx;
+                  if (gx < 0 || gx >= tileW) continue;
+                  if (cellPoly && !MangaUtils.pointInPolygonXY(gx + 0.5, gy + 0.5, cellPoly)) continue;
+                  const outOff = (gRow + gx) * 4;
+                  if (outData[outOff + 3] === 0) paintedCount++;
+                  outData[outOff] = bgR;
+                  outData[outOff + 1] = bgG;
+                  outData[outOff + 2] = bgB;
+                  outData[outOff + 3] = 255;
+                }
+              }
+            }
+          }
+          b.canvasWiped = true;
+        }
+
+        // Binarizer sweep on raw OCR line boxes that extend past narrow pinched flood-fill necks
+        if (Array.isArray(ocrLineBoxesFull) && ocrLineBoxesFull.length > 0 && typeof MangaUtils.extractStrokeMaskOtsu === "function") {
+          for (let li = 0; li < ocrLineBoxesFull.length; li++) {
+            const lb = ocrLineBoxesFull[li];
+            const tx1 = Math.max(0, Math.floor((((lb[1] / 1000) * fullWidth) - tile.x) * scale) - 2);
+            const ty1 = Math.max(0, Math.floor((((lb[0] / 1000) * fullHeight) - tile.y) * scale) - 2);
+            const tx2 = Math.min(tileW, Math.ceil((((lb[3] / 1000) * fullWidth) - tile.x) * scale) + 2);
+            const ty2 = Math.min(tileH, Math.ceil((((lb[2] / 1000) * fullHeight) - tile.y) * scale) + 2);
+            const pw = tx2 - tx1;
+            const ph = ty2 - ty1;
+            if (pw < 4 || ph < 4 || pw * ph > 120000) continue;
+
+            // Count how much of this OCR box sits outside snap.mask (skip if already 100% covered)
+            let missedPx = 0;
+            for (let py = 0; py < ph; py++) {
+              const gy = ty1 + py;
+              const ly = gy - oy;
+              for (let px = 0; px < pw; px++) {
+                const gx = tx1 + px;
+                const lx = gx - ox;
+                const inSnap = lx >= 0 && lx < w && ly >= 0 && ly < h && mask[ly * w + lx];
+                if (!inSnap) missedPx++;
+              }
+            }
+            if (missedPx < Math.max(8, pw * ph * 0.08)) continue;
+
+            const patch = new Uint8ClampedArray(pw * ph * 4);
+            for (let py = 0; py < ph; py++) {
+              const srcRow = ((ty1 + py) * tileW + tx1) * 4;
+              patch.set(tileRgba.subarray(srcRow, srcRow + pw * 4), py * pw * 4);
+            }
+            const otsu = MangaUtils.extractStrokeMaskOtsu(patch, pw, ph, { dilatePx: 2 });
+            if (!otsu || otsu.empty) continue;
+            for (let py = 0; py < ph; py++) {
+              const gy = ty1 + py;
+              const gRow = gy * tileW;
+              for (let px = 0; px < pw; px++) {
+                if (!otsu.mask[py * pw + px]) continue;
+                const gx = tx1 + px;
+                // Do not overwrite already-clean interior borders if dist < minBorderDist
+                const lx = gx - ox;
+                const ly = gy - oy;
+                if (lx >= 0 && lx < w && ly >= 0 && ly < h && mask[ly * w + lx] && dist[ly * w + lx] < minBorderDist) {
+                  continue;
+                }
+                const outOff = (gRow + gx) * 4;
+                if (outData[outOff + 3] === 0) paintedCount++;
+                outData[outOff] = bgR;
+                outData[outOff + 1] = bgG;
+                outData[outOff + 2] = bgB;
+                outData[outOff + 3] = 255;
+              }
+            }
+            b.canvasWiped = true;
+          }
+        }
+      } else if (
+        !b.isSolidBubble &&
+        Array.isArray(b.bbox) &&
+        typeof MangaUtils.extractStrokeMaskOtsu === "function" &&
+        typeof MangaUtils.inpaintTeleaFMMPatch === "function"
+      ) {
+        // Non-solid / artwork / gradient / dark diagram blocks: Otsu stroke segmentation + Telea FMM Diffusion
+        const fullY1 = (b.bbox[0] / 1000) * fullHeight;
+        const fullX1 = (b.bbox[1] / 1000) * fullWidth;
+        const fullY2 = (b.bbox[2] / 1000) * fullHeight;
+        const fullX2 = (b.bbox[3] / 1000) * fullWidth;
+        const pad = 8;
+        const tx1 = Math.max(0, Math.floor((fullX1 - tile.x) * scale) - pad);
+        const ty1 = Math.max(0, Math.floor((fullY1 - tile.y) * scale) - pad);
+        const tx2 = Math.min(tileW, Math.ceil((fullX2 - tile.x) * scale) + pad);
+        const ty2 = Math.min(tileH, Math.ceil((fullY2 - tile.y) * scale) + pad);
+        const pw = tx2 - tx1;
+        const ph = ty2 - ty1;
+        if (pw < 12 || ph < 12 || pw * ph > 240000) continue;
+
+        const patch = new Uint8ClampedArray(pw * ph * 4);
+        for (let py = 0; py < ph; py++) {
+          const srcRow = ((ty1 + py) * tileW + tx1) * 4;
+          const dstRow = py * pw * 4;
+          patch.set(tileRgba.subarray(srcRow, srcRow + pw * 4), dstRow);
+        }
+
+        const otsu = MangaUtils.extractStrokeMaskOtsu(patch, pw, ph, { dilatePx: 2 });
+        if (!otsu || otsu.empty) continue;
+        const inpainted = MangaUtils.inpaintTeleaFMMPatch(patch, pw, ph, otsu.mask, 3);
+        if (inpainted <= 0) continue;
+
+        for (let py = 0; py < ph; py++) {
+          const pRow = py * pw;
+          const gRow = (ty1 + py) * tileW;
+          for (let px = 0; px < pw; px++) {
+            const pIdx = pRow + px;
+            if (!otsu.mask[pIdx]) continue;
+            const pOff = pIdx * 4;
+            const gOff = (gRow + tx1 + px) * 4;
+            if (outData[gOff + 3] === 0) paintedCount++;
+            outData[gOff] = patch[pOff];
+            outData[gOff + 1] = patch[pOff + 1];
+            outData[gOff + 2] = patch[pOff + 2];
+            outData[gOff + 3] = 255;
+          }
+        }
+        b.isTeleaInpainted = true;
+      }
+    }
+
+    if (paintedCount > 0) {
+      wctx.putImageData(outImgData, 0, 0);
+      const pngBlob = await wipeCanvas.convertToBlob({ type: "image/png" });
+      const pngBase64 = await blobToBase64(pngBlob);
+      cleanOverlays.push({
+        y1: Math.round(((tile.y / Math.max(1, fullHeight)) * 1000) * 100) / 100,
+        x1: Math.round(((tile.x / Math.max(1, fullWidth)) * 1000) * 100) / 100,
+        y2: Math.round((((tile.y + tile.height) / Math.max(1, fullHeight)) * 1000) * 100) / 100,
+        x2: Math.round((((tile.x + tile.width) / Math.max(1, fullWidth)) * 1000) * 100) / 100,
+        dataUrl: `data:image/png;base64,${pngBase64}`
+      });
+    }
+  }
+
+  return cleanOverlays;
 }
 
 function sanitizeReusableBaseBlocks(rawBlocks) {
@@ -2237,6 +2783,7 @@ function sanitizeReusableBaseBlocks(rawBlocks) {
       order: Number.isFinite(Number(b.order)) ? Number(b.order) : i + 1,
       blockType: b.blockType || "dialogue",
       boxType: b.boxType || "bubble",
+      imageSceneMode: b.imageSceneMode,
       sourceText,
       translatedText: String(b.translatedText || sourceText).trim(),
       detectedLang: String(b.detectedLang || "AUTO").toUpperCase(),
@@ -2259,7 +2806,7 @@ function sanitizeReusableBaseBlocks(rawBlocks) {
       fromCache: false
     });
   }
-  return out;
+  return enforceBlocksContrastInvariant(out, true);
 }
 
 /**
@@ -2327,27 +2874,67 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
   let collectedOcrErrors = [];
   let completedTiles = 0;
 
-  // Check if offline OCR is available so Layer 2 can refine Layer 1 output (and fall back cleanly on error)
-  const offlineOcrReady = useLayer2AI ? await isOfflineOcrLikelyAvailable() : true;
+  const isComicVisionFirst = imageSceneMode === "comic" && Boolean(useLayer2AI);
+  const offlineOcrReady = useLayer2AI && !isComicVisionFirst ? await isOfflineOcrLikelyAvailable() : true;
   vlTrace("IMG:PIPELINE:START", {
     imgUrl: imgUrl ? imgUrl.slice(0, 120) : "(base64)",
     fullWidth,
     fullHeight,
     tiles: tiles.length,
     useLayer2AI,
+    imageSceneMode,
+    visionFirst: isComicVisionFirst,
     offlineOcrReady,
     sourceLang
   });
 
-  notifyImageProgress(tabId, imgUrl, 0, tiles.length, useLayer2AI && !offlineOcrReady ? "ai" : "ocr");
+  notifyImageProgress(tabId, imgUrl, 0, tiles.length, isComicVisionFirst ? "ai" : "ocr");
 
-  const mapLayer1BlocksForTile = (layer1Res, tile, tIdx) => {
+  const mapLayer1BlocksForTile = (layer1Res, tile, tIdx, encInfo) => {
+    const rawList = Array.isArray(layer1Res && layer1Res.blocks) ? layer1Res.blocks : [];
+    const allBboxes = rawList.map((rb) => (rb && Array.isArray(rb.bbox) ? rb.bbox : null));
+    const hasTileRgba =
+      imageSceneMode === "comic" &&
+      encInfo &&
+      encInfo.tileRgba &&
+      encInfo.tileW > 16 &&
+      encInfo.tileH > 16 &&
+      typeof MangaUtils.snapBoxToBubbleByCenter === "function";
+
     const mappedTileBlocks = [];
-    for (let i = 0; i < layer1Res.blocks.length; i++) {
-      const b = layer1Res.blocks[i];
-      const remapped = MangaUtils.remapTileBboxToFull(b.bbox, tile, fullHeight);
-      const remappedBubble = Array.isArray(b.bubbleBbox)
-        ? MangaUtils.remapTileBboxToFull(b.bubbleBbox, tile, fullHeight).bbox
+    for (let i = 0; i < rawList.length; i++) {
+      const b = rawList[i];
+      let finalTileBbox = b.bbox;
+      let snapRes = null;
+      let isSolidBubble = false;
+      let isDarkBubble = Boolean(b.isDarkBubble);
+      let inBubble = Boolean(b.inBubble);
+      let bubbleBboxTile = b.bubbleBbox;
+      let bgColor = b.bgColor;
+      let safeAreaLocked = Boolean(b.lockedRegion);
+
+      if (hasTileRgba && b.boxType !== "sfx" && b.blockType !== "sfx" && b.boxType !== "skip") {
+        const neighborBboxes = allBboxes.filter((nb, idx) => idx !== i && Array.isArray(nb));
+        snapRes = MangaUtils.snapBoxToBubbleByCenter(encInfo.tileRgba, encInfo.tileW, encInfo.tileH, b.bbox, {
+          neighborBboxes
+        });
+        if (snapRes) {
+          isDarkBubble = Boolean(snapRes.isDarkBubble || isDarkBubble);
+          if (snapRes.isSolidBubble) {
+            isSolidBubble = true;
+            inBubble = true;
+            finalTileBbox = Array.isArray(snapRes.safeBbox) ? snapRes.safeBbox : b.bbox;
+            bubbleBboxTile = snapRes.bubbleBbox || bubbleBboxTile;
+            const mBg = snapRes.medianBgColor;
+            bgColor = `rgb(${mBg.r}, ${mBg.g}, ${mBg.b})`;
+            safeAreaLocked = true;
+          }
+        }
+      }
+
+      const remapped = MangaUtils.remapTileBboxToFull(finalTileBbox, tile, fullHeight);
+      const remappedBubble = Array.isArray(bubbleBboxTile)
+        ? MangaUtils.remapTileBboxToFull(bubbleBboxTile, tile, fullHeight).bbox
         : undefined;
       const remappedAnchor = Array.isArray(b.sourceAnchorBbox)
         ? MangaUtils.remapTileBboxToFull(b.sourceAnchorBbox, tile, fullHeight).bbox
@@ -2356,26 +2943,55 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
         Array.isArray(b.bubbleContour) && typeof MangaUtils.remapContourToFull === "function"
           ? MangaUtils.remapContourToFull(b.bubbleContour, tile, fullHeight)
           : undefined;
+      const anchorSrc = Array.isArray(b.sourceAnchorBbox) ? b.sourceAnchorBbox : b.bbox;
+      const anchorCenter = {
+        x: (((anchorSrc[1] + anchorSrc[3]) * 0.5) / 1000) * encInfo.tileW,
+        y: (((anchorSrc[0] + anchorSrc[2]) * 0.5) / 1000) * encInfo.tileH
+      };
+      const maskContourPx =
+        isSolidBubble && snapRes && typeof MangaUtils.extractMaskContourPolygon === "function"
+          ? MangaUtils.extractMaskContourPolygon(snapRes.mask, snapRes.width, snapRes.height, snapRes.offsetX, snapRes.offsetY)
+          : null;
+      const remappedOcrBoxes = Array.isArray(b.ocrLineBoxes)
+        ? b.ocrLineBoxes.map((lb) => MangaUtils.remapTileBboxToFull(lb, tile, fullHeight).bbox)
+        : [MangaUtils.remapTileBboxToFull(b.bbox, tile, fullHeight).bbox];
       const blockObj = {
         id: `l1-${Date.now()}-${tIdx}-${i}`,
         order: tIdx * 100 + (b.order || i + 1),
         blockType: b.blockType || "dialogue",
         boxType: b.boxType || "bubble",
+        imageSceneMode: b.imageSceneMode || imageSceneMode,
         sourceText: b.sourceText,
         translatedText: b.translatedText,
         detectedLang: b.detectedLang || "AUTO",
         bbox: remapped.bbox,
         edgeMarginScore: remapped.edgeMarginScore,
         lineCount: b.lineCount || 1,
-        lockedRegion: Boolean(b.lockedRegion),
-        inBubble: Boolean(b.inBubble),
+        lockedRegion: safeAreaLocked,
+        inBubble,
         bubbleBbox: remappedBubble,
         sourceAnchorBbox: remappedAnchor,
         bubbleContour: remappedContour,
         bubbleClusterCount: Number(b.bubbleClusterCount) || 0,
-        isDarkBubble: Boolean(b.isDarkBubble),
+        isSolidBubble,
+        isDarkBubble,
+        bgColor,
         _isRepetitiveBg: Boolean(b._isRepetitiveBg),
         _tileIdx: tIdx,
+        _ocrLineBoxesFull: remappedOcrBoxes,
+        _snap: isSolidBubble && snapRes ? {
+          mask: snapRes.mask,
+          dist: snapRes.wipeDist || snapRes.dist,
+          width: snapRes.width,
+          height: snapRes.height,
+          offsetX: snapRes.offsetX,
+          offsetY: snapRes.offsetY,
+          medianBgColor: snapRes.medianBgColor,
+          maskContourPx,
+          anchorCenter,
+          tileW: encInfo.tileW,
+          tileH: encInfo.tileH
+        } : undefined,
         layer: 1,
         fromCache: false
       };
@@ -2513,13 +3129,14 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     });
   };
 
-  const runVisionFallbackForTile = async (tIdx, ctxSnapshot, layer1Hints, tileEnc, tileBubbles, l1RefBlocks) => {
+  const runVisionFallbackForTile = async (tIdx, ctxSnapshot, layer1Hints, tileEnc, tileBubbles, l1RefBlocks, skipBubblePreDetect) => {
     const tile = tiles[tIdx];
+    const needRgba = Boolean(isComicVisionFirst || !Array.isArray(tileBubbles));
     const enc =
-      tileEnc || (await encodeTileForPipeline(bitmap, tile, fallbackBase64, mimeType, !Array.isArray(tileBubbles)));
+      tileEnc || (await encodeTileForPipeline(bitmap, tile, fallbackBase64, mimeType, needRgba));
     const { tileBase64, tileMime } = enc;
     let resolvedBubbles = Array.isArray(tileBubbles) ? tileBubbles : [];
-    if (resolvedBubbles.length === 0 && enc.tileRgba && tile.width > 40 && tile.height > 40) {
+    if (!skipBubblePreDetect && imageSceneMode === "comic" && resolvedBubbles.length === 0 && enc.tileRgba && tile.width > 40 && tile.height > 40) {
       const rawDb = MangaUtils.detectSpeechBubblesFromRgba(enc.tileRgba, tile.width, tile.height);
       resolvedBubbles = rawDb.map((db) => ({
         bbox: MangaUtils.remapTileBboxToFull(db.bbox, tile, fullHeight).bbox,
@@ -2532,6 +3149,29 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
       }));
     }
 
+    let pixelHintBubbles = [];
+    if (isComicVisionFirst && enc.tileRgba && enc.tileW > 40 && enc.tileH > 40) {
+      const rawHints = MangaUtils.detectSpeechBubblesFromRgba(enc.tileRgba, enc.tileW, enc.tileH);
+      let yoloHints = [];
+      try {
+        const yRes = await sendToOffscreen(
+          { type: "vl:offscreen-yolo-bubbles", imageBase64: tileBase64, mimeType: tileMime },
+          8000
+        );
+        if (yRes && yRes.ok && Array.isArray(yRes.bubbles)) {
+          yoloHints = yRes.bubbles;
+        }
+      } catch {
+        // Offscreen YOLO optional hint
+      }
+      const combined = yoloHints.length > 0 ? yoloHints.concat(rawHints.filter((h) => h && h.isDark)) : rawHints;
+      pixelHintBubbles = combined.filter((hb) => {
+        if (!hb || !Array.isArray(hb.bbox)) return false;
+        const ink = MangaUtils.measureBubbleInkDensity(enc.tileRgba, enc.tileW, enc.tileH, hb.bbox, Boolean(hb.isDark));
+        return ink && ink.hasTextLikeInk;
+      });
+    }
+
     const prompts = buildMangaPrompts(
       styleProfile,
       sourceLang,
@@ -2541,12 +3181,14 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
       { index: tIdx, totalTiles: tiles.length },
       layer1Hints,
       resolvedReadingMode,
-      imageSceneMode
+      imageSceneMode,
+      pixelHintBubbles
     );
 
     vlTrace("IMG:5-LAYER2-VISION:START", {
       tile: tIdx + 1,
       totalTiles: tiles.length,
+      visionFirst: Boolean(skipBubblePreDetect),
       hasLayer1Hints: Boolean(layer1Hints),
       layer1HintCount: layer1Hints ? layer1Hints.length : 0
     });
@@ -2563,7 +3205,79 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     const glossaryHints =
       parsed && Array.isArray(parsed.glossaryHints) ? parsed.glossaryHints : [];
 
-    const tileBlocks = Array.isArray(parsed && parsed.blocks) ? parsed.blocks : [];
+    const rawTileBlocks = Array.isArray(parsed && parsed.blocks) ? parsed.blocks : [];
+    const tileBlocks = [];
+    const splitSentencesForDoubleBubble = (txt, isSource) => {
+      const s = String(txt || "").trim();
+      if (!s) return [];
+      const parts = s
+        .split(isSource ? /(?<=[。！？!?])\s*|\n+/ : /(?<=[.!?。！？])\s+|\n+/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      return parts;
+    };
+
+    for (let i = 0; i < rawTileBlocks.length; i++) {
+      const item = rawTileBlocks[i];
+      if (!item || typeof item !== "object") continue;
+      const rawBbox = [Number(item.y1), Number(item.x1), Number(item.y2), Number(item.x2)];
+      if (isComicVisionFirst && pixelHintBubbles.length >= 2 && rawBbox.every(Number.isFinite)) {
+        const coveredHints = [];
+        for (let h = 0; h < pixelHintBubbles.length; h++) {
+          const hb = pixelHintBubbles[h];
+          const ov = MangaUtils.computeBoxOverlapMetrics(hb.bbox, rawBbox);
+          if (ov.containment >= 0.48 || ov.iou >= 0.28) {
+            coveredHints.push(hb);
+          }
+        }
+        // Keep only non-overlapping distinct bubble lobes
+        const distinctHints = [];
+        for (let h = 0; h < coveredHints.length; h++) {
+          const cand = coveredHints[h];
+          const clashes = distinctHints.some((prev) => MangaUtils.computeBoxOverlapMetrics(prev.bbox, cand.bbox).iou >= 0.2);
+          if (!clashes) distinctHints.push(cand);
+        }
+        if (distinctHints.length >= 2) {
+          const sParts = splitSentencesForDoubleBubble(item.s, true);
+          const tParts = splitSentencesForDoubleBubble(item.t, false);
+          if (tParts.length >= 2 && distinctHints.length <= 3) {
+            // Order lobes in comic reading order
+            distinctHints.sort((a, b) => {
+              const ay = (a.bbox[0] + a.bbox[2]) / 2;
+              const by = (b.bbox[0] + b.bbox[2]) / 2;
+              if (Math.abs(ay - by) > 65) return ay - by;
+              const ax = (a.bbox[1] + a.bbox[3]) / 2;
+              const bx = (b.bbox[1] + b.bbox[3]) / 2;
+              return sourceLang === "ja" ? bx - ax : ax - bx;
+            });
+            const kCount = Math.min(distinctHints.length, tParts.length);
+            for (let k = 0; k < kCount; k++) {
+              const sStart = Math.floor((k * sParts.length) / kCount);
+              const sEnd = k === kCount - 1 ? sParts.length : Math.floor(((k + 1) * sParts.length) / kCount);
+              const tStart = Math.floor((k * tParts.length) / kCount);
+              const tEnd = k === kCount - 1 ? tParts.length : Math.floor(((k + 1) * tParts.length) / kCount);
+              const hb = distinctHints[k].bbox;
+              tileBlocks.push(
+                Object.assign({}, item, {
+                  s: (sParts.slice(sStart, Math.max(sStart + 1, sEnd)).join(" ") || item.s).trim(),
+                  t: tParts.slice(tStart, Math.max(tStart + 1, tEnd)).join(" ").trim(),
+                  y1: hb[0],
+                  x1: hb[1],
+                  y2: hb[2],
+                  x2: hb[3]
+                })
+              );
+            }
+            continue;
+          }
+        }
+      }
+      tileBlocks.push(item);
+    }
+
+    const allRawTileBboxes = tileBlocks.map((tb) =>
+      tb && tb.y1 != null ? [Number(tb.y1), Number(tb.x1), Number(tb.y2), Number(tb.x2)] : null
+    );
     const mappedTileBlocks = [];
 
     for (let i = 0; i < tileBlocks.length; i++) {
@@ -2574,12 +3288,57 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
       if (!MangaUtils.shouldTranslateOcrText(sourceText, sourceLang)) continue;
 
       const rawBlockType = String(item.type || "dialogue").toLowerCase();
+      const rawBoxType = String(item.boxType || "").toLowerCase();
+      if (rawBoxType === "skip" || rawBlockType === "skip") continue;
+
+      const rawTileBbox = [item.y1, item.x1, item.y2, item.x2];
+      let finalTileBbox = rawTileBbox;
+      let snapRes = null;
+      let isSolidBubble = false;
+      let isDarkBubble = false;
+      let inBubble = rawBlockType === "dialogue";
+      let bubbleBboxFull;
+      let bgColor;
+      let safeAreaLocked = false;
+
+      if (
+        isComicVisionFirst &&
+        enc.tileRgba &&
+        enc.tileW > 16 &&
+        enc.tileH > 16 &&
+        typeof MangaUtils.snapBoxToBubbleByCenter === "function"
+      ) {
+        const neighborBboxes = allRawTileBboxes.filter((nb, idx) => idx !== i && Array.isArray(nb));
+        snapRes = MangaUtils.snapBoxToBubbleByCenter(enc.tileRgba, enc.tileW, enc.tileH, rawTileBbox, {
+          neighborBboxes
+        });
+        isDarkBubble = Boolean(snapRes && snapRes.isDarkBubble);
+        if (snapRes && snapRes.isSolidBubble) {
+          isSolidBubble = true;
+          inBubble = true;
+          finalTileBbox = Array.isArray(snapRes.safeBbox) ? snapRes.safeBbox : rawTileBbox;
+          bubbleBboxFull = MangaUtils.remapTileBboxToFull(snapRes.bubbleBbox, tile, fullHeight).bbox;
+          const mBg = snapRes.medianBgColor;
+          bgColor = `rgb(${mBg.r}, ${mBg.g}, ${mBg.b})`;
+          safeAreaLocked = true;
+        } else {
+          // Complex artwork / unboxed text: never wipe artwork, lock bbox so it does not expand
+          inBubble = false;
+          safeAreaLocked = true;
+        }
+      }
+
       const boxType = MangaUtils.normalizeComicBoxType(item.boxType, rawBlockType, imageSceneMode, {
         sourceText,
         translatedText,
-        inBubble: rawBlockType === "dialogue"
+        inBubble,
+        isDarkBubble
       });
       if (boxType === "skip") continue;
+      if (boxType === "sfx" && !isSolidBubble) {
+        // Unboxed pure SFX on artwork: do not wipe canvas
+        inBubble = false;
+      }
       const blockType =
         boxType === "sfx"
           ? "sfx"
@@ -2588,22 +3347,53 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
           : "dialogue";
 
       const remapped = MangaUtils.remapTileBboxToFull(
-        [item.y1, item.x1, item.y2, item.x2],
+        finalTileBbox,
         tile,
         fullHeight
       );
 
+      const l2AnchorCenter = {
+        x: (((rawTileBbox[1] + rawTileBbox[3]) * 0.5) / 1000) * enc.tileW,
+        y: (((rawTileBbox[0] + rawTileBbox[2]) * 0.5) / 1000) * enc.tileH
+      };
+      const l2MaskContourPx =
+        isSolidBubble && snapRes && typeof MangaUtils.extractMaskContourPolygon === "function"
+          ? MangaUtils.extractMaskContourPolygon(snapRes.mask, snapRes.width, snapRes.height, snapRes.offsetX, snapRes.offsetY)
+          : null;
       const blockObj = {
         id: `l2-${Date.now()}-${tIdx}-${i}`,
         order: Number.isFinite(Number(item.order)) ? tIdx * 100 + Number(item.order) : tIdx * 100 + i + 1,
         blockType,
         boxType,
+        imageSceneMode,
         sourceText,
         translatedText,
         detectedLang: String(item.l || "AUTO").toUpperCase().slice(0, 6),
         bbox: remapped.bbox,
         edgeMarginScore: remapped.edgeMarginScore,
         lineCount: Math.max(1, Math.min(20, Math.round(Number(item.lc) || 1))),
+        inBubble,
+        bubbleBbox: bubbleBboxFull,
+        isSolidBubble,
+        isDarkBubble,
+        bgColor,
+        lockedRegion: safeAreaLocked,
+        _safeAreaLocked: safeAreaLocked,
+        _tileIdx: tIdx,
+        _ocrLineBoxesFull: [MangaUtils.remapTileBboxToFull(rawTileBbox, tile, fullHeight).bbox],
+        _snap: isSolidBubble && snapRes ? {
+          mask: snapRes.mask,
+          dist: snapRes.wipeDist || snapRes.dist,
+          width: snapRes.width,
+          height: snapRes.height,
+          offsetX: snapRes.offsetX,
+          offsetY: snapRes.offsetY,
+          medianBgColor: snapRes.medianBgColor,
+          maskContourPx: l2MaskContourPx,
+          anchorCenter: l2AnchorCenter,
+          tileW: enc.tileW,
+          tileH: enc.tileH
+        } : undefined,
         layer: 2,
         fromCache: false
       };
@@ -2613,7 +3403,9 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     vlTrace("IMG:5-LAYER2-VISION:OK", { tile: tIdx + 1, model: usedModel, blocks: mappedTileBlocks.length });
     completedTiles++;
     notifyImageProgress(tabId, imgUrl, completedTiles, tiles.length, "ai");
-    const snappedBlocks = snapVisionBlocksToBubbles(mappedTileBlocks, resolvedBubbles, l1RefBlocks);
+    const snappedBlocks = skipBubblePreDetect
+      ? mappedTileBlocks
+      : snapVisionBlocksToBubbles(mappedTileBlocks, resolvedBubbles, l1RefBlocks);
     return { mappedTileBlocks: snappedBlocks, sceneSummary, glossaryHints };
   };
 
@@ -2633,7 +3425,6 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
   };
 
   try {
-    // 1) Run Offline OCR + Layer 1 across all tiles when available
     const tileFallbackBatches = new Map();
     const perTileInfo = tiles.map(() => ({
       visibleCount: 0,
@@ -2641,8 +3432,99 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
       lowConfCount: 0,
       bubbles: []
     }));
+    const tilesNeedingFullVision = new Set();
+    const rescuedAll = [];
+    const rescuedPerTile = new Set();
 
-    if (!useLayer2AI || offlineOcrReady) {
+    if (isComicVisionFirst) {
+      // Vision-First architecture for comic + Layer 2 AI (1 Vision API call per tile, zero Offline OCR)
+      for (let tIdx = 0; tIdx < tiles.length; tIdx++) {
+        const tile = tiles[tIdx];
+        try {
+          debugStats.visionTileCalled++;
+          const res = await runVisionFallbackForTile(tIdx, runningContext, null, null, null, null, true);
+          const vBlocks = res && Array.isArray(res.mappedTileBlocks) ? res.mappedTileBlocks : [];
+          if (res && res.sceneSummary) lastSceneSummary = res.sceneSummary;
+          if (res && Array.isArray(res.glossaryHints) && res.glossaryHints.length > 0) {
+            allGlossaryHints = allGlossaryHints.concat(res.glossaryHints);
+          }
+          for (let k = 0; k < vBlocks.length; k++) {
+            vBlocks[k]._tileIdx = tIdx;
+            rawCollected.push(vBlocks[k]);
+          }
+          if (tiles.length > 1 && vBlocks.length > 0) {
+            runningContext = MangaUtils.updateChapterContext(
+              runningContext,
+              pageUrl,
+              vBlocks,
+              lastSceneSummary,
+              allGlossaryHints
+            );
+          }
+        } catch (visionErr) {
+          const errMsg = visionErr instanceof Error ? visionErr.message : String(visionErr);
+          visionFallbackErrors.push(errMsg);
+          if (!debugStats.layer2Error) debugStats.layer2Error = errMsg;
+          vlTraceError("IMG:VISION-FIRST:FALLBACK-L1", { tile: tIdx + 1, error: errMsg });
+          console.warn(`[VietLens][IMG:VISION-FIRST] Tile ${tIdx + 1} lỗi Vision API, fallback về Lớp 1 Offline:`, errMsg);
+          fallbackFromLayer2 = true;
+
+          // Automatic fallback to Layer 1 Offline OCR on this tile
+          const { tileBase64, tileMime, tileRgba, tileW, tileH } = await encodeTileForPipeline(
+            bitmap,
+            tile,
+            fallbackBase64,
+            mimeType,
+            true
+          );
+          const layer1Res = await runOfflineOcrOnTile(
+            tileBase64,
+            tileMime,
+            tileRgba,
+            tileW,
+            tileH,
+            sourceLang,
+            glossary,
+            resolvedReadingMode,
+            imageSceneMode,
+            false,
+            settings && settings.googleCloudVisionApiKey
+          );
+          if (layer1Res.ocrEngine !== "none") {
+            anyOfflineOcrAvailable = true;
+            ocrEngineUsed = layer1Res.ocrEngine;
+          }
+          if (layer1Res.missingZhPack) anyMissingZhPack = true;
+          if (Array.isArray(layer1Res.ocrErrors) && layer1Res.ocrErrors.length > 0) {
+            collectedOcrErrors = collectedOcrErrors.concat(layer1Res.ocrErrors);
+          }
+          const mappedTileBlocks = mapLayer1BlocksForTile(layer1Res || { blocks: [] }, tile, tIdx, {
+            tileRgba,
+            tileW,
+            tileH
+          });
+          for (let i = 0; i < mappedTileBlocks.length; i++) {
+            rawCollected.push(mappedTileBlocks[i]);
+          }
+          debugStats.detectedBubbles += Number(layer1Res.detectedBubbleCount) || 0;
+          debugStats.rawOcrLines += Number(layer1Res.rawOcrLineCount) || 0;
+          debugStats.skippedBlocks += Number(layer1Res.skippedCount) || 0;
+          debugStats.l1Blocks += mappedTileBlocks.filter((b) => b.boxType !== "skip" && b.boxType !== "sfx").length;
+          completedTiles++;
+          notifyImageProgress(tabId, imgUrl, completedTiles, tiles.length, "ocr");
+        }
+      }
+
+      if (fallbackFromLayer2 && !anyOfflineOcrAvailable && rawCollected.length === 0) {
+        const diag = collectedOcrErrors.length > 0 ? ` (${collectedOcrErrors.slice(0, 2).join(" | ")})` : "";
+        const err = new Error(
+          `Vision AI lỗi (${debugStats.layer2Error || "không phản hồi"}) và không có bộ OCR offline dự phòng${diag}.`
+        );
+        err.code = "VISION_AND_OFFLINE_FAILED";
+        throw err;
+      }
+    } else {
+      // Standard Offline OCR -> Layer 1 (and Layer 2 batch refine for ecommerce / Layer 1 fallback)
       for (let tIdx = 0; tIdx < tiles.length; tIdx++) {
         const tile = tiles[tIdx];
         const { tileBase64, tileMime, tileRgba, tileW, tileH } = await encodeTileForPipeline(
@@ -2662,7 +3544,8 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
           glossary,
           resolvedReadingMode,
           imageSceneMode,
-          useLayer2AI
+          useLayer2AI,
+          settings && settings.googleCloudVisionApiKey
         );
         if (layer1Res.ocrEngine !== "none") {
           anyOfflineOcrAvailable = true;
@@ -2673,7 +3556,11 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
           collectedOcrErrors = collectedOcrErrors.concat(layer1Res.ocrErrors);
         }
 
-        const mappedTileBlocks = mapLayer1BlocksForTile(layer1Res || { blocks: [] }, tile, tIdx);
+        const mappedTileBlocks = mapLayer1BlocksForTile(layer1Res || { blocks: [] }, tile, tIdx, {
+          tileRgba,
+          tileW,
+          tileH
+        });
         let tileVisible = 0;
         for (let i = 0; i < mappedTileBlocks.length; i++) {
           rawCollected.push(mappedTileBlocks[i]);
@@ -2720,143 +3607,130 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
         completedTiles++;
         notifyImageProgress(tabId, imgUrl, completedTiles, tiles.length, "ocr");
       }
-    }
 
-    if (!useLayer2AI && !anyOfflineOcrAvailable) {
-      const diag = collectedOcrErrors.length > 0 ? ` (${collectedOcrErrors.slice(0, 2).join(" | ")})` : "";
-      const err = new Error(
-        `Chưa phát hiện bộ OCR offline trên máy (WinOCR / TextDetector)${diag}. Hãy chạy VietLensExtension/win-ocr-host/install-win-ocr.bat để bật Windows OCR miễn phí, hoặc kích hoạt Pro + API Key để dùng AI Lớp 2.`
-      );
-      err.code = "NO_OFFLINE_OCR";
-      throw err;
-    }
+      if (!useLayer2AI && !anyOfflineOcrAvailable) {
+        const diag = collectedOcrErrors.length > 0 ? ` (${collectedOcrErrors.slice(0, 2).join(" | ")})` : "";
+        const err = new Error(
+          `Chưa phát hiện bộ OCR offline trên máy (WinOCR / TextDetector)${diag}. Hãy chạy VietLensExtension/win-ocr-host/install-win-ocr.bat để bật Windows OCR miễn phí, hoặc kích hoạt Pro + API Key để dùng AI Lớp 2.`
+        );
+        err.code = "NO_OFFLINE_OCR";
+        throw err;
+      }
 
-    // 2) Per-tile Vision AI fallback / collage rescue when Layer 2 AI is enabled
-    const tilesNeedingFullVision = new Set();
-    if (useLayer2AI) {
-      for (let tIdx = 0; tIdx < tiles.length; tIdx++) {
-        const info = perTileInfo[tIdx];
-        if (!offlineOcrReady || info.visibleCount === 0) {
-          tilesNeedingFullVision.add(tIdx);
-        } else if (
-          imageSceneMode === "comic" &&
-          info.lowConfCount >= 4 &&
-          info.visibleCount < 2
-        ) {
+      if (useLayer2AI && !anyOfflineOcrAvailable && rawCollected.length === 0) {
+        for (let tIdx = 0; tIdx < tiles.length; tIdx++) {
           tilesNeedingFullVision.add(tIdx);
         }
       }
-    }
 
-    // Collage rescue ONLY on tiles that have valid OCR blocks + <= 1 isolated missed bubble (no full-tile Vision queued)
-    const rescuedAll = [];
-    if (useLayer2AI && imageSceneMode === "comic" && tileFallbackBatches.size > 0) {
-      for (const [tIdx, batch] of tileFallbackBatches.entries()) {
-        if (tilesNeedingFullVision.has(tIdx)) continue;
-        try {
-          debugStats.visionCollageRegions += batch.regions.length;
-          notifyImageProgress(tabId, imgUrl, tIdx, tiles.length, "ai");
-          const rescuedBlocks = await cropRegionsAndRecognizeWithVision(bitmap, batch.tile, batch.regions, {
-            styleProfile,
-            sourceLang,
-            glossary,
-            chapterContext: runningContext,
-            readingMode: resolvedReadingMode,
-            settings,
-            fullHeight
-          });
-          const tileBubbles = (perTileInfo[tIdx] && perTileInfo[tIdx].bubbles) || [];
-          const snappedRescued = snapVisionBlocksToBubbles(rescuedBlocks, tileBubbles, null);
-          if (snappedRescued.length === 0) {
-            tilesNeedingFullVision.add(tIdx);
-          } else {
+      if (useLayer2AI && imageSceneMode === "comic" && tileFallbackBatches.size > 0 && tilesNeedingFullVision.size === 0) {
+        for (const [tIdx, batch] of tileFallbackBatches.entries()) {
+          try {
+            debugStats.visionCollageRegions += batch.regions.length;
+            notifyImageProgress(tabId, imgUrl, tIdx, tiles.length, "ai");
+            const rescuedBlocks = await cropRegionsAndRecognizeWithVision(bitmap, batch.tile, batch.regions, {
+              styleProfile,
+              sourceLang,
+              glossary,
+              chapterContext: runningContext,
+              readingMode: resolvedReadingMode,
+              settings,
+              fullHeight
+            });
+            const tileBubbles = (perTileInfo[tIdx] && perTileInfo[tIdx].bubbles) || [];
+            const snappedRescued = snapVisionBlocksToBubbles(rescuedBlocks, tileBubbles, null);
             for (let r = 0; r < snappedRescued.length; r++) {
               if (snappedRescued[r]._model) usedModel = snappedRescued[r]._model;
               delete snappedRescued[r]._model;
               snappedRescued[r]._tileIdx = tIdx;
               rescuedAll.push(snappedRescued[r]);
+              rescuedPerTile.add(tIdx);
             }
+          } catch (cropErr) {
+            const errMsg = cropErr instanceof Error ? cropErr.message : String(cropErr);
+            console.warn("[VietLens][IMG:5-LAYER2-CROP-COLLAGE] Lỗi fallback vùng sót:", cropErr);
+            visionFallbackErrors.push(errMsg);
+            vlTraceError("IMG:5-LAYER2-CROP-COLLAGE:ERR", { error: errMsg });
           }
-        } catch (cropErr) {
-          const errMsg = cropErr instanceof Error ? cropErr.message : String(cropErr);
-          console.warn("[VietLens][IMG:5-LAYER2-CROP-COLLAGE] Lỗi fallback vùng sót:", cropErr);
-          visionFallbackErrors.push(errMsg);
-          tilesNeedingFullVision.add(tIdx);
-          vlTraceError("IMG:5-LAYER2-CROP-COLLAGE:ERR", { error: errMsg });
         }
       }
-    }
 
-    // Full-tile Vision fallback per tile (fixes multi-tile strips, blank tiles, and handwritten bubbles in comic mode)
-    if (useLayer2AI && tilesNeedingFullVision.size > 0) {
-      for (const tIdx of tilesNeedingFullVision) {
-        const l1OnTile = rawCollected.filter((b) => b && b._tileIdx === tIdx && b.boxType !== "skip");
-        try {
-          debugStats.visionTileCalled++;
-          const tileBubbles = (perTileInfo[tIdx] && perTileInfo[tIdx].bubbles) || [];
-          const res = await runVisionFallbackForTile(tIdx, runningContext, null, null, tileBubbles, l1OnTile);
-          const vBlocks = (res && Array.isArray(res.mappedTileBlocks) ? res.mappedTileBlocks : []).map((vb) =>
-            Object.assign({}, vb, { _tileIdx: tIdx })
-          );
-          if (res && res.sceneSummary) lastSceneSummary = res.sceneSummary;
-          if (res && Array.isArray(res.glossaryHints) && res.glossaryHints.length > 0) {
-            allGlossaryHints = allGlossaryHints.concat(res.glossaryHints);
+      if (useLayer2AI) {
+        for (let tIdx = 0; tIdx < tiles.length; tIdx++) {
+          const info = perTileInfo[tIdx];
+          if (info.visibleCount === 0 && !rescuedPerTile.has(tIdx)) {
+            tilesNeedingFullVision.add(tIdx);
           }
+        }
+      }
 
-          // Guard: if Vision returned 0 blocks or < 50% of valid Layer 1 blocks on this tile, KEEP Layer 1
-          const tooFewBlocks =
-            (l1OnTile.length > 0 && vBlocks.length === 0) ||
-            (l1OnTile.length >= 2 && vBlocks.length < Math.ceil(l1OnTile.length * 0.5));
-          if (tooFewBlocks) {
-            const msg = `Tile ${tIdx + 1}: Vision trả ${vBlocks.length}/${l1OnTile.length} block (<50%), giữ nguyên Lớp 1.`;
-            visionFallbackErrors.push(msg);
-            if (!debugStats.layer2Error) debugStats.layer2Error = msg;
-            fallbackFromLayer2 = true;
-          } else if (vBlocks.length > 0) {
-            for (let i = rawCollected.length - 1; i >= 0; i--) {
-              if (rawCollected[i] && rawCollected[i]._tileIdx === tIdx) {
-                rawCollected.splice(i, 1);
+      if (useLayer2AI && tilesNeedingFullVision.size > 0) {
+        for (const tIdx of tilesNeedingFullVision) {
+          const l1OnTile = rawCollected.filter((b) => b && b._tileIdx === tIdx && b.boxType !== "skip");
+          try {
+            debugStats.visionTileCalled++;
+            const tileBubbles = (perTileInfo[tIdx] && perTileInfo[tIdx].bubbles) || [];
+            const res = await runVisionFallbackForTile(tIdx, runningContext, null, null, tileBubbles, l1OnTile, false);
+            const vBlocks = (res && Array.isArray(res.mappedTileBlocks) ? res.mappedTileBlocks : []).map((vb) =>
+              Object.assign({}, vb, { _tileIdx: tIdx })
+            );
+            if (res && res.sceneSummary) lastSceneSummary = res.sceneSummary;
+            if (res && Array.isArray(res.glossaryHints) && res.glossaryHints.length > 0) {
+              allGlossaryHints = allGlossaryHints.concat(res.glossaryHints);
+            }
+
+            const tooFewBlocks =
+              (l1OnTile.length > 0 && vBlocks.length === 0) ||
+              (l1OnTile.length >= 2 && vBlocks.length < Math.ceil(l1OnTile.length * 0.5));
+            if (tooFewBlocks) {
+              const msg = `Tile ${tIdx + 1}: Vision trả ${vBlocks.length}/${l1OnTile.length} block (<50%), giữ nguyên Lớp 1.`;
+              visionFallbackErrors.push(msg);
+              if (!debugStats.layer2Error) debugStats.layer2Error = msg;
+              fallbackFromLayer2 = true;
+            } else if (vBlocks.length > 0) {
+              for (let i = rawCollected.length - 1; i >= 0; i--) {
+                if (rawCollected[i] && rawCollected[i]._tileIdx === tIdx) {
+                  rawCollected.splice(i, 1);
+                }
+              }
+              for (let k = 0; k < vBlocks.length; k++) {
+                rawCollected.push(vBlocks[k]);
+              }
+              if (tiles.length > 1) {
+                runningContext = MangaUtils.updateChapterContext(
+                  runningContext,
+                  pageUrl,
+                  vBlocks,
+                  lastSceneSummary,
+                  allGlossaryHints
+                );
               }
             }
-            for (let k = 0; k < vBlocks.length; k++) {
-              rawCollected.push(vBlocks[k]);
+          } catch (tileVisErr) {
+            const errMsg = tileVisErr instanceof Error ? tileVisErr.message : String(tileVisErr);
+            visionFallbackErrors.push(errMsg);
+            if (!debugStats.layer2Error) debugStats.layer2Error = errMsg;
+            vlTraceError("IMG:5-LAYER2-VISION:TILE-ERR", { tile: tIdx + 1, error: errMsg });
+            if (l1OnTile.length > 0) {
+              fallbackFromLayer2 = true;
             }
-            if (tiles.length > 1) {
-              runningContext = MangaUtils.updateChapterContext(
-                runningContext,
-                pageUrl,
-                vBlocks,
-                lastSceneSummary,
-                allGlossaryHints
-              );
-            }
-          }
-        } catch (tileVisErr) {
-          const errMsg = tileVisErr instanceof Error ? tileVisErr.message : String(tileVisErr);
-          visionFallbackErrors.push(errMsg);
-          if (!debugStats.layer2Error) debugStats.layer2Error = errMsg;
-          vlTraceError("IMG:5-LAYER2-VISION:TILE-ERR", { tile: tIdx + 1, error: errMsg });
-          if (l1OnTile.length > 0) {
-            fallbackFromLayer2 = true;
           }
         }
       }
-    }
 
-    // Replace any Layer 1 repetitive-garbage blocks overlapped by rescued Vision blocks,
-    // and merge rescued blocks into rawCollected.
-    if (rescuedAll.length > 0) {
-      for (let i = rawCollected.length - 1; i >= 0; i--) {
-        const l1b = rawCollected[i];
-        if (!l1b || !l1b._isRepetitiveBg) continue;
-        const replaced = rescuedAll.some((rb) => {
-          const ov = MangaUtils.computeBoxOverlapMetrics(l1b.bbox, rb.bbox);
-          return ov.iou > 0.1 || ov.containment >= 0.25;
-        });
-        if (replaced) rawCollected.splice(i, 1);
-      }
-      for (let r = 0; r < rescuedAll.length; r++) {
-        rawCollected.push(rescuedAll[r]);
+      if (rescuedAll.length > 0) {
+        for (let i = rawCollected.length - 1; i >= 0; i--) {
+          const l1b = rawCollected[i];
+          if (!l1b || !l1b._isRepetitiveBg) continue;
+          const replaced = rescuedAll.some((rb) => {
+            const ov = MangaUtils.computeBoxOverlapMetrics(l1b.bbox, rb.bbox);
+            return ov.iou > 0.1 || ov.containment >= 0.25;
+          });
+          if (replaced) rawCollected.splice(i, 1);
+        }
+        for (let r = 0; r < rescuedAll.length; r++) {
+          rawCollected.push(rescuedAll[r]);
+        }
       }
     }
 
@@ -2878,19 +3752,27 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
         seenRepetitiveBg.push(blk);
       }
       delete blk._isRepetitiveBg;
-      delete blk._tileIdx;
       collapsedRaw.push(blk);
     }
     rawCollected.length = 0;
     for (let i = 0; i < collapsedRaw.length; i++) rawCollected.push(collapsedRaw[i]);
 
-    // Deduplicate overlap blocks between adjacent tiles + merge overlapping/adjacent boxes (IoU > 0.3)
-    let blocks = MangaUtils.deduplicateTiledBlocks(rawCollected);
-    blocks = MangaUtils.mergeOverlappingAndAdjacentBoxes(blocks, {
-      iouThreshold: 0.3,
-      containmentThreshold: 0.6,
-      mergeAdjacentSameRow: true
-    });
+    // Deduplicate overlap blocks between adjacent tiles ONLY (never merge adjacent bubbles on the same tile in Vision-First)
+    let blocks = MangaUtils.deduplicateTiledBlocks(rawCollected, { onlyCrossTile: isComicVisionFirst });
+    if (!isComicVisionFirst) {
+      blocks = MangaUtils.mergeOverlappingAndAdjacentBoxes(blocks, {
+        iouThreshold: 0.3,
+        containmentThreshold: 0.6,
+        mergeAdjacentSameRow: true
+      });
+    } else if (blocks.some((b) => b && b.layer !== 2)) {
+      const v2Blocks = blocks.filter((b) => b && b.layer === 2);
+      const l1FallbackBlocks = MangaUtils.mergeOverlappingAndAdjacentBoxes(
+        blocks.filter((b) => b && b.layer !== 2),
+        { iouThreshold: 0.3, containmentThreshold: 0.6, mergeAdjacentSameRow: true }
+      );
+      blocks = v2Blocks.concat(l1FallbackBlocks);
+    }
     // Filter SFX when user keeps SFX disabled
     blocks = MangaUtils.filterBlocksBySfx(blocks, includeSfx);
     // Sort in comic reading order
@@ -2901,10 +3783,26 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     if (blocks.length > 0) {
       blocks = finalizeBlocksGeometryAndColors(blocks, bitmap, fullWidth, fullHeight, adaptiveBubbleColors);
       layer1FinalBlocks = cloneBlocksArray(blocks.filter((b) => b.layer !== 2));
+      for (let i = 0; i < layer1FinalBlocks.length; i++) {
+        delete layer1FinalBlocks[i]._snap;
+        delete layer1FinalBlocks[i]._tileIdx;
+        delete layer1FinalBlocks[i]._safeAreaLocked;
+      }
     }
 
-    // 3) Layer 2 AI batch refinement on remaining Layer 1 boxes (with >= 50% preservation guard)
-    if (useLayer2AI) {
+    // Build per-tile Selective Ink Wipe transparent overlays (for solid comic bubbles)
+    const cleanOverlays =
+      isComicVisionFirst && blocks.length > 0
+        ? await buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, fullHeight)
+        : [];
+    for (let i = 0; i < blocks.length; i++) {
+      delete blocks[i]._snap;
+      delete blocks[i]._tileIdx;
+      delete blocks[i]._safeAreaLocked;
+    }
+
+    // 3) Layer 2 AI batch refinement on remaining Layer 1 boxes (ecommerce or non-vision-first)
+    if (useLayer2AI && !isComicVisionFirst) {
       if (blocks.length > 0) {
         const l1NeedRefine = blocks.filter((b) => b.layer !== 2);
         if (l1NeedRefine.length > 0) {
@@ -2961,6 +3859,10 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
       }
     }
 
+    if (isComicVisionFirst && fallbackFromLayer2 && !blocks.some((b) => b.layer === 2)) {
+      layerUsed = 1;
+    }
+
     debugStats.finalBlocks = blocks.length;
     if (visionFallbackErrors.length > 0 && !debugStats.layer2Error) {
       debugStats.layer2Error = visionFallbackErrors.join(" | ");
@@ -2977,12 +3879,14 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     vlTrace("IMG:PIPELINE:DONE", Object.assign({
       layer: layerUsed,
       fallbackFromLayer2,
+      cleanOverlays: cleanOverlays.length,
       ocrEngine: ocrEngineUsed,
       model: usedModel || ocrEngineUsed
     }, debugStats));
 
     return {
       blocks,
+      cleanOverlays,
       layer1Blocks: layer1FinalBlocks,
       tileCount: tiles.length,
       model: usedModel || ocrEngineUsed,
@@ -3112,6 +4016,30 @@ async function handleTranslateTexts(payload) {
   return { ok: true, translations: results, cacheHits, engine: engineTag, layer: actualLayer, readingMode };
 }
 
+let cachedAvailableComicFonts = null;
+async function getAvailableComicFonts() {
+  if (cachedAvailableComicFonts) return cachedAvailableComicFonts;
+  const pickFirstValid = async (paths) => {
+    for (let i = 0; i < paths.length; i++) {
+      try {
+        const resp = await fetch(chrome.runtime.getURL(paths[i]));
+        if (!resp || !resp.ok) continue;
+        const buf = await resp.arrayBuffer();
+        if (buf && buf.byteLength >= 64) return paths[i];
+      } catch {
+        // Ignore missing optional font
+      }
+    }
+    return false;
+  };
+  const [normal, scream] = await Promise.all([
+    pickFirstValid(["fonts/comic-normal.woff2", "fonts/comic-normal.woff"]),
+    pickFirstValid(["fonts/comic-scream.woff2", "fonts/comic-scream.woff"])
+  ]);
+  cachedAvailableComicFonts = { normal, scream };
+  return cachedAvailableComicFonts;
+}
+
 async function handleTranslateImage(payload, sender) {
   const settings = await getSettings();
   const isPro = hasValidProLicense(settings);
@@ -3143,13 +4071,18 @@ async function handleTranslateImage(payload, sender) {
 
   const glossSig = glossary.map((g) => `${g.source}=${g.target}`).join(";");
   const tierSig = useLayer2AI ? `l2:${settings.aiProvider}:${settings.aiQuality}` : "l1:offline";
-  const cacheKey = `${tierSig}|${styleProfile}|${readingMode}|${imageSceneMode}|${sourceLang}|sfx:${includeSfx}|${glossSig}|${imgUrl}`;
+  const cacheKey = `ai:${useLayer2AI ? 1 : 0}|${tierSig}|scene:${imageSceneMode}|mode:${readingMode}|style:${styleProfile}|lang:${sourceLang}|sfx:${includeSfx ? 1 : 0}|${glossSig}|${imgUrl}`;
   const layer1BaseKey = `l1base|${imageSceneMode}|${sourceLang}|sfx:${includeSfx}|${imgUrl}`;
   const reuseLayer1Cache = Boolean(payload.reuseLayer1Cache);
 
   if (!forceRefresh && imgUrl && IMAGE_CACHE.has(cacheKey)) {
     const quota = isPro ? null : await getFreeImageQuotaState();
-    return { ok: true, blocks: IMAGE_CACHE.get(cacheKey), fromCache: true, layer: useLayer2AI ? 2 : 1, quota };
+    const cachedRaw = IMAGE_CACHE.get(cacheKey);
+    const cachedList = Array.isArray(cachedRaw) ? cachedRaw : (cachedRaw && Array.isArray(cachedRaw.blocks) ? cachedRaw.blocks : []);
+    const cachedOverlays = cachedRaw && !Array.isArray(cachedRaw) && Array.isArray(cachedRaw.cleanOverlays) ? cachedRaw.cleanOverlays : [];
+    const cachedBlocks = enforceBlocksContrastInvariant(cachedList, adaptiveBubbleColors);
+    const availableFonts = await getAvailableComicFonts();
+    return { ok: true, blocks: cachedBlocks, cleanOverlays: cachedOverlays, availableFonts, fromCache: true, layer: useLayer2AI ? 2 : 1, quota };
   }
 
   if (!isPro) {
@@ -3168,8 +4101,8 @@ async function handleTranslateImage(payload, sender) {
     chapterContextEnabled && tabId ? TAB_CHAPTER_CONTEXT.get(tabId) || null : null;
 
   // Reuse Layer 1 OCR layout + original text (`sourceText`) from memory cache or content state
-  // whenever upgrading Layer 1 -> Layer 2 or changing style/glossary without re-OCRing from scratch.
-  const canReuseLayer1 = !forceRefresh || reuseLayer1Cache;
+  // ONLY for Layer 1 offline or ecommerce mode (comic + Layer 2 AI always uses Vision-First).
+  const canReuseLayer1 = (!forceRefresh || reuseLayer1Cache) && !(imageSceneMode === "comic" && useLayer2AI);
   let cachedBase = null;
   if (canReuseLayer1) {
     if (imgUrl && IMAGE_LAYER1_CACHE.has(layer1BaseKey)) {
@@ -3408,7 +4341,15 @@ async function handleTranslateImage(payload, sender) {
     }
 
     if (imgUrl && !result.fallbackFromLayer2) {
-      setLru(IMAGE_CACHE, cacheKey, result.blocks, IMAGE_CACHE_MAX);
+      setLru(
+        IMAGE_CACHE,
+        cacheKey,
+        {
+          blocks: result.blocks,
+          cleanOverlays: Array.isArray(result.cleanOverlays) ? result.cleanOverlays : []
+        },
+        IMAGE_CACHE_MAX
+      );
     }
 
     let quota = null;
@@ -3416,9 +4357,12 @@ async function handleTranslateImage(payload, sender) {
       quota = await consumeFreeImageQuota();
     }
 
+    const availableFonts = await getAvailableComicFonts();
     return {
       ok: true,
       blocks: result.blocks,
+      cleanOverlays: Array.isArray(result.cleanOverlays) ? result.cleanOverlays : [],
+      availableFonts,
       tileCount: result.tileCount,
       model: result.model,
       layer: result.layer,

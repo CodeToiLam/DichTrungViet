@@ -29,22 +29,27 @@ function countHanzi(str) {
 }
 
 /**
- * Keep entries with >= 2 Hanzi characters OR clear mixed compounds (e.g. DOU音币, 7天无理由, UP主)
- * so single Hanzi entries never break unrelated compound phrases.
+ * Keep entries with >= 2 Hanzi characters OR clear mixed compounds (e.g. DOU音币, 7天无理由, UP主),
+ * or explicitly curated safe 1-char everyday Thuần Việt pronouns/verbs/adjectives in thuanviet_core_everyday.txt / thuanviet.txt.
  */
-function isSafeThuanVietKey(key) {
-  if (!key || key.length < 2) return false;
+function isSafeThuanVietKey(key, allowSingleChar = false) {
+  if (!key) return false;
+  if (key.length === 1) {
+    return allowSingleChar && isHanziCode(key.charCodeAt(0));
+  }
   const hanziCount = countHanzi(key);
   if (hanziCount >= 2) return true;
   if (hanziCount >= 1 && /[A-Za-z0-9]/.test(key) && key.length >= 2) return true;
   return false;
 }
 
+const cvdictPath = path.join(rootDir, "scripts", "cvdict_thuanviet_extracted.txt");
 const expandedPath = path.join(rootDir, "scripts", "danbooru_acgn_expanded.txt");
+const coreEverydayPath = path.join(rootDir, "scripts", "thuanviet_core_everyday.txt");
 const map = new Map();
 let skipped = 0;
 
-function ingestKeyValueFile(filePath) {
+function ingestKeyValueFile(filePath, { allowSingleChar = false } = {}) {
   if (!fs.existsSync(filePath)) return;
   const raw = fs.readFileSync(filePath, "utf8");
   const lines = raw.split(/\r?\n/);
@@ -63,7 +68,7 @@ function ingestKeyValueFile(filePath) {
       continue;
     }
     const simpKey = toSimplifiedChinese(rawKey);
-    if (!isSafeThuanVietKey(simpKey)) {
+    if (!isSafeThuanVietKey(simpKey, allowSingleChar)) {
       skipped++;
       continue;
     }
@@ -71,8 +76,10 @@ function ingestKeyValueFile(filePath) {
   }
 }
 
-ingestKeyValueFile(expandedPath);
-ingestKeyValueFile(inputPath);
+ingestKeyValueFile(cvdictPath, { allowSingleChar: false });
+ingestKeyValueFile(expandedPath, { allowSingleChar: false });
+ingestKeyValueFile(coreEverydayPath, { allowSingleChar: true });
+ingestKeyValueFile(inputPath, { allowSingleChar: true });
 
 const tsvLines = [];
 for (const [k, v] of map.entries()) {

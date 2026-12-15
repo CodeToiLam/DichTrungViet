@@ -32,9 +32,29 @@
     isHanziCode,
     isLikelyJapaneseText,
     preprocessChineseOcrText,
+    postProcessVietnamese,
     parseChineseNumber,
+    resolveThuanVietMode,
     readGzipText
   } = vpMod;
+
+  const THUAN_VIET_JA_PRONOUNS = new Map([
+    ["私", "tôi"],
+    ["わたし", "tôi"],
+    ["あたし", "mình"],
+    ["僕", "tớ"],
+    ["ぼく", "tớ"],
+    ["俺", "tôi"],
+    ["おれ", "tôi"],
+    ["あなた", "bạn"],
+    ["あんた", "cậu"],
+    ["君", "cậu"],
+    ["きみ", "cậu"],
+    ["お前", "cậu"],
+    ["彼", "anh ấy"],
+    ["彼女", "cô ấy"],
+    ["我々", "chúng tôi"]
+  ]);
 
   const KANA_RE = /[\u3040-\u30ff]/;
   const HIRAGANA_RE = /[\u3040-\u309f]/;
@@ -692,6 +712,13 @@
         [/ちなみに/g, "nhân tiện"],
         [/手を抜くような真似はするなよ/g, "đừng có giả vờ nương tay đấy"],
         [/手を抜く/g, "nương tay"],
+        [/フェザータッチ/g, "chạm lướt nhẹ"],
+        [/ねちっこく/g, "dai dẳng"],
+        [/しとんねん/g, "đang làm gì vậy"],
+        [/あかんわ?/g, "không ổn rồi"],
+        [/ほんまに?/g, "thật tình"],
+        [/いけず/g, "xấu tính"],
+        [/ふんっ+/g, "hừm"],
         [/ぶ厚っ+/g, "dày cộm"],
         [/どれどれ/g, "xem nào"],
         [/入っているからな/g, "có trong đó đấy"],
@@ -714,7 +741,39 @@
         [/いいか[、,\s]*/g, "Nghe đây, "],
         [/せ[、,\s]+先生/g, "Th-thầy"],
         [/もちろん|当然だ/g, "Đương nhiên rồi"],
-        [/どうだ/g, "thế nào"]
+        [/どうだ/g, "thế nào"],
+        [/素手厳禁/g, "Cấm chạm tay trần"],
+        [/かゆみ・感度上昇/g, "Ngứa ngáy · Tăng độ nhạy cảm"],
+        [/感度上昇/g, "tăng độ nhạy cảm"],
+        [/かゆみ/g, "ngứa ngáy"],
+        [/超強力/g, "Siêu mạnh"],
+        [/媚薬粘液/g, "dịch nhầy kích dục"],
+        [/粘液/g, "dịch nhầy"],
+        [/厳禁/g, "nghiêm cấm"],
+        [/上昇/g, "tăng cao"],
+        [/感度/g, "độ nhạy cảm"],
+        [/対象を全裸で拘束台に固定する/g, "Cố định đối tượng trong trạng thái khỏa thân lên bàn trói"],
+        [/拘束台/g, "bàn trói"],
+        [/全裸で/g, "trong trạng thái khỏa thân"],
+        [/全裸/g, "khỏa thân"],
+        [/対象/g, "đối tượng"],
+        [/固定する/g, "cố định"],
+        [/にゅる[〜~ー]*/g, "nhớp nháp"],
+        [/ヒュッ+/g, "Vút"],
+        [/おお{3,}ん/g, "Ô ô ô"],
+        [/一時間経過/g, "một tiếng trôi qua"],
+        [/経過/g, "trôi qua"],
+        [/ゲロってもらえると(?:うれしい|嬉しい)(?:んだが|んですが|んだけど)?/g, "chịu nôn ra chút thông tin thì tôi vui lắm đấy"],
+        [/ゲロ(?:っ)?/g, "nôn ra"],
+        [/てもらえる|ってもらえる|もらえる/g, "được"],
+        [/うれしい|嬉しい/g, "vui mừng"],
+        [/情報/g, "thông tin"],
+        [/かゆい/g, "ngứa ngáy"],
+        [/こしょこしょ/g, "cù lét"],
+        [/許してください/g, "tha cho đi"],
+        [/見てください/g, "nhìn đi"],
+        [/あご/g, "cằm"],
+        [/だけど|だが/g, "nhưng mà"]
       ];
       for (let i = 0; i < mangaPhrases.length; i++) {
         s = s.replace(mangaPhrases[i][0], ` \u0001${mangaPhrases[i][1]}\u0002 `);
@@ -726,12 +785,23 @@
         "$1 \u0001là\u0002 $2"
       );
 
-      // Common Japanese grammar endings & copulas
+      // Common Japanese grammar endings & auxiliaries
       s = s.replace(/ことができる/g, " \u0001có thể\u0002 ");
       s = s.replace(/かもしれない/g, " \u0001có lẽ\u0002 ");
       s = s.replace(/なければならない|なきゃ/g, " \u0001phải\u0002 ");
       s = s.replace(/じゃないか|ではないか/g, " \u0001chẳng phải sao?\u0002");
       s = s.replace(/じゃない|ではない/g, " \u0001không phải\u0002 ");
+      s = s.replace(/(?:てしまった|ちゃった|じゃった)/g, " \u0001đã lỡ mất\u0002 ");
+      s = s.replace(/(?:てしまう|ちゃう|じゃう)/g, " \u0001mất thôi\u0002 ");
+      s = s.replace(/([ぁ-んァ-ヶ一-龠]{1,8}[てで])ください/g, "$1 \u0001giùm đi\u0002 ");
+      s = s.replace(/ください/g, " \u0001xin hãy\u0002 ");
+      s = s.replace(/てくれ(?=[。！？!?\s…,.]|$)/g, " \u0001đi\u0002 ");
+      s = s.replace(/(?:ていた|てた)(?=[。！？!?\s…,.]|$)/g, " \u0001đã đang\u0002 ");
+      s = s.replace(/(?:ている|てる)(?=[。！？!?\s…,.]|$)/g, " \u0001đang\u0002 ");
+      s = s.replace(/ながら/g, " \u0001vừa\u0002 ");
+      s = s.replace(/(?:すぎる|すぎた|すぎ)(?=[。！？!?\s…,.]|$)/g, " \u0001quá mức\u0002 ");
+      s = s.replace(/(?:でしょう|でしょ|だろう|だろ)(?=[。！？!?\s…,.]|$)/g, " \u0001chắc là\u0002 ");
+      s = s.replace(/(?:みたいだ|みたい|らしい|っぽい)(?=[。！？!?\s…,.]|$)/g, " \u0001trông như\u0002 ");
       s = s.replace(/っすか/g, " \u0001phải không?\u0002");
       s = s.replace(/っす/g, " \u0001ạ\u0002");
       s = s.replace(/ですか/g, " \u0001phải không?\u0002");
@@ -829,7 +899,8 @@
       return tokens;
     }
 
-    _translateLine(line, glossMap) {
+    _translateLine(line, glossMap, options) {
+      const isThuanViet = resolveThuanVietMode(options);
       const pre = this._preprocessPatterns(line);
       const rawTokens = this._tokenizeJapanese(pre, glossMap);
 
@@ -853,6 +924,10 @@
         const raw = tok.raw;
         if (raw === "の") {
           items.push({ kind: "no", text: "của" });
+          continue;
+        }
+        if (isThuanViet && THUAN_VIET_JA_PRONOUNS.has(raw) && (!glossMap || !glossMap.has(raw))) {
+          items.push({ kind: "word", text: THUAN_VIET_JA_PRONOUNS.get(raw) });
           continue;
         }
         if (JA_DEMONSTRATIVES.has(raw)) {
@@ -969,11 +1044,14 @@
         .replace(/\s+([,.!?;:])/g, "$1")
         .replace(/([?!.])\s*([?!.])/g, "$1")
         .trim();
+      if (resolveThuanVietMode(options)) {
+        out = postProcessVietnamese(out, options);
+      }
       out = out.replace(/(^|[.!?]\s+)(\p{Ll})/gu, (_m, prefix, ch) => prefix + ch.toUpperCase());
       return out || line;
     }
 
-    translate(text, glossary) {
+    translate(text, glossary, options) {
       const s = String(text || "");
       if (!s.trim()) return "";
       const glossMap = new Map();
@@ -988,7 +1066,7 @@
       return lines
         .map((l) => l.trim())
         .filter(Boolean)
-        .map((l) => this._translateLine(l, glossMap))
+        .map((l) => this._translateLine(l, glossMap, options))
         .join("\n");
     }
   }
@@ -1001,6 +1079,9 @@
     [/\bwhat's\b/gi, "what is"],
     [/\bthat's\b/gi, "that is"],
     [/\bthere's\b/gi, "there is"],
+    [/\bhere's\b/gi, "here is"],
+    [/\bwhere's\b/gi, "where is"],
+    [/\bhow's\b/gi, "how is"],
     [/\bwho's\b/gi, "who is"],
     [/\bit's\b/gi, "it is"],
     [/\bhe's\b/gi, "he is"],
@@ -1020,6 +1101,12 @@
     [/\bhe'll\b/gi, "he will"],
     [/\bshe'll\b/gi, "she will"],
     [/\bit'll\b/gi, "it will"],
+    [/\bi'd\b/gi, "i would"],
+    [/\byou'd\b/gi, "you would"],
+    [/\bhe'd\b/gi, "he would"],
+    [/\bshe'd\b/gi, "she would"],
+    [/\bwe'd\b/gi, "we would"],
+    [/\bthey'd\b/gi, "they would"],
     [/\bdon't\b/gi, "do not"],
     [/\bdoesn't\b/gi, "does not"],
     [/\bdidn't\b/gi, "did not"],
@@ -1028,14 +1115,74 @@
     [/\bcouldn't\b/gi, "could not"],
     [/\bshouldn't\b/gi, "should not"],
     [/\bwouldn't\b/gi, "would not"],
+    [/\bmustn't\b/gi, "must not"],
+    [/\bneedn't\b/gi, "need not"],
     [/\bisn't\b/gi, "is not"],
     [/\baren't\b/gi, "are not"],
     [/\bwasn't\b/gi, "was not"],
     [/\bweren't\b/gi, "were not"],
     [/\bhaven't\b/gi, "have not"],
     [/\bhasn't\b/gi, "has not"],
+    [/\bhadn't\b/gi, "had not"],
+    [/\bain't\b/gi, "is not"],
     [/\blet's\b/gi, "let us"]
   ];
+
+  const EN_IRREGULAR_MAP = new Map([
+    ["was", "đã là"], ["were", "đã là"], ["been", "đã là"],
+    ["had", "đã có"], ["has", "có"], ["did", "đã làm"], ["does", "làm"], ["done", "đã làm"],
+    ["went", "đã đi"], ["gone", "đã đi"],
+    ["saw", "đã thấy"], ["seen", "đã thấy"],
+    ["took", "đã lấy"], ["taken", "đã lấy"],
+    ["gave", "đã đưa"], ["given", "đã đưa"],
+    ["came", "đã đến"], ["knew", "đã biết"], ["known", "đã biết"],
+    ["made", "đã làm"], ["said", "đã nói"], ["told", "đã kể"],
+    ["found", "đã tìm thấy"], ["got", "đã nhận được"], ["gotten", "đã nhận được"],
+    ["thought", "đã nghĩ"], ["bought", "đã mua"], ["brought", "đã mang"],
+    ["fought", "đã chiến đấu"], ["broke", "đã vỡ"], ["broken", "đã bị vỡ"],
+    ["spoke", "đã nói"], ["spoken", "đã nói"],
+    ["wrote", "đã viết"], ["written", "đã viết"],
+    ["won", "đã thắng"], ["lost", "đã mất"],
+    ["kept", "đã giữ"], ["held", "đã cầm"], ["felt", "đã cảm thấy"],
+    ["left", "đã rời đi"], ["met", "đã gặp"], ["sent", "đã gửi"], ["spent", "đã dành"],
+    ["ran", "đã chạy"], ["fell", "đã ngã"], ["fallen", "đã ngã"],
+    ["began", "đã bắt đầu"], ["begun", "đã bắt đầu"], ["became", "đã trở thành"],
+    ["heard", "đã nghe"], ["ate", "đã ăn"], ["eaten", "đã ăn"],
+    ["drank", "đã uống"], ["drunk", "đã uống"], ["drove", "đã lái"], ["driven", "đã lái"],
+    ["slept", "đã ngủ"], ["stood", "đã đứng"], ["understood", "đã hiểu"],
+    ["built", "đã xây"], ["caught", "đã bắt"], ["taught", "đã dạy"],
+    ["men", "đàn ông"], ["women", "phụ nữ"], ["children", "trẻ em"],
+    ["people", "mọi người"], ["teeth", "răng"], ["feet", "bàn chân"], ["mice", "chuột"]
+  ]);
+
+  const EN_CORE_FALLBACK = new Map([
+    ["the", ""], ["a", "một"], ["an", "một"],
+    ["and", "và"], ["or", "hoặc"], ["but", "nhưng"],
+    ["in", "trong"], ["on", "trên"], ["at", "tại"], ["to", "tới"], ["for", "cho"],
+    ["of", "của"], ["with", "với"], ["from", "từ"], ["by", "bởi"], ["about", "về"],
+    ["is", "là"], ["are", "là"], ["am", "là"], ["be", "là"],
+    ["have", "có"], ["do", "làm"], ["will", "sẽ"], ["would", "sẽ"],
+    ["can", "có thể"], ["could", "có thể"], ["should", "nên"], ["must", "phải"],
+    ["not", "không"], ["cannot", "không thể"],
+    ["this", "này"], ["that", "đó"], ["these", "những thứ này"], ["those", "những thứ đó"],
+    ["i", "tôi"], ["you", "bạn"], ["we", "chúng ta"], ["they", "họ"], ["he", "anh ấy"], ["she", "cô ấy"], ["it", "nó"],
+    ["my", "của tôi"], ["your", "của bạn"], ["our", "của chúng ta"], ["their", "của họ"], ["his", "của anh ấy"], ["her", "của cô ấy"],
+    ["home", "trang chủ"], ["search", "tìm kiếm"], ["settings", "cài đặt"], ["profile", "hồ sơ"],
+    ["login", "đăng nhập"], ["sign in", "đăng nhập"], ["sign up", "đăng ký"], ["logout", "đăng xuất"],
+    ["cart", "giỏ hàng"], ["shopping cart", "giỏ hàng"], ["add to cart", "thêm vào giỏ"],
+    ["buy now", "mua ngay"], ["favorites", "yêu thích"], ["wishlist", "yêu thích"],
+    ["download", "tải xuống"], ["upload", "tải lên"], ["cancel", "hủy"], ["confirm", "xác nhận"],
+    ["save", "lưu"], ["delete", "xóa"], ["edit", "chỉnh sửa"], ["next", "tiếp theo"],
+    ["back", "quay lại"], ["close", "đóng"], ["open", "mở"], ["loading", "đang tải"],
+    ["error", "lỗi"], ["success", "thành công"], ["more", "thêm"], ["all", "tất cả"],
+    ["free", "miễn phí"], ["new", "mới"], ["worry", "lo lắng"], ["please", "làm ơn"],
+    ["sorry", "xin lỗi"], ["thanks", "cảm ơn"], ["thank you", "cảm ơn"],
+    ["hello", "xin chào"], ["welcome", "chào mừng"], ["goodbye", "tạm biệt"],
+    ["do_not_token worry", "đừng lo"], ["do_not_token move", "đừng cử động"],
+    ["do_not_token touch", "đừng chạm vào"], ["do_not_token forget", "đừng quên"],
+    ["do_not_token give up", "đừng bỏ cuộc"], ["do_not_token cry", "đừng khóc"],
+    ["do_not_token stop", "đừng dừng lại"], ["do_not_token go", "đừng đi"]
+  ]);
 
   const EN_ADJECTIVE_HINTS = new Set([
     "new", "old", "young", "big", "large", "small", "little", "long", "short",
@@ -1060,7 +1207,7 @@
   class EnglishOfflineEngine {
     constructor() {
       this._dict = new Map();
-      this._maxPhraseWords = 1;
+      this._maxPhraseWords = 3;
       this._loaded = false;
     }
 
@@ -1070,7 +1217,7 @@
 
     loadFromText(tsvText) {
       this._dict.clear();
-      this._maxPhraseWords = 1;
+      this._maxPhraseWords = 3;
       if (!tsvText) return;
       const lines = tsvText.split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
@@ -1089,6 +1236,13 @@
       this._loaded = this._dict.size > 0;
     }
 
+    _lookupDictDirect(lower) {
+      if (this._dict.has(lower)) return this._dict.get(lower);
+      if (EN_IRREGULAR_MAP.has(lower)) return EN_IRREGULAR_MAP.get(lower);
+      if (EN_CORE_FALLBACK.has(lower)) return EN_CORE_FALLBACK.get(lower);
+      return null;
+    }
+
     _lookupWord(lower, glossLowerMap) {
       if (glossLowerMap && glossLowerMap.has(lower)) return { val: glossLowerMap.get(lower), isAdj: false, isNoun: false };
       if (this._dict.has(lower)) {
@@ -1098,31 +1252,56 @@
           isNoun: EN_NOUN_HINTS.has(lower)
         };
       }
-      if (lower === "cannot") return { val: "không thể", isAdj: false, isNoun: false };
+      if (EN_IRREGULAR_MAP.has(lower)) {
+        return { val: EN_IRREGULAR_MAP.get(lower), isAdj: false, isNoun: EN_NOUN_HINTS.has(lower) };
+      }
+      if (EN_CORE_FALLBACK.has(lower)) {
+        return {
+          val: EN_CORE_FALLBACK.get(lower),
+          isAdj: EN_ADJECTIVE_HINTS.has(lower),
+          isNoun: EN_NOUN_HINTS.has(lower)
+        };
+      }
 
-      // Morphological lemmatization / suffix stripping
+      // Morphological lemmatization / suffix stripping (including doubled-consonant stems like running, stopped, bigger)
       const tries = [];
       if (lower.endsWith("ies") && lower.length > 4) tries.push([lower.slice(0, -3) + "y", "", ""]);
       if (lower.endsWith("es") && lower.length > 3) tries.push([lower.slice(0, -2), "", ""]);
       if (lower.endsWith("s") && lower.length > 3 && !lower.endsWith("ss")) tries.push([lower.slice(0, -1), "", ""]);
       if (lower.endsWith("ied") && lower.length > 4) tries.push([lower.slice(0, -3) + "y", "đã ", ""]);
       if (lower.endsWith("ed") && lower.length > 4) {
-        tries.push([lower.slice(0, -2), "đã ", ""]);
+        const stem2 = lower.slice(0, -2);
+        tries.push([stem2, "đã ", ""]);
+        if (stem2.length >= 3 && stem2[stem2.length - 1] === stem2[stem2.length - 2]) {
+          tries.push([stem2.slice(0, -1), "đã ", ""]);
+        }
         tries.push([lower.slice(0, -1), "đã ", ""]);
       }
       if (lower.endsWith("ing") && lower.length > 5) {
-        tries.push([lower.slice(0, -3), "đang ", ""]);
-        tries.push([lower.slice(0, -3) + "e", "đang ", ""]);
+        const stem3 = lower.slice(0, -3);
+        tries.push([stem3, "đang ", ""]);
+        if (stem3.length >= 3 && stem3[stem3.length - 1] === stem3[stem3.length - 2]) {
+          tries.push([stem3.slice(0, -1), "đang ", ""]);
+        }
+        tries.push([stem3 + "e", "đang ", ""]);
       }
       if (lower.endsWith("ly") && lower.length > 4) {
         tries.push([lower.slice(0, -2), "", ""]);
       }
       if (lower.endsWith("er") && lower.length > 4) {
-        tries.push([lower.slice(0, -2), "", " hơn"]);
+        const stem2 = lower.slice(0, -2);
+        tries.push([stem2, "", " hơn"]);
+        if (stem2.length >= 3 && stem2[stem2.length - 1] === stem2[stem2.length - 2]) {
+          tries.push([stem2.slice(0, -1), "", " hơn"]);
+        }
         tries.push([lower.slice(0, -1), "", " hơn"]);
       }
       if (lower.endsWith("est") && lower.length > 5) {
-        tries.push([lower.slice(0, -3), "", " nhất"]);
+        const stem3 = lower.slice(0, -3);
+        tries.push([stem3, "", " nhất"]);
+        if (stem3.length >= 3 && stem3[stem3.length - 1] === stem3[stem3.length - 2]) {
+          tries.push([stem3.slice(0, -1), "", " nhất"]);
+        }
         tries.push([lower.slice(0, -2), "", " nhất"]);
       }
       if (lower.startsWith("un") && lower.length > 5) {
@@ -1130,16 +1309,44 @@
       }
 
       for (const [stem, pref, suf] of tries) {
-        if (this._dict.has(stem)) {
-          const base = this._dict.get(stem);
-          if (base) return { val: `${pref}${base}${suf}`.trim(), isAdj: EN_ADJECTIVE_HINTS.has(stem), isNoun: EN_NOUN_HINTS.has(stem) };
+        const base = this._lookupDictDirect(stem);
+        if (base) {
+          return {
+            val: `${pref}${base}${suf}`.trim(),
+            isAdj: EN_ADJECTIVE_HINTS.has(stem),
+            isNoun: EN_NOUN_HINTS.has(stem)
+          };
         }
       }
+
+      // Hyphenated compound fallback (e.g., "sign-in", "real-time")
+      if (lower.includes("-") && lower.length > 3) {
+        const spaced = lower.replace(/-/g, " ");
+        const spacedHit = this._lookupDictDirect(spaced);
+        if (spacedHit) return { val: spacedHit, isAdj: false, isNoun: false };
+        const parts = lower.split("-").filter(Boolean);
+        if (parts.length >= 2) {
+          const trParts = [];
+          let anyHit = false;
+          for (let i = 0; i < parts.length; i++) {
+            const ph = this._lookupWord(parts[i], glossLowerMap);
+            if (ph && ph.val) {
+              trParts.push(ph.val);
+              anyHit = true;
+            } else {
+              trParts.push(parts[i]);
+            }
+          }
+          if (anyHit) return { val: trParts.join(" "), isAdj: false, isNoun: false };
+        }
+      }
+
       return null;
     }
 
     _translateLine(line, glossLowerMap) {
-      let s = line;
+      // Normalize curly apostrophes (’ / ‘) to straight apostrophe before contraction & possessive matching
+      let s = String(line || "").replace(/[\u2018\u2019\u02bc]/g, "'");
       for (const [re, rep] of EN_CONTRACTIONS) {
         s = s.replace(re, rep);
       }
@@ -1148,11 +1355,13 @@
       s = s.replace(/\b(?:do|does) not\b/gi, "do_not_token");
       s = s.replace(/\bdid not\b/gi, "did_not_token");
       s = s.replace(/\b(?:is|am|are) not\b/gi, "is_not_token");
+      // English possessive "'s": e.g., "king's sword" -> mark possessive token for post-swap "sword của king"
+      s = s.replace(/\b([A-Za-z]{2,})'s\b/g, "$1 possessive_of_token");
 
-      const rawTokens = s.match(/[A-Za-z0-9_']+|[.,!?;:"'()[\]-]+|\s+/g) || [s];
+      const rawTokens = s.match(/[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*|[.,!?;:"'()[\]-]+|\s+/g) || [s];
       const wordPositions = [];
       for (let i = 0; i < rawTokens.length; i++) {
-        if (/^[A-Za-z0-9_']+$/.test(rawTokens[i])) {
+        if (/^[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*$/.test(rawTokens[i])) {
           wordPositions.push(i);
         }
       }
@@ -1166,8 +1375,6 @@
           // Try multi-word phrase up to maxPhraseWords
           let matchedWords = 0;
           let matchedVal = null;
-          let matchedIsAdj = false;
-          let matchedIsNoun = false;
 
           const maxLook = Math.min(this._maxPhraseWords, wordPositions.length - wp);
           for (let wCount = maxLook; wCount >= 2; wCount--) {
@@ -1196,6 +1403,11 @@
               matchedVal = this._dict.get(phrase);
               break;
             }
+            if (EN_CORE_FALLBACK.has(phrase)) {
+              matchedWords = wCount;
+              matchedVal = EN_CORE_FALLBACK.get(phrase);
+              break;
+            }
           }
 
           if (matchedWords >= 2) {
@@ -1214,6 +1426,8 @@
             rendered.push({ kind: "word", text: "không" });
           } else if (lower === "did_not_token") {
             rendered.push({ kind: "word", text: "đã không" });
+          } else if (lower === "possessive_of_token") {
+            rendered.push({ kind: "poss", text: "của" });
           } else {
             const hit = this._lookupWord(lower, glossLowerMap);
             if (hit) {
@@ -1238,29 +1452,52 @@
         tokIdx++;
       }
 
-      // Swap simple "[Adj] [Noun]" pairs (ignoring intermediate spaces) -> "[Noun] [Adj]"
+      // Swap "[Owner] [poss] [Owned]" -> "[Owned] của [Owner]"
+      const possSwapped = [];
       for (let i = 0; i < rendered.length; i++) {
-        if (rendered[i].kind === "word" && rendered[i].isAdj) {
+        if (rendered[i].kind === "word") {
+          let pIdx = i + 1;
+          while (pIdx < rendered.length && rendered[pIdx].kind === "space") pIdx++;
+          if (pIdx < rendered.length && rendered[pIdx].kind === "poss") {
+            let nIdx = pIdx + 1;
+            while (nIdx < rendered.length && rendered[nIdx].kind === "space") nIdx++;
+            if (nIdx < rendered.length && rendered[nIdx].kind === "word") {
+              possSwapped.push({ kind: "word", text: `${rendered[nIdx].text} của ${rendered[i].text}`, isAdj: false, isNoun: true });
+              i = nIdx;
+              continue;
+            }
+          }
+        }
+        if (rendered[i].kind === "poss") {
+          possSwapped.push({ kind: "word", text: "của" });
+        } else {
+          possSwapped.push(rendered[i]);
+        }
+      }
+
+      // Swap simple "[Adj] [Noun]" pairs (ignoring intermediate spaces) -> "[Noun] [Adj]"
+      for (let i = 0; i < possSwapped.length; i++) {
+        if (possSwapped[i].kind === "word" && possSwapped[i].isAdj) {
           let nextWordIdx = i + 1;
-          while (nextWordIdx < rendered.length && rendered[nextWordIdx].kind === "space") {
+          while (nextWordIdx < possSwapped.length && possSwapped[nextWordIdx].kind === "space") {
             nextWordIdx++;
           }
           if (
-            nextWordIdx < rendered.length &&
-            rendered[nextWordIdx].kind === "word" &&
-            rendered[nextWordIdx].isNoun
+            nextWordIdx < possSwapped.length &&
+            possSwapped[nextWordIdx].kind === "word" &&
+            possSwapped[nextWordIdx].isNoun
           ) {
-            const tmp = rendered[i];
-            rendered[i] = rendered[nextWordIdx];
-            rendered[nextWordIdx] = tmp;
+            const tmp = possSwapped[i];
+            possSwapped[i] = possSwapped[nextWordIdx];
+            possSwapped[nextWordIdx] = tmp;
             i = nextWordIdx;
           }
         }
       }
 
       let out = "";
-      for (let i = 0; i < rendered.length; i++) {
-        const it = rendered[i];
+      for (let i = 0; i < possSwapped.length; i++) {
+        const it = possSwapped[i];
         if (it.kind === "space") {
           if (out && !out.endsWith(" ")) out += " ";
         } else if (it.kind === "punct") {
@@ -1391,7 +1628,10 @@
       }
 
       if (lang === "zh") {
-        const prepared = isOcr ? preprocessChineseOcrText(raw) : raw;
+        let prepared = isOcr ? preprocessChineseOcrText(raw) : raw;
+        if (isOcr) {
+          prepared = prepared.replace(/生[曰\s]?快乐/g, "生日快乐");
+        }
         return { text: this.zh.translate(prepared, glossary, options) || raw, lang: "zh", normalizedSource: prepared };
       }
       if (lang === "ja") {
@@ -1407,7 +1647,7 @@
             preparedJa = nextJa;
           }
         }
-        return { text: this.ja.translate(preparedJa, glossary) || raw, lang: "ja" };
+        return { text: this.ja.translate(preparedJa, glossary, options) || raw, lang: "ja" };
       }
       if (lang === "en") {
         return { text: this.en.translate(raw, glossary) || raw, lang: "en" };

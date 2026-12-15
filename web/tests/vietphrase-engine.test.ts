@@ -271,4 +271,24 @@ test("VietPhraseEngine separates ThuanViet mode from Novel mode cleanly and conv
   assert.doesNotMatch(engine.translate("女装", [], { readingMode: "thuanviet" }), /giả trang/i);
   assert.match(engine.translate("维达超韧软抽纸100抽 实惠装 瓶装", [], { readingMode: "thuanviet" }), /Vinda.*100 tờ.*gói tiết kiệm.*đóng chai/i);
   assert.match(engine.translate("维达", [], { readingMode: "novel" }), /Vidar/);
+
+  // Enriched CVDICT / xue-hanzi / vntk / underthesea Thuần Việt vs Novel separation
+  assert.ok(engine.stats.thuanVietCount >= 30_000, "Expected 30k+ enriched ThuanViet entries");
+  assert.ok(engine.stats.hanVietCount >= 14_000, "Expected 14k+ enriched HanViet entries");
+
+  const dlgNovel = engine.translate("我真的很高兴能见到你，我的朋友！", [], { readingMode: "novel" });
+  const dlgTv = engine.translate("我真的很高兴能见到你，我的朋友！", [], { readingMode: "thuanviet" });
+  assert.match(dlgNovel, /\bta\b/i);
+  assert.match(dlgNovel, /cao hứng/i);
+  assert.match(dlgNovel, /bằng hữu/i);
+  assert.match(dlgTv, /\btôi\b/i);
+  assert.match(dlgTv, /vui vẻ/i);
+  assert.match(dlgTv, /bạn bè/i);
+  assert.doesNotMatch(dlgTv, /cao hứng|bằng hữu|ngươi/i);
+
+  const kidNovel = engine.translate("孩子立刻跑去那个地方。", [], { readingMode: "novel" });
+  const kidTv = engine.translate("孩子立刻跑去那个地方。", [], { readingMode: "thuanviet" });
+  assert.match(kidNovel, /hài tử/i);
+  assert.match(kidTv, /đứa trẻ/i);
+  assert.match(kidTv, /ngay lập tức/i);
 });

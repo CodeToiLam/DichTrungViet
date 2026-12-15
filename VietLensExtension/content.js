@@ -177,6 +177,52 @@
   var mangaQueue = [];
   var mangaQueueRunning = false;
   var activePeekKey = false;
+  var extensionContextDead = false;
+
+  function isExtensionContextValid() {
+    if (extensionContextDead) return false;
+    try {
+      return Boolean(typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id);
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function handleInvalidatedContext() {
+    if (extensionContextDead) return;
+    extensionContextDead = true;
+    pageActive = false;
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (imgScanTimer) {
+      clearTimeout(imgScanTimer);
+      imgScanTimer = null;
+    }
+    mangaQueue.length = 0;
+    mangaQueueRunning = false;
+    try {
+      if (mutationObserver) mutationObserver.disconnect();
+    } catch (_e) {}
+    try {
+      if (imgIntersectionObserver) imgIntersectionObserver.disconnect();
+    } catch (_e) {}
+    try {
+      if (imgResizeObserver) imgResizeObserver.disconnect();
+    } catch (_e) {}
+    trackedImages.forEach(function (st) {
+      if (st) {
+        st.loading = false;
+        st.queued = false;
+        st.progressText = "";
+        if (st.watchdogTimer) {
+          clearTimeout(st.watchdogTimer);
+          st.watchdogTimer = null;
+        }
+      }
+    });
+  }
 
   function showToast(msg, durationMs) {
     var toast = document.getElementById("vl-ext-toast");
@@ -294,41 +340,78 @@
     entry.bilingualNode = null;
   }
 
+  function clearNarrowInlineFix(el) {
+    if (!el || !el.classList) return;
+    el.classList.remove("vl-ext-vn-nowrap-fix");
+    var cur = el.parentElement;
+    for (var depth = 0; cur && depth < 2; depth++) {
+      if (cur.classList && cur.getAttribute("data-vl-nowrap-fix") === "1") {
+        cur.classList.remove("vl-ext-vn-nowrap-fix");
+        cur.removeAttribute("data-vl-nowrap-fix");
+      }
+      cur = cur.parentElement;
+    }
+  }
+
   function applyNarrowInlineFix(el, text, origCore) {
-    if (!el || !el.classList || !text || text.length > 26 || /\n/.test(text)) return;
-    if (origCore && origCore.length > 10) return;
+    if (!el || !el.classList || !text || text.length > 28 || /\n/.test(text)) return;
+    if (origCore && origCore.length > 12) return;
     if (
       BLOCK_TAGS.has(el.tagName) &&
       el.querySelector &&
-      el.querySelector("p,div,ul,ol,table,section,article,h1,h2,h3,h4,h5,h6")
+      el.querySelector("p,ul,ol,table,section,article,h1,h2,h3,h4,h5,h6")
     ) {
       return;
     }
     try {
       var rect = el.getBoundingClientRect();
-      if (!rect || rect.width <= 0 || rect.width >= 120) return;
+      if (!rect || rect.width <= 0 || rect.width >= 150) return;
       var cs = window.getComputedStyle(el);
       var fontSize = parseFloat(cs.fontSize) || 12;
       var lineH = parseFloat(cs.lineHeight);
       if (!Number.isFinite(lineH) || lineH <= 0) lineH = fontSize * 1.35;
+      var inNavOrChrome = Boolean(
+        el.closest &&
+          el.closest(
+            "nav, header, [role='navigation'], [role='menubar'], [role='tablist'], [role='menuitem'], [role='tab'], button, a, li"
+          )
+      );
+      var heightThreshold = inNavOrChrome ? lineH * 1.65 : lineH * 1.95;
       var wrappedTall =
-        rect.height > lineH * 2.25 ||
-        (rect.width < 52 && rect.height > rect.width * 1.45);
+        rect.height > heightThreshold ||
+        (rect.width < fontSize * 2.6 && text.length >= 4) ||
+        (rect.width < 64 && rect.height > rect.width * 1.25);
       if (wrappedTall) {
         el.classList.add("vl-ext-vn-nowrap-fix");
-        var parent = el.parentElement;
-        if (
-          parent &&
-          parent.classList &&
-          (parent.tagName === "A" ||
-            parent.tagName === "SPAN" ||
-            parent.tagName === "BUTTON" ||
-            parent.tagName === "LI")
-        ) {
-          var pRect = parent.getBoundingClientRect();
-          if (pRect && pRect.width > 0 && pRect.width < 120 && pRect.height > lineH * 2.25) {
-            parent.classList.add("vl-ext-vn-nowrap-fix");
+        var anc = el.parentElement;
+        for (var depth = 0; anc && depth < 2; depth++) {
+          if (!anc.classList) break;
+          var tag = anc.tagName;
+          if (
+            tag !== "A" &&
+            tag !== "SPAN" &&
+            tag !== "BUTTON" &&
+            tag !== "LI" &&
+            tag !== "DIV" &&
+            tag !== "LABEL" &&
+            tag !== "P"
+          ) {
+            break;
           }
+          var ancText = (anc.textContent || "").trim();
+          if (ancText.length > 36) break;
+          if (anc.querySelector && anc.querySelector("table,section,article,ul,ol,h1,h2,h3")) break;
+          var pRect = anc.getBoundingClientRect();
+          if (
+            pRect &&
+            pRect.width > 0 &&
+            pRect.width < 145 &&
+            (pRect.height > heightThreshold || pRect.width < fontSize * 3.2)
+          ) {
+            anc.classList.add("vl-ext-vn-nowrap-fix");
+            anc.setAttribute("data-vl-nowrap-fix", "1");
+          }
+          anc = anc.parentElement;
         }
       }
     } catch {
@@ -360,10 +443,7 @@
         if (!pageActive || settings.displayMode === "original" || !entry.translated) {
           removeBilingualNode(entry);
           entry.parentEl.classList.remove("vl-ext-vn-wrap");
-          entry.parentEl.classList.remove("vl-ext-vn-nowrap-fix");
-          if (entry.parentEl.parentElement && entry.parentEl.parentElement.classList) {
-            entry.parentEl.parentElement.classList.remove("vl-ext-vn-nowrap-fix");
-          }
+          clearNarrowInlineFix(entry.parentEl);
           for (var g = 0; g < entry.nodes.length; g++) {
             var gn = entry.nodes[g];
             if (gn.node && gn.node.parentNode && gn.node.nodeValue !== gn.originalRaw) {
@@ -423,10 +503,7 @@
         removeBilingualNode(entry);
         if (entry.parentEl && entry.parentEl.classList) {
           entry.parentEl.classList.remove("vl-ext-vn-wrap");
-          entry.parentEl.classList.remove("vl-ext-vn-nowrap-fix");
-          if (entry.parentEl.parentElement && entry.parentEl.parentElement.classList) {
-            entry.parentEl.parentElement.classList.remove("vl-ext-vn-nowrap-fix");
-          }
+          clearNarrowInlineFix(entry.parentEl);
         }
         if (entry.node.nodeValue !== entry.originalRaw) {
           entry.node.nodeValue = entry.originalRaw;
@@ -532,6 +609,10 @@
   }
 
   function drainQueue() {
+    if (!isExtensionContextValid()) {
+      handleInvalidatedContext();
+      return;
+    }
     if (!pageActive) return;
     while (activeRequests < MAX_CONCURRENCY && pendingBySource.size > 0) {
       var batchTexts = [];
@@ -562,81 +643,106 @@
   }
 
   function sendBatch(batchTexts, batchMap, epoch) {
+    if (!isExtensionContextValid()) {
+      handleInvalidatedContext();
+      return;
+    }
     activeRequests++;
-    chrome.runtime.sendMessage(
-      {
-        type: "vl:translate-texts",
-        texts: batchTexts,
-        styleProfile: settings.styleProfile,
-        readingMode: settings.readingMode || "thuanviet",
-        sourceLang: settings.sourceLang,
-        glossary: settings.glossary
-      },
-      function (resp) {
-        activeRequests = Math.max(0, activeRequests - 1);
-        for (var k = 0; k < batchTexts.length; k++) {
-          inFlightSources.delete(batchTexts[k]);
-        }
+    try {
+      chrome.runtime.sendMessage(
+        {
+          type: "vl:translate-texts",
+          texts: batchTexts,
+          styleProfile: settings.styleProfile,
+          readingMode: settings.readingMode || "thuanviet",
+          sourceLang: settings.sourceLang,
+          glossary: settings.glossary
+        },
+        function (resp) {
+          activeRequests = Math.max(0, activeRequests - 1);
+          for (var k = 0; k < batchTexts.length; k++) {
+            inFlightSources.delete(batchTexts[k]);
+          }
 
-        if (chrome.runtime.lastError || !resp || !resp.ok) {
-          var errMsg = (resp && resp.error) || "Không thể dịch trang lúc này.";
-          showToast(errMsg, 4000);
-          batchMap.forEach(function (entries) {
-            entries.forEach(function (entry) {
-              entry.queued = false;
-              if (entry.parentEl) entry.parentEl.classList.remove("vl-ext-translating");
+          var runtimeErr = null;
+          try {
+            runtimeErr = chrome && chrome.runtime ? chrome.runtime.lastError : null;
+          } catch (_e) {
+            handleInvalidatedContext();
+            return;
+          }
+
+          if (runtimeErr || !resp || !resp.ok) {
+            var rtMsg = runtimeErr && runtimeErr.message ? runtimeErr.message : "";
+            if (/Extension context invalidated/i.test(rtMsg)) {
+              handleInvalidatedContext();
+              return;
+            }
+            var errMsg = (resp && resp.error) || "Không thể dịch trang lúc này.";
+            showToast(errMsg, 4000);
+            batchMap.forEach(function (entries) {
+              entries.forEach(function (entry) {
+                entry.queued = false;
+                if (entry.parentEl) entry.parentEl.classList.remove("vl-ext-translating");
+              });
             });
-          });
-          return;
-        }
+            return;
+          }
 
-        if (epoch !== currentEpoch) return;
-        var translations = Array.isArray(resp.translations) ? resp.translations : [];
+          if (epoch !== currentEpoch) return;
+          var translations = Array.isArray(resp.translations) ? resp.translations : [];
 
-        for (var i = 0; i < batchTexts.length; i++) {
-          var src = batchTexts[i];
-          var tr = typeof translations[i] === "string" ? translations[i].trim() : "";
-          if (tr) {
-            var ck = makeCacheKey(src);
-            cacheSetMemory(ck, tr);
-            cachePersistIdb(ck, tr);
-            if (src === originalTitle.trim()) {
-              translatedTitle = tr;
-              if (pageActive && settings.displayMode !== "original") {
-                document.title = tr;
+          for (var i = 0; i < batchTexts.length; i++) {
+            var src = batchTexts[i];
+            var tr = typeof translations[i] === "string" ? translations[i].trim() : "";
+            if (tr) {
+              var ck = makeCacheKey(src);
+              cacheSetMemory(ck, tr);
+              cachePersistIdb(ck, tr);
+              if (src === originalTitle.trim()) {
+                translatedTitle = tr;
+                if (pageActive && settings.displayMode !== "original") {
+                  document.title = tr;
+                }
               }
+            }
+
+            var entries = batchMap.get(src);
+            if (entries) {
+              entries.forEach(function (entry) {
+                if (entry.parentEl) entry.parentEl.classList.remove("vl-ext-translating");
+                if (tr) {
+                  entry.translated = tr;
+                  applyEntryDisplay(entry);
+                }
+              });
+            }
+
+            var waiting = pendingBySource.get(src);
+            if (waiting) {
+              pendingBySource.delete(src);
+              waiting.forEach(function (entry) {
+                if (entry.parentEl) entry.parentEl.classList.remove("vl-ext-translating");
+                if (tr) {
+                  entry.translated = tr;
+                  applyEntryDisplay(entry);
+                }
+              });
             }
           }
 
-          var entries = batchMap.get(src);
-          if (entries) {
-            entries.forEach(function (entry) {
-              if (entry.parentEl) entry.parentEl.classList.remove("vl-ext-translating");
-              if (tr) {
-                entry.translated = tr;
-                applyEntryDisplay(entry);
-              }
-            });
-          }
-
-          var waiting = pendingBySource.get(src);
-          if (waiting) {
-            pendingBySource.delete(src);
-            waiting.forEach(function (entry) {
-              if (entry.parentEl) entry.parentEl.classList.remove("vl-ext-translating");
-              if (tr) {
-                entry.translated = tr;
-                applyEntryDisplay(entry);
-              }
-            });
+          if (pendingBySource.size > 0) {
+            drainQueue();
           }
         }
-
-        if (pendingBySource.size > 0) {
-          drainQueue();
-        }
+      );
+    } catch (_sendErr) {
+      activeRequests = Math.max(0, activeRequests - 1);
+      for (var k = 0; k < batchTexts.length; k++) {
+        inFlightSources.delete(batchTexts[k]);
       }
-    );
+      handleInvalidatedContext();
+    }
   }
 
   var textObserver = new IntersectionObserver(
@@ -1091,22 +1197,70 @@
     return w >= 240 && h >= 240 && rect.width >= 180 && rect.height >= 180;
   }
 
+  function getRenderedImageBox(img) {
+    var rect = img.getBoundingClientRect();
+    var left = rect.left;
+    var top = rect.top;
+    var width = rect.width;
+    var height = rect.height;
+    try {
+      var cs = window.getComputedStyle ? window.getComputedStyle(img) : null;
+      if (cs) {
+        var pl = parseFloat(cs.paddingLeft) || 0;
+        var pr = parseFloat(cs.paddingRight) || 0;
+        var pt = parseFloat(cs.paddingTop) || 0;
+        var pb = parseFloat(cs.paddingBottom) || 0;
+        var bl = parseFloat(cs.borderLeftWidth) || 0;
+        var br = parseFloat(cs.borderRightWidth) || 0;
+        var bt = parseFloat(cs.borderTopWidth) || 0;
+        var bb = parseFloat(cs.borderBottomWidth) || 0;
+        var cLeft = left + bl + pl;
+        var cTop = top + bt + pt;
+        var cW = Math.max(1, width - bl - br - pl - pr);
+        var cH = Math.max(1, height - bt - bb - pt - pb);
+        left = cLeft;
+        top = cTop;
+        width = cW;
+        height = cH;
+
+        var fit = cs.objectFit || "fill";
+        var nw = img.naturalWidth || 0;
+        var nh = img.naturalHeight || 0;
+        if (nw > 0 && nh > 0 && (fit === "contain" || (fit === "scale-down" && (nw > cW || nh > cH)))) {
+          var scale = Math.min(cW / nw, cH / nh);
+          var drawW = nw * scale;
+          var drawH = nh * scale;
+          var pos = String(cs.objectPosition || "50% 50%").trim().split(/\s+/);
+          var px = pos[0] && pos[0].endsWith("%") ? parseFloat(pos[0]) / 100 : 0.5;
+          var py = pos[1] && pos[1].endsWith("%") ? parseFloat(pos[1]) / 100 : 0.5;
+          if (!Number.isFinite(px)) px = 0.5;
+          if (!Number.isFinite(py)) py = 0.5;
+          left = cLeft + (cW - drawW) * px;
+          top = cTop + (cH - drawH) * py;
+          width = drawW;
+          height = drawH;
+        }
+      }
+    } catch (_e) {}
+    return { left: left, top: top, width: width, height: height };
+  }
+
   function syncImageLayerPosition(img, state) {
     if (!img.isConnected) {
       if (state.layer.parentNode) state.layer.parentNode.removeChild(state.layer);
       trackedImages.delete(img);
       return;
     }
-    var rect = img.getBoundingClientRect();
-    if (rect.width < 120 || rect.height < 120) {
+    var box = getRenderedImageBox(img);
+    if (box.width < 120 || box.height < 120) {
       state.layer.style.display = "none";
       return;
     }
     state.layer.style.display = "block";
-    state.layer.style.left = rect.left + window.scrollX + "px";
-    state.layer.style.top = rect.top + window.scrollY + "px";
-    state.layer.style.width = rect.width + "px";
-    state.layer.style.height = rect.height + "px";
+    state.layer.style.left = box.left + window.scrollX + "px";
+    state.layer.style.top = box.top + window.scrollY + "px";
+    state.layer.style.width = box.width + "px";
+    state.layer.style.height = box.height + "px";
   }
 
   function setLayerPeeking(state, peeking) {
@@ -1129,35 +1283,85 @@
   }
 
   /**
-   * Word-based Vietnamese text wrapper (`text.split(' ')`) so words are never cut mid-character.
+   * Word-based Vietnamese text wrapper with Kinsoku punctuation protection
+   * and Balanced Line Envelope wrapping (eliminates trailing 1-word orphans).
    */
   function wrapTextByWords(ctx, text, maxWidth) {
-    var utils = globalThis.VietLensMangaUtils;
-    if (utils && typeof utils.wrapText === "function") {
-      return utils.wrapText(ctx, text, maxWidth);
-    }
     var raw = String(text || "").replace(/\r\n?/g, "\n").trim();
     if (!raw) return [];
     var limit = Math.max(1, Number(maxWidth) || 1);
+    var measure = function (s) {
+      return ctx && typeof ctx.measureText === "function" ? ctx.measureText(s).width : s.length * 8;
+    };
+    var kinsokuRe = /^[.,!?:;…\-\u2014\u2013)\]}]+$/;
     var paragraphs = raw.split("\n");
-    var lines = [];
+    var outLines = [];
+
     for (var p = 0; p < paragraphs.length; p++) {
-      var words = paragraphs[p].trim().split(" ").filter(Boolean);
-      var currentLine = "";
-      for (var w = 0; w < words.length; w++) {
-        var word = words[w];
-        var candidate = currentLine ? currentLine + " " + word : word;
-        var width = ctx && typeof ctx.measureText === "function" ? ctx.measureText(candidate).width : candidate.length * 8;
-        if (!currentLine || width <= limit) {
-          currentLine = candidate;
+      var rawWords = paragraphs[p].trim().split(/\s+/).filter(Boolean);
+      if (rawWords.length === 0) continue;
+      // Merge trailing punctuation tokens onto previous word (Kinsoku)
+      var words = [];
+      for (var wIdx = 0; wIdx < rawWords.length; wIdx++) {
+        if (words.length > 0 && kinsokuRe.test(rawWords[wIdx])) {
+          words[words.length - 1] += rawWords[wIdx];
         } else {
-          lines.push(currentLine);
-          currentLine = word;
+          words.push(rawWords[wIdx]);
         }
       }
-      if (currentLine) lines.push(currentLine);
+
+      // First compute greedy line count
+      var greedy = [];
+      var cur = "";
+      for (var w = 0; w < words.length; w++) {
+        var cand = cur ? cur + " " + words[w] : words[w];
+        if (!cur || measure(cand) <= limit) {
+          cur = cand;
+        } else {
+          greedy.push(cur);
+          cur = words[w];
+        }
+      }
+      if (cur) greedy.push(cur);
+
+      // Balanced / Diamond envelope pass for multi-line comic bubbles (>= 2 lines, >= 3 words)
+      if (greedy.length >= 2 && words.length >= 3) {
+        var totalStr = words.join(" ");
+        var totalW = measure(totalStr);
+        var lineCount = greedy.length;
+        var targetAvg = totalW / lineCount;
+        // Try balanced greedy at slightly tighter effective target width that preserves exact lineCount
+        var balanced = [];
+        var bCur = "";
+        for (var bw = 0; bw < words.length; bw++) {
+          var word = words[bw];
+          var bCand = bCur ? bCur + " " + word : word;
+          var remLines = Math.max(1, lineCount - balanced.length);
+          // Oval/diamond line factor: middle lines wider, top/bottom slightly more compact
+          var lineIdx = balanced.length;
+          var midDist = Math.abs(lineIdx - (lineCount - 1) / 2) / Math.max(0.5, (lineCount - 1) / 2);
+          var envFactor = lineCount >= 3 ? (1.12 - midDist * 0.18) : 1.04;
+          var softCap = Math.min(limit, Math.max(limit * 0.62, targetAvg * envFactor));
+          var hardFits = measure(bCand) <= limit;
+          var softFits = measure(bCand) <= softCap;
+          var forceFitLast = remLines <= 1;
+          if (!bCur || (hardFits && (softFits || forceFitLast))) {
+            bCur = bCand;
+          } else {
+            balanced.push(bCur);
+            bCur = word;
+          }
+        }
+        if (bCur) balanced.push(bCur);
+        if (balanced.length <= lineCount && balanced.every(function (ln) { return measure(ln) <= limit * 1.02; })) {
+          for (var bi = 0; bi < balanced.length; bi++) outLines.push(balanced[bi]);
+          continue;
+        }
+      }
+
+      for (var gi = 0; gi < greedy.length; gi++) outLines.push(greedy[gi]);
     }
-    return lines;
+    return outLines;
   }
 
   /**
@@ -1186,7 +1390,7 @@
 
     var ctx = getMeasureTextContext();
     var cs = window.getComputedStyle ? window.getComputedStyle(div) : null;
-    var fontFamily = (cs && cs.fontFamily) || '"Be Vietnam Pro", "Nunito", "Comic Neue", "Segoe UI", system-ui, sans-serif';
+    var fontFamily = (cs && cs.fontFamily) || '"VietLensComicNormal", "Be Vietnam Pro", "Nunito", "Comic Neue", "Segoe UI", system-ui, sans-serif';
     var fontWeight = (cs && cs.fontWeight) || "600";
     var fontStyle = (cs && cs.fontStyle) || "normal";
 
@@ -1212,6 +1416,46 @@
     };
 
     var utils = globalThis.VietLensMangaUtils;
+    if (
+      ctx &&
+      utils &&
+      typeof utils.layoutTextInBubbleContour === "function" &&
+      (Array.isArray(opts.contourLocalPx) && opts.contourLocalPx.length >= 3 || opts.useOvalProfile)
+    ) {
+      var contourPoly =
+        Array.isArray(opts.contourLocalPx) && opts.contourLocalPx.length >= 3
+          ? opts.contourLocalPx
+          : typeof utils.generateEllipseContour === "function"
+          ? utils.generateEllipseContour(boxW, boxH)
+          : null;
+      if (contourPoly) {
+        var cRes = utils.layoutTextInBubbleContour(
+          contourPoly,
+          text,
+          function (str, fs) {
+            ctx.font = fontStyle + " " + fontWeight + " " + fs.toFixed(1) + "px " + fontFamily;
+            return ctx.measureText(str).width;
+          },
+          {
+            minFont: Math.max(6.5, minFont),
+            maxFont: maxFont,
+            linePitch: 1.2
+          }
+        );
+        if (cRes && Array.isArray(cRes.lines) && cRes.lines.length > 0) {
+          var chosenFs = Math.max(minFont, Math.min(maxFont, cRes.fontSize));
+          div.style.padding = "0px";
+          div.style.fontSize = chosenFs.toFixed(1) + "px";
+          div.style.lineHeight = "1.2";
+          var cWrapped = cRes.lines.map(function (ln) { return ln.text; }).join("\n");
+          innerSpan.textContent = cWrapped;
+          if (innerSpan.scrollHeight <= boxH - 2 && innerSpan.scrollWidth <= boxW - 2) {
+            return cWrapped;
+          }
+        }
+      }
+    }
+
     var best = minFont;
     if (ctx && utils && typeof utils.fitTextInBox === "function") {
       var prefit = utils.fitTextInBox(ctx, text, boxW, boxH, {
@@ -1271,6 +1515,11 @@
 
   function cssColorLuminance(cssStr) {
     if (!cssStr) return 1;
+    var utils = globalThis.VietLensMangaUtils;
+    if (utils && typeof utils.parseCssRgbColor === "function" && typeof utils.relativeLuminance === "function") {
+      var parsed = utils.parseCssRgbColor(cssStr);
+      if (parsed) return utils.relativeLuminance(parsed.r, parsed.g, parsed.b);
+    }
     var m = String(cssStr).match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
     if (m) {
       return (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255;
@@ -1283,7 +1532,140 @@
     return 1;
   }
 
+  function resolveRenderOverlayColors(block, opts) {
+    var utils = globalThis.VietLensMangaUtils;
+    var adaptive = Boolean(settings.adaptiveBubbleColors);
+    var isSfx = Boolean(opts && opts.isSfx);
+    var isWhisper = Boolean(opts && opts.isWhisper);
+    var forcedMaskBg = opts && opts.forcedMaskBg ? opts.forcedMaskBg : "";
+    var forcedMaskSource = opts && opts.forcedMaskSource ? opts.forcedMaskSource : "";
+    if (utils && typeof utils.resolveAccessibleBubbleColors === "function") {
+      return utils.resolveAccessibleBubbleColors({
+        bgColor: block.bgColor,
+        bgGradient: block.bgGradient,
+        textColor: block.textColor,
+        inBubble: Boolean(block.inBubble),
+        isDarkBubble: Boolean(block.isDarkBubble),
+        isSfx: isSfx,
+        isWhisper: isWhisper,
+        adaptiveBubbleColors: adaptive,
+        boxType: block.boxType,
+        imageSceneMode: block.imageSceneMode || (settings.imageMode === "ecommerce" || settings.imageMode === "comic" ? settings.imageMode : undefined),
+        forcedMaskBg: forcedMaskBg,
+        forcedMaskSource: forcedMaskSource
+      });
+    }
+    var bg = forcedMaskBg || (adaptive && block.bgColor ? block.bgColor : "#ffffff");
+    var isWhiteManga = Boolean(block.inBubble && !block.isDarkBubble && block.imageSceneMode !== "ecommerce");
+    var lum = cssColorLuminance(bg);
+    var src = forcedMaskBg ? "shared-bubble-mask" : "fallback-local";
+    if (isWhiteManga || (!block.isDarkBubble && lum >= 0.7)) {
+      bg = "#ffffff";
+      lum = 1;
+      src = isWhiteManga ? "clamped-white-bubble" : "clamped-bright-paper";
+    }
+    var isDark = lum < 0.25;
+    var fg = isDark ? (isWhisper ? "#e2e8f0" : "#f8fafc") : (isWhisper ? "#374151" : "#111827");
+    return {
+      bgColor: bg,
+      bgHex: bg,
+      bgCss: bg,
+      bgGradient: "",
+      textColor: fg,
+      strokeColor: isDark ? "#0b0f19" : "#ffffff",
+      isDarkBg: isDark,
+      maskSource: src
+    };
+  }
+
+  var loadedComicFonts = { normal: false, scream: false };
+
+  function ensureComicFontsLoaded(availableFonts) {
+    if (!availableFonts || typeof FontFace === "undefined" || !document.fonts) return;
+    if (!chrome || !chrome.runtime || typeof chrome.runtime.getURL !== "function") return;
+    var defs = [
+      {
+        key: "normal",
+        family: "VietLensComicNormal",
+        file: typeof availableFonts.normal === "string" ? availableFonts.normal : "fonts/comic-normal.woff2",
+        weight: "400 700",
+        style: "normal"
+      },
+      {
+        key: "scream",
+        family: "VietLensComicScream",
+        file: typeof availableFonts.scream === "string" ? availableFonts.scream : "fonts/comic-scream.woff2",
+        weight: "700 900",
+        style: "italic"
+      }
+    ];
+    for (var i = 0; i < defs.length; i++) {
+      var def = defs[i];
+      if (!availableFonts[def.key] || loadedComicFonts[def.key]) continue;
+      loadedComicFonts[def.key] = true;
+      (function (fontDef) {
+        try {
+          var fontUrl = chrome.runtime.getURL(fontDef.file);
+          var face = new FontFace(fontDef.family, 'url("' + fontUrl + '")', {
+            weight: fontDef.weight,
+            style: fontDef.style,
+            display: "swap"
+          });
+          face.load().then(function (readyFace) {
+            document.fonts.add(readyFace);
+          }).catch(function () {});
+        } catch (_e) {}
+      })(def);
+    }
+  }
+
+  function renderCleanOverlayCanvases(state) {
+    var overlays = Array.isArray(state.cleanOverlays) ? state.cleanOverlays : [];
+    if (!state.showOverlay || overlays.length === 0) return;
+    if (!state._decodedCleanPatches) state._decodedCleanPatches = new Map();
+
+    for (var i = 0; i < overlays.length; i++) {
+      var ov = overlays[i];
+      if (!ov || !ov.dataUrl) continue;
+      var canvas = document.createElement("canvas");
+      canvas.className = "vl-ext-clean-canvas";
+      canvas.setAttribute("data-vl-skip", "1");
+      canvas.setAttribute("data-darkreader-ignore", "1");
+      canvas.style.left = Math.max(0, ov.x1 / 10).toFixed(2) + "%";
+      canvas.style.top = Math.max(0, ov.y1 / 10).toFixed(2) + "%";
+      canvas.style.width = Math.max(1, (ov.x2 - ov.x1) / 10).toFixed(2) + "%";
+      canvas.style.height = Math.max(1, (ov.y2 - ov.y1) / 10).toFixed(2) + "%";
+      state.layer.appendChild(canvas);
+
+      var drawPatch = function (targetCanvas, patchImg) {
+        if (!targetCanvas.isConnected || !patchImg.naturalWidth || !patchImg.naturalHeight) return;
+        targetCanvas.width = patchImg.naturalWidth;
+        targetCanvas.height = patchImg.naturalHeight;
+        var ctx = targetCanvas.getContext("2d");
+        if (ctx) ctx.drawImage(patchImg, 0, 0);
+      };
+
+      var cachedImg = state._decodedCleanPatches.get(ov.dataUrl);
+      if (cachedImg && cachedImg.complete && cachedImg.naturalWidth > 0) {
+        drawPatch(canvas, cachedImg);
+      } else {
+        var patchImg = cachedImg || new Image();
+        state._decodedCleanPatches.set(ov.dataUrl, patchImg);
+        (function (cEl, imEl) {
+          imEl.addEventListener("load", function () {
+            drawPatch(cEl, imEl);
+          });
+        })(canvas, patchImg);
+        if (!patchImg.src) patchImg.src = ov.dataUrl;
+      }
+    }
+  }
+
   function renderImageBubbles(img, state) {
+    var oldCanvases = state.layer.querySelectorAll(".vl-ext-clean-canvas");
+    for (var c = 0; c < oldCanvases.length; c++) {
+      oldCanvases[c].remove();
+    }
     var oldMasks = state.layer.querySelectorAll(".vl-ext-bubble-mask");
     for (var m = 0; m < oldMasks.length; m++) {
       oldMasks[m].remove();
@@ -1297,11 +1679,13 @@
       return;
     }
 
-    var rect = img.getBoundingClientRect();
+    renderCleanOverlayCanvases(state);
+
+    var rect = getRenderedImageBox(img);
     var imgW = rect.width || 600;
     var imgH = rect.height || 800;
     var utils = globalThis.VietLensMangaUtils;
-    var drawnBubbleMasks = new Set();
+    var drawnBubbleMasks = new Map();
     var targetComicFontPx = Math.max(12.5, Math.min(17.5, Math.round(imgW * 0.0145 * 10) / 10));
 
     // Track occupied bubble boxes so SFX callout labels never overlap speech bubbles
@@ -1327,14 +1711,41 @@
       var text = String(b.translatedText || "").trim();
       if (!text) continue;
 
-      var isDialogueShape = !isSfx && boxType !== "narration" && boxType !== "banner";
+      var isEcommerceBlock = b.imageSceneMode === "ecommerce" || settings.imageMode === "ecommerce";
+      var isScream = !isSfx && !isEcommerceBlock && boxType === "scream";
+      var isWhisper = !isSfx && !isEcommerceBlock && boxType === "whisper";
+      var isDialogueShape = !isSfx && !isEcommerceBlock && boxType !== "narration" && boxType !== "banner";
+      var hasCleanCanvasOverlay = Array.isArray(state.cleanOverlays) && state.cleanOverlays.length > 0;
+      var hasCanvasWipe = hasCleanCanvasOverlay && b.isSolidBubble === true;
+      var hasTeleaWipe = hasCleanCanvasOverlay && b.isTeleaInpainted === true && !isSfx && !isEcommerceBlock;
+      var isUnboxedArtworkText =
+        !isSfx &&
+        !isEcommerceBlock &&
+        !hasTeleaWipe &&
+        b.isSolidBubble === false &&
+        boxType !== "narration" &&
+        boxType !== "banner";
+      var hasBubbleBounds = b.inBubble && Array.isArray(b.bubbleBbox) && b.bubbleBbox.length >= 4;
+      var bubbleAreaPct = hasBubbleBounds
+        ? ((b.bubbleBbox[2] - b.bubbleBbox[0]) * (b.bubbleBbox[3] - b.bubbleBbox[1])) / 10000
+        : 0;
+      var textAreaPct = Math.max(
+        0.5,
+        ((b.bbox[2] - b.bbox[0]) * (b.bbox[3] - b.bbox[1])) / 10000
+      );
+      var isCompactEnclosedBubble =
+        hasBubbleBounds &&
+        bubbleAreaPct <= (b.isDarkBubble ? 14 : 28) &&
+        bubbleAreaPct <= textAreaPct * (b.isDarkBubble ? 3.2 : 6.0);
       var hasFullBubbleMask =
+        !hasCanvasWipe &&
+        !isUnboxedArtworkText &&
         isDialogueShape &&
-        b.inBubble &&
-        Array.isArray(b.bubbleBbox) &&
-        b.bubbleBbox.length >= 4;
+        isCompactEnclosedBubble &&
+        (!b.isDarkBubble || Array.isArray(b.bubbleContour));
 
       var renderBbox = b.bbox;
+      var sharedMaskEntry = null;
       if (isSfx && utils && typeof utils.computeSfxAnnotationPlacement === "function") {
         renderBbox = utils.computeSfxAnnotationPlacement(b.bbox, occupiedBboxes, text.length);
         occupiedBboxes.push(renderBbox);
@@ -1342,12 +1753,17 @@
         // Draw solid border-hugging mask covering the whole speech bubble interior ONCE
         var bb = b.bubbleBbox;
         var maskKey = bb.join(",");
-        var maskBg = settings.adaptiveBubbleColors && b.bgColor ? b.bgColor : "rgb(255, 255, 255)";
-        if (!b.isDarkBubble && cssColorLuminance(maskBg) < 0.55) {
-          maskBg = "rgb(255, 255, 255)";
-        }
-        if (!drawnBubbleMasks.has(maskKey)) {
-          drawnBubbleMasks.add(maskKey);
+        if (drawnBubbleMasks.has(maskKey)) {
+          sharedMaskEntry = drawnBubbleMasks.get(maskKey);
+        } else {
+          var maskColors = resolveRenderOverlayColors(b, { isSfx: false, isWhisper: isWhisper });
+          sharedMaskEntry = {
+            bgColor: maskColors.bgColor,
+            bgCss: maskColors.bgCss,
+            maskSource: maskColors.maskSource
+          };
+          drawnBubbleMasks.set(maskKey, sharedMaskEntry);
+
           var mTopPct = Math.max(0, bb[0] / 10);
           var mLeftPct = Math.max(0, bb[1] / 10);
           var mHeightPct = Math.max(1.4, (bb[2] - bb[0]) / 10);
@@ -1355,11 +1771,17 @@
           var maskDiv = document.createElement("div");
           maskDiv.className = "vl-ext-bubble-mask";
           maskDiv.setAttribute("data-vl-skip", "1");
+          maskDiv.setAttribute("data-darkreader-ignore", "1");
+          maskDiv.setAttribute("data-bg", maskColors.bgHex || maskColors.bgColor);
+          maskDiv.setAttribute("data-fg", maskColors.textColor);
+          maskDiv.setAttribute("data-mask-source", maskColors.maskSource);
           maskDiv.style.left = mLeftPct.toFixed(2) + "%";
           maskDiv.style.top = mTopPct.toFixed(2) + "%";
           maskDiv.style.width = mWidthPct.toFixed(2) + "%";
           maskDiv.style.height = mHeightPct.toFixed(2) + "%";
-          maskDiv.style.background = maskBg;
+          maskDiv.style.setProperty("background", maskColors.bgCss, "important");
+          maskDiv.style.setProperty("color-scheme", "only light", "important");
+          maskDiv.style.setProperty("forced-color-adjust", "none", "important");
           if (Array.isArray(b.bubbleContour) && b.bubbleContour.length >= 6 && bb[2] > bb[0] && bb[3] > bb[1]) {
             var polyPts = [];
             for (var pIdx = 0; pIdx < b.bubbleContour.length; pIdx++) {
@@ -1370,7 +1792,7 @@
             }
             maskDiv.style.clipPath = "polygon(" + polyPts.join(", ") + ")";
           } else {
-            maskDiv.style.borderRadius = "48% / 44%";
+            maskDiv.style.borderRadius = boxType === "narration" ? "8px" : "48% / 44%";
           }
           state.layer.appendChild(maskDiv);
         }
@@ -1401,6 +1823,42 @@
             Math.max(b.bbox[3], tx2)
           ];
         }
+      } else if (!isSfx && !isEcommerceBlock && !hasCanvasWipe && Array.isArray(renderBbox) && renderBbox.length >= 4) {
+        // Gentle tight cover padding on unmasked/artwork-backdrop comic boxes so handwritten strokes never peek out
+        var coverPad = isUnboxedArtworkText ? 4.0 : 2.5;
+        renderBbox = [
+          Math.max(0, renderBbox[0] - coverPad),
+          Math.max(0, renderBbox[1] - coverPad),
+          Math.min(1000, renderBbox[2] + coverPad),
+          Math.min(1000, renderBbox[3] + coverPad)
+        ];
+      }
+
+      var activeVoronoi =
+        !isSfx &&
+        !isEcommerceBlock &&
+        hasCanvasWipe &&
+        Array.isArray(b.voronoiContour) &&
+        b.voronoiContour.length >= 3
+          ? b.voronoiContour
+          : null;
+      if (activeVoronoi) {
+        var vMinY = Infinity, vMinX = Infinity, vMaxY = -Infinity, vMaxX = -Infinity;
+        for (var vi = 0; vi < activeVoronoi.length; vi++) {
+          var vp = activeVoronoi[vi];
+          if (vp[0] < vMinY) vMinY = vp[0];
+          if (vp[0] > vMaxY) vMaxY = vp[0];
+          if (vp[1] < vMinX) vMinX = vp[1];
+          if (vp[1] > vMaxX) vMaxX = vp[1];
+        }
+        if (vMaxX > vMinX + 8 && vMaxY > vMinY + 8) {
+          renderBbox = [
+            Math.max(0, vMinY),
+            Math.max(0, vMinX),
+            Math.min(1000, vMaxY),
+            Math.min(1000, vMaxX)
+          ];
+        }
       }
 
       var y1 = renderBbox[0],
@@ -1414,15 +1872,24 @@
 
       var boxW = (widthPct / 100) * imgW;
       var boxH = (heightPct / 100) * imgH;
+      var contourLocalPx = null;
+      var contourSrc = activeVoronoi || (Array.isArray(b.bubbleContour) && b.bubbleContour.length >= 3 ? b.bubbleContour : null);
+      if (!isSfx && !isEcommerceBlock && isDialogueShape && contourSrc) {
+        contourLocalPx = [];
+        for (var ci = 0; ci < contourSrc.length; ci++) {
+          contourLocalPx.push({
+            x: ((contourSrc[ci][1] - x1) / 1000) * imgW,
+            y: ((contourSrc[ci][0] - y1) / 1000) * imgH
+          });
+        }
+      }
 
       var div = document.createElement("div");
-      var isScream = !isSfx && boxType === "scream";
-      var isWhisper = !isSfx && boxType === "whisper";
       var shapeClass = isSfx
         ? "vl-bubble-sfx vl-box-sfx"
         : boxType === "narration" || blockType === "narration"
         ? "vl-bubble-narration"
-        : boxType === "banner"
+        : boxType === "banner" || isEcommerceBlock
         ? "vl-bubble-banner"
         : isScream
         ? "vl-bubble-dialogue vl-box-scream"
@@ -1430,46 +1897,73 @@
         ? "vl-bubble-dialogue vl-box-whisper"
         : "vl-bubble-dialogue vl-box-normal";
 
-      div.className = "vl-ext-img-bubble " + shapeClass + (hasFullBubbleMask ? " vl-bubble-masked-text" : "");
+      div.className =
+        "vl-ext-img-bubble " +
+        shapeClass +
+        (hasCanvasWipe
+          ? " vl-bubble-canvas-wiped"
+          : hasTeleaWipe
+          ? " vl-bubble-telea-wiped"
+          : isUnboxedArtworkText
+          ? " vl-bubble-artwork-backdrop"
+          : hasFullBubbleMask
+          ? " vl-bubble-masked-text"
+          : "");
       div.setAttribute("data-vl-skip", "1");
+      div.setAttribute("data-darkreader-ignore", "1");
       div.style.left = leftPct.toFixed(2) + "%";
       div.style.top = topPct.toFixed(2) + "%";
       div.style.width = widthPct.toFixed(2) + "%";
       div.style.height = heightPct.toFixed(2) + "%";
 
-      var bgColor =
-        settings.adaptiveBubbleColors && b.bgColor ? b.bgColor : "rgb(255, 255, 255)";
-      if (hasFullBubbleMask && !b.isDarkBubble && cssColorLuminance(bgColor) < 0.55) {
-        bgColor = "rgb(255, 255, 255)";
-      }
-      var bgCss =
-        settings.adaptiveBubbleColors && b.bgGradient && cssColorLuminance(bgColor) >= 0.55
-          ? b.bgGradient
-          : bgColor;
-      var effectiveDarkBg = cssColorLuminance(bgColor) < 0.45;
-      var fgColor = effectiveDarkBg
-        ? isWhisper
-          ? "#cbd5e1"
-          : "#f8fafc"
-        : isWhisper
-        ? "#374151"
-        : settings.adaptiveBubbleColors && b.textColor
-        ? b.textColor
-        : "#111827";
-      if (effectiveDarkBg && cssColorLuminance(fgColor) < 0.55) {
-        fgColor = "#f8fafc";
-      }
+      // Resolve final accessible colors synchronized with any shared maskDiv (WCAG >= 4.5:1 invariant)
+      var finalColors = resolveRenderOverlayColors(b, {
+        isSfx: isSfx,
+        isWhisper: isWhisper,
+        forcedMaskBg: sharedMaskEntry ? sharedMaskEntry.bgColor : "",
+        forcedMaskSource: sharedMaskEntry ? sharedMaskEntry.maskSource : ""
+      });
+      var bgColor = finalColors.bgColor;
+      var bgCss = finalColors.bgCss;
+      var fgColor = finalColors.textColor;
+
+      div.setAttribute("data-bg", finalColors.bgHex || bgColor);
+      div.setAttribute("data-fg", fgColor);
+      div.setAttribute("data-mask-source", finalColors.maskSource);
       div.style.setProperty("--vl-bubble-bg", bgColor);
       div.style.setProperty("--vl-bubble-bg-css", bgCss);
       div.style.setProperty("--vl-bubble-fg", fgColor);
+      div.style.setProperty("color-scheme", "only light", "important");
+      div.style.setProperty("forced-color-adjust", "none", "important");
 
       if (isSfx) {
-        var sfxFg = b.isDarkBg ? "#ffffff" : "#0f172a";
-        var sfxStroke = b.strokeColor || (b.isDarkBg ? "#0b0f19" : "#ffffff");
+        var sfxFg = finalColors.isDarkBg ? "#ffffff" : "#0f172a";
+        var sfxStroke = b.strokeColor || finalColors.strokeColor || (finalColors.isDarkBg ? "#0b0f19" : "#ffffff");
         div.style.setProperty("--vl-sfx-fg", sfxFg);
         div.style.setProperty("--vl-sfx-stroke", sfxStroke);
-      } else if (shapeClass.indexOf("vl-bubble-dialogue") !== -1) {
-        div.style.borderRadius = "48% / 42%";
+        div.style.setProperty("color", sfxFg, "important");
+        div.style.setProperty("-webkit-text-fill-color", sfxFg, "important");
+      } else if (hasTeleaWipe) {
+        var teleaStroke = b.strokeColor || finalColors.strokeColor || (finalColors.isDarkBg ? "#0b0f19" : "#ffffff");
+        div.style.setProperty("--vl-art-stroke", teleaStroke);
+        div.style.setProperty("color", fgColor, "important");
+        div.style.setProperty("-webkit-text-fill-color", fgColor, "important");
+      } else if (isUnboxedArtworkText) {
+        var artStroke = b.strokeColor || finalColors.strokeColor || (finalColors.isDarkBg ? "#0b0f19" : "#ffffff");
+        var artBackdrop = finalColors.isDarkBg ? "rgba(15, 23, 42, 0.96)" : "rgba(255, 255, 255, 0.97)";
+        div.style.setProperty("--vl-art-stroke", artStroke);
+        div.style.setProperty("--vl-art-backdrop", artBackdrop);
+        div.style.setProperty("color", fgColor, "important");
+        div.style.setProperty("-webkit-text-fill-color", fgColor, "important");
+      } else {
+        div.style.setProperty("color", fgColor, "important");
+        div.style.setProperty("-webkit-text-fill-color", fgColor, "important");
+        if (!hasFullBubbleMask && !hasCanvasWipe && shapeClass.indexOf("vl-bubble-dialogue") === -1) {
+          div.style.setProperty("background", bgCss, "important");
+        }
+        if (!hasCanvasWipe && shapeClass.indexOf("vl-bubble-dialogue") !== -1) {
+          div.style.borderRadius = "48% / 42%";
+        }
       }
 
       div.title = b.sourceText
@@ -1478,6 +1972,8 @@
 
       var inner = document.createElement("span");
       inner.className = "vl-ext-bubble-inner";
+      inner.style.setProperty("color", isSfx ? (finalColors.isDarkBg ? "#ffffff" : "#0f172a") : fgColor, "important");
+      inner.style.setProperty("-webkit-text-fill-color", isSfx ? (finalColors.isDarkBg ? "#ffffff" : "#0f172a") : fgColor, "important");
       inner.textContent = isScream ? text.toUpperCase() : text;
       div.appendChild(inner);
       state.layer.appendChild(div);
@@ -1498,7 +1994,9 @@
       var wrappedText = fitBubbleTypography(div, inner, boxW, boxH, initialFont, text, {
         uppercase: isScream,
         maxCapScale: isScream ? 1.2 : 1,
-        paddingRatio: isSfx ? 0.04 : hasFullBubbleMask ? 0.04 : shapeClass.indexOf("vl-bubble-dialogue") !== -1 ? 0.09 : undefined
+        contourLocalPx: contourLocalPx,
+        useOvalProfile: !isSfx && !isEcommerceBlock && isDialogueShape && (hasCanvasWipe || hasFullBubbleMask),
+        paddingRatio: isSfx || isUnboxedArtworkText ? 0.04 : hasCanvasWipe ? 0.025 : hasFullBubbleMask ? 0.04 : shapeClass.indexOf("vl-bubble-dialogue") !== -1 ? 0.09 : undefined
       });
       if (b.sourceText) {
         (function (bubbleEl, spanEl, origTxt, trTxt) {
@@ -1610,20 +2108,26 @@
     var curSrc = img.currentSrc || img.src || "";
     if (trackedImages.has(img)) {
       var existing = trackedImages.get(img);
-      if (curSrc && existing.src !== curSrc && !existing.loading) {
-        var hadSrc = Boolean(existing.src);
-        existing.src = curSrc;
-        if (hadSrc) {
-          existing.translated = false;
-          existing.blocks = [];
-          existing.progressText = "";
-          existing.queued = false;
-          renderImageBubbles(img, existing);
-          updateImageToolbar(existing);
-        }
-        if (settings.mangaAutoTranslate && !existing.translated && isEligibleMangaImage(img)) {
-          if (isImageNearViewport(img)) enqueueMangaAutoImage(img);
-          else if (imgIntersectionObserver) imgIntersectionObserver.observe(img);
+      if (curSrc && existing.src !== curSrc) {
+        if (existing.loading) {
+          existing.pendingNextSrc = curSrc;
+        } else {
+          var hadSrc = Boolean(existing.src);
+          existing.src = curSrc;
+          if (hadSrc) {
+            existing.translated = false;
+            existing.blocks = [];
+            existing.cleanOverlays = [];
+            if (existing._decodedCleanPatches) existing._decodedCleanPatches.clear();
+            existing.progressText = "";
+            existing.queued = false;
+            renderImageBubbles(img, existing);
+            updateImageToolbar(existing);
+          }
+          if (settings.mangaAutoTranslate && !existing.translated && isEligibleMangaImage(img)) {
+            if (isImageNearViewport(img)) enqueueMangaAutoImage(img);
+            else if (imgIntersectionObserver) imgIntersectionObserver.observe(img);
+          }
         }
       }
       return existing;
@@ -1768,6 +2272,11 @@
   }
 
   function translateSingleImage(img, forceRefresh, onDone, extraOpts) {
+    if (!isExtensionContextValid()) {
+      handleInvalidatedContext();
+      if (onDone) onDone();
+      return;
+    }
     var state = trackImage(img);
     if (!state || state.loading) {
       if (onDone) onDone();
@@ -1804,7 +2313,11 @@
     var finishWithError = function (errMsg) {
       if (settled) return;
       settled = true;
-      clearTimeout(watchdog);
+      if (state.watchdogTimer) {
+        clearTimeout(state.watchdogTimer);
+        state.watchdogTimer = null;
+      }
+      state.resetWatchdog = null;
       state.loading = false;
       state.progressText = "";
       showToast(errMsg, 3800);
@@ -1812,9 +2325,15 @@
       if (onDone) onDone();
     };
 
-    var watchdog = setTimeout(function () {
-      finishWithError("Dịch ảnh quá thời gian phản hồi (75s). Hãy kiểm tra kết nối hoặc bấm thử lại.");
-    }, 75000);
+    var armWatchdog = function () {
+      if (settled) return;
+      if (state.watchdogTimer) clearTimeout(state.watchdogTimer);
+      state.watchdogTimer = setTimeout(function () {
+        finishWithError("Dịch ảnh quá thời gian phản hồi (120s). Hãy kiểm tra kết nối hoặc bấm thử lại.");
+      }, 120000);
+    };
+    state.resetWatchdog = armWatchdog;
+    armWatchdog();
 
     try {
       chrome.runtime.sendMessage(
@@ -1837,13 +2356,31 @@
         function (resp) {
           if (settled) return;
           settled = true;
-          clearTimeout(watchdog);
+          if (state.watchdogTimer) {
+            clearTimeout(state.watchdogTimer);
+            state.watchdogTimer = null;
+          }
+          state.resetWatchdog = null;
           state.loading = false;
           state.progressText = "";
-          if (chrome.runtime.lastError || !resp || !resp.ok) {
+          var runtimeErr = null;
+          try {
+            runtimeErr = chrome && chrome.runtime ? chrome.runtime.lastError : null;
+          } catch (_e) {
+            handleInvalidatedContext();
+            if (onDone) onDone();
+            return;
+          }
+          if (runtimeErr || !resp || !resp.ok) {
+            var rtMsg = runtimeErr && runtimeErr.message ? runtimeErr.message : "";
+            if (/Extension context invalidated/i.test(rtMsg)) {
+              handleInvalidatedContext();
+              if (onDone) onDone();
+              return;
+            }
             var errMsg =
               (resp && resp.error) ||
-              (chrome.runtime.lastError
+              (runtimeErr
                 ? "Kết nối dịch ảnh bị ngắt hoặc quá thời gian, hãy bấm thử lại."
                 : "Không thể dịch ảnh lúc này.");
             showToast(errMsg, 4200);
@@ -1851,7 +2388,10 @@
             if (onDone) onDone();
             return;
           }
+          ensureComicFontsLoaded(resp.availableFonts);
           state.blocks = Array.isArray(resp.blocks) ? resp.blocks : [];
+          state.cleanOverlays = Array.isArray(resp.cleanOverlays) ? resp.cleanOverlays : [];
+          if (state._decodedCleanPatches) state._decodedCleanPatches.clear();
           state.layerTag = resp.fallbackFromLayer2
             ? "Lớp 1 · Fallback"
             : resp.layer === 2
@@ -1889,10 +2429,23 @@
               2600
             );
           }
+          if (state.pendingNextSrc) {
+            var nextLazySrc = state.pendingNextSrc;
+            state.pendingNextSrc = "";
+            if ((img.currentSrc || img.src || "") === nextLazySrc && nextLazySrc !== state.src) {
+              state.src = nextLazySrc;
+              state.translated = false;
+              state.blocks = [];
+              if (settings.mangaAutoTranslate && isEligibleMangaImage(img)) {
+                enqueueMangaAutoImage(img);
+              }
+            }
+          }
           if (onDone) onDone();
         }
       );
     } catch {
+      handleInvalidatedContext();
       finishWithError("Extension vừa được cập nhật, hãy tải lại trang (F5) rồi thử lại.");
     }
   }
@@ -1929,6 +2482,10 @@
   }
 
   function handleMutations(mutations) {
+    if (!isExtensionContextValid()) {
+      handleInvalidatedContext();
+      return;
+    }
     if (isApplyingTranslation > 0) return;
     var foundImages = false;
     for (var i = 0; i < mutations.length; i++) {
@@ -2176,6 +2733,9 @@
           st.src === msg.imgUrl ||
           (st.img && (st.img.currentSrc === msg.imgUrl || st.img.src === msg.imgUrl));
         if (st.loading && matchesUrl) {
+          if (typeof st.resetWatchdog === "function") {
+            st.resetWatchdog();
+          }
           if (msg.stage === "fetch") {
             st.progressText = "Đang tải ảnh...";
           } else {
@@ -2297,7 +2857,8 @@
         var canReuseImageOcr =
           prevLang === settings.sourceLang &&
           prevSfx === Boolean(settings.includeSfx) &&
-          prevImageMode === (settings.imageMode || "auto");
+          prevImageMode === (settings.imageMode || "auto") &&
+          !(prevStyle === "vietphrase" && settings.styleProfile !== "vietphrase");
         if (pageActive) {
           retranslatePage();
         } else {

@@ -6,6 +6,7 @@ const DEFAULT_SETTINGS = {
   aiProvider: "gemini",
   aiQuality: "balanced",
   geminiApiKey: "",
+  googleCloudVisionApiKey: "",
   openaiPreset: "openrouter",
   openaiBaseUrl: "https://openrouter.ai/api/v1",
   openaiApiKey: "",
@@ -80,6 +81,9 @@ const panelOpenai = document.getElementById("panel-openai");
 const inputGeminiKey = document.getElementById("input-gemini-key");
 const btnSaveKey = document.getElementById("btn-save-key");
 const btnClearKey = document.getElementById("btn-clear-key");
+const inputCloudVisionKey = document.getElementById("input-cloud-vision-key");
+const btnSaveVisionKey = document.getElementById("btn-save-vision-key");
+const btnClearVisionKey = document.getElementById("btn-clear-vision-key");
 
 const selectOpenaiPreset = document.getElementById("select-openai-preset");
 const inputOpenaiUrl = document.getElementById("input-openai-url");
@@ -224,7 +228,7 @@ function renderQuotaAndCapabilities() {
     ocrParts.push("TextDetector");
   }
   if (cachedCapabilities.browser && cachedCapabilities.browser.hasPpocr) {
-    ocrParts.push("PP-OCRv4");
+    ocrParts.push("PP-OCRv5 + YOLO11n");
   } else if (cachedCapabilities.browser && cachedCapabilities.browser.hasWasmOcr) {
     ocrParts.push("WASM-OCR");
   }
@@ -318,6 +322,7 @@ function renderSettingsUi() {
   selectProvider.value =
     settings.aiProvider === "openai-compatible" ? "openai-compatible" : "gemini";
   inputGeminiKey.value = settings.geminiApiKey || "";
+  if (inputCloudVisionKey) inputCloudVisionKey.value = settings.googleCloudVisionApiKey || "";
   selectOpenaiPreset.value = settings.openaiPreset || "openrouter";
   inputOpenaiUrl.value = settings.openaiBaseUrl || "";
   inputOpenaiModel.value = settings.openaiModel || "";
@@ -573,6 +578,27 @@ btnClearKey.addEventListener("click", () => {
   saveSettingsAndSync();
   statsBar.textContent = "Đã xóa Key — chuyển về Lớp 1 Offline (Pass Lớp 2 AI).";
 });
+
+if (btnSaveVisionKey && inputCloudVisionKey) {
+  btnSaveVisionKey.addEventListener("click", () => {
+    settings.googleCloudVisionApiKey = inputCloudVisionKey.value.trim();
+    chrome.runtime.sendMessage({ type: "vl:clear-cache" });
+    saveSettingsAndSync();
+    statsBar.textContent = settings.googleCloudVisionApiKey
+      ? "Đã lưu Cloud Vision Key — dùng cắt ô Google Lens cho OCR."
+      : "Chưa có Cloud Vision Key — dùng PP-OCRv5 + YOLO11n offline.";
+  });
+}
+
+if (btnClearVisionKey && inputCloudVisionKey) {
+  btnClearVisionKey.addEventListener("click", () => {
+    inputCloudVisionKey.value = "";
+    settings.googleCloudVisionApiKey = "";
+    chrome.runtime.sendMessage({ type: "vl:clear-cache" });
+    saveSettingsAndSync();
+    statsBar.textContent = "Đã xóa Cloud Vision Key — quay về PP-OCRv5 + YOLO11n offline.";
+  });
+}
 
 btnVerifyLicense.addEventListener("click", () => {
   const workerBaseUrl = inputWorkerUrl.value.trim();

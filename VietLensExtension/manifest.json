@@ -43,6 +43,12 @@
       "run_at": "document_idle"
     }
   ],
+  "web_accessible_resources": [
+    {
+      "resources": ["fonts/*"],
+      "matches": ["http://*/*", "https://*/*"]
+    }
+  ],
   "commands": {
     "toggle-page-translate": {
       "suggested_key": {

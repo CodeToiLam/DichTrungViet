@@ -30,6 +30,7 @@ function loadMultiLangEngine() {
     hvTsv: readGz("hanviet.tsv.gz"),
     namesTsv: readGz("names.tsv.gz"),
     namesOverrideTsv: readGz("names_override.tsv.gz"),
+    thuanVietTsv: readGz("thuanviet_override.tsv.gz"),
     javiTsv: readGz("javi.tsv.gz"),
     enviTsv: readGz("envi.tsv.gz")
   });
@@ -129,3 +130,84 @@ test("English offline engine handles contractions, lemmatization, phrasal expres
   assert.match(e3.text, /đã không chiến đấu/i);
   assert.match(e3.text, /quái vật/i);
 });
+
+test("Bug 4 — English offline engine handles curly apostrophes, possessives, irregulars, doubled consonants, and hyphenated UI terms", () => {
+  const engine = loadMultiLangEngine();
+
+  const e1 = engine.translate("Don’t worry, it’s the king’s sword!", "en", []);
+  assert.equal(e1.lang, "en");
+  assert.match(e1.text, /đừng lo/i);
+  assert.match(e1.text, /kiếm của/i);
+
+  const e2 = engine.translate("He went and saw the children running.", "en", []);
+  assert.match(e2.text, /đi/i);
+  assert.match(e2.text, /thấy/i);
+  assert.match(e2.text, /chạy/i);
+
+  const e3 = engine.translate("They stopped at a bigger sign-in page.", "en", []);
+  assert.doesNotMatch(e3.text, /\bstopped\b|\bbigger\b|\bsign-in\b/i);
+  assert.match(e3.text, /đăng nhập/i);
+
+  const e4 = engine.translate("Add to cart", "en", []);
+  assert.match(e4.text, /thêm vào giỏ/i);
+});
+
+test("Bug 4 — Japanese offline engine translates dark-card manga captions, SFX, and grammar auxiliaries without raw Kana leaks", () => {
+  const engine = loadMultiLangEngine();
+
+  const c1 = engine.translate("素手厳禁", "ja", [], { isOcr: true });
+  assert.match(c1.text, /cấm chạm tay trần/i);
+
+  const c2 = engine.translate("かゆみ・感度上昇", "ja", [], { isOcr: true });
+  assert.doesNotMatch(c2.text, /[\u3040-\u30FF\u4E00-\u9FFF]/);
+  assert.match(c2.text, /ngứa/i);
+
+  const c3 = engine.translate("超強力 媚薬粘液♥", "ja", [], { isOcr: true });
+  assert.doesNotMatch(c3.text, /[\u3040-\u30FF\u4E00-\u9FFF]/);
+
+  const c4 = engine.translate("1.対象を全裸で拘束台に固定する。", "ja", [], { isOcr: true });
+  assert.doesNotMatch(c4.text, /[\u3040-\u30FF\u4E00-\u9FFF]/);
+  assert.match(c4.text, /cố định/i);
+
+  const c5 = engine.translate("ヒュッ", "ja", [], { isOcr: true });
+  assert.match(c5.text, /vút/i);
+
+  const c6 = engine.translate("にゅる〜♡", "ja", [], { isOcr: true });
+  assert.doesNotMatch(c6.text, /[\u3040-\u30FF]/);
+
+  const c7 = engine.translate("食べてしまった。", "ja", []);
+  assert.doesNotMatch(c7.text, /てしまった/);
+
+  const c8 = engine.translate("一時間経過はどうだ？そろそろ何か情報でもゲロってもらえるとうれしいんだが", "ja", [], {
+    isOcr: true
+  });
+  assert.doesNotMatch(c8.text, /[\u3040-\u30FF\u4E00-\u9FFF]/);
+  assert.doesNotMatch(c8.text, /\bge ro\b/i);
+
+  const c9 = engine.translate("かゆい かゆい", "ja", [], { isOcr: true });
+  assert.doesNotMatch(c9.text, /[\u3040-\u30FF]/);
+  assert.match(c9.text, /ngứa/i);
+
+  const zhBirthday = engine.translate("生快乐", "zh", [], { isOcr: true });
+  assert.match(zhBirthday.text, /sinh nhật vui vẻ/i);
+});
+
+test("MultiLangEngine differentiates ThuanViet mode vs Novel mode for Japanese and Chinese dialogue", () => {
+  const engine = loadMultiLangEngine();
+
+  const jaNovel = engine.translate("私の剣を見てください！彼は食べなかった。", "ja", [], { readingMode: "novel" });
+  const jaTv = engine.translate("私の剣を見てください！彼は食べなかった。", "ja", [], { readingMode: "thuanviet" });
+  assert.match(jaNovel.text, /\bta\b/i);
+  assert.match(jaNovel.text, /hắn/i);
+  assert.match(jaTv.text, /của tôi/i);
+  assert.match(jaTv.text, /anh ấy/i);
+  assert.doesNotMatch(jaTv.text, /\bhắn\b|\bkiến\b/i);
+
+  const zhNovel = engine.translate("其实我没有办法，她真好。", "zh", [], { readingMode: "novel" });
+  const zhTv = engine.translate("其实我没有办法，她真好。", "zh", [], { readingMode: "thuanviet" });
+  assert.match(zhNovel.text, /kỳ thật|ta/i);
+  assert.match(zhTv.text, /thật ra/i);
+  assert.match(zhTv.text, /tôi/i);
+  assert.match(zhTv.text, /cô ấy/i);
+});
+

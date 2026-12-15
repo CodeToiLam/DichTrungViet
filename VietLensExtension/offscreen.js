@@ -59,21 +59,36 @@ async function getTranslator(sourceLanguage, targetLanguage = "vi") {
   if (translatorCache.has(key)) return translatorCache.get(key);
 
   if (typeof globalThis.Translator === "function") {
-    if (typeof globalThis.Translator.availability === "function") {
-      const av = await globalThis.Translator.availability({ sourceLanguage, targetLanguage }).catch(() => "unavailable");
-      if (av === "unavailable") return null;
+    try {
+      if (typeof globalThis.Translator.availability === "function") {
+        const av = await globalThis.Translator.availability({ sourceLanguage, targetLanguage }).catch(() => "unavailable");
+        // In an Offscreen Document (no user gesture), only immediately ready packs can be created without throwing NotAllowedError or stalling.
+        if (av !== "available" && av !== "readily") {
+          translatorCache.set(key, null);
+          return null;
+        }
+      }
+      const tr = await globalThis.Translator.create({ sourceLanguage, targetLanguage });
+      translatorCache.set(key, tr);
+      return tr;
+    } catch {
+      translatorCache.set(key, null);
+      return null;
     }
-    const tr = await globalThis.Translator.create({ sourceLanguage, targetLanguage });
-    translatorCache.set(key, tr);
-    return tr;
   }
 
   if (targetLanguage === "vi" && globalThis.translation && typeof globalThis.translation.createTranslator === "function") {
-    const tr = await globalThis.translation.createTranslator({ sourceLanguage, targetLanguage: "vi" });
-    translatorCache.set(key, tr);
-    return tr;
+    try {
+      const tr = await globalThis.translation.createTranslator({ sourceLanguage, targetLanguage: "vi" });
+      translatorCache.set(key, tr);
+      return tr;
+    } catch {
+      translatorCache.set(key, null);
+      return null;
+    }
   }
 
+  translatorCache.set(key, null);
   return null;
 }
 
@@ -193,6 +208,13 @@ async function detectImageTextWithBrowser(imageBase64, mimeType) {
 }
 
 const tessWorkerCache = new Map(); // langCode -> Promise<Worker>
+let tesseractLockChain = Promise.resolve();
+
+function runWithTesseractLock(fn) {
+  const next = tesseractLockChain.then(() => fn(), () => fn());
+  tesseractLockChain = next.catch(() => {});
+  return next;
+}
 
 async function getTesseractWorker(langCode) {
   if (
@@ -211,14 +233,19 @@ async function getTesseractWorker(langCode) {
     return p;
   }
 
-  // Cap active WASM workers to 2 to keep browser memory compact
-  while (tessWorkerCache.size >= 2) {
+  // Cap active WASM workers to 4 (only called inside tesseract lock so live workers are never terminated mid-call)
+  while (tessWorkerCache.size >= 4) {
     const oldestKey = tessWorkerCache.keys().next().value;
     const oldestPromise = tessWorkerCache.get(oldestKey);
     tessWorkerCache.delete(oldestKey);
-    Promise.resolve(oldestPromise)
-      .then((wk) => wk && typeof wk.terminate === "function" && wk.terminate())
-      .catch(() => {});
+    try {
+      const wk = await Promise.resolve(oldestPromise).catch(() => null);
+      if (wk && typeof wk.terminate === "function") {
+        await wk.terminate().catch(() => {});
+      }
+    } catch {
+      // Ignore cleanup failure
+    }
   }
 
   const createPromise = globalThis.Tesseract.createWorker(langCode, 1, {
@@ -237,13 +264,38 @@ async function getTesseractWorker(langCode) {
   return createPromise;
 }
 
+function runTesseractRecognize(langCode, psmMode, canvas) {
+  return runWithTesseractLock(async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let wk = null;
+      try {
+        wk = await getTesseractWorker(langCode);
+        await wk.setParameters({ tessedit_pageseg_mode: String(psmMode) });
+        return await wk.recognize(canvas, {}, { blocks: true });
+      } catch (err) {
+        tessWorkerCache.delete(langCode);
+        if (wk && typeof wk.terminate === "function") {
+          await wk.terminate().catch(() => {});
+        }
+        const msg = err && err.message ? err.message : String(err || "");
+        if (attempt === 0 && /postMessage|null|terminated|worker/i.test(msg)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    return null;
+  });
+}
+
 const MIN_OCR_SCORE = 0.75;
 const MIN_OCR_CONF = 75;
 const MIN_OUTSIDE_BUBBLE_OCR_CONF = 72;
-const MIN_BUBBLE_OCR_CONF = 55;
+const MIN_BUBBLE_OCR_CONF = 28;
 const HANZI_CHAR_RE = /[\u4E00-\u9FFF]/;
 const KANA_CHAR_RE = /[\u3040-\u30FF]/;
 const CJK_OR_KANA_RE = /[\u3040-\u30FF\u4E00-\u9FFF]/;
+const ORPHAN_PUNCT_LINE_RE = /^[！!？?…‥・。、〜~ー]+$/;
 const DIMENSION_ONLY_RE = /\b\d+(?:\.\d+)?\s*[xX×*]\s*\d+(?:\.\d+)?(?:\s*[xX×*]\s*\d+(?:\.\d+)?)?\b/g;
 
 function countCjkChars(text) {
@@ -253,6 +305,10 @@ function countCjkChars(text) {
 
 function isPlausibleOcrLine(text, conf, inBubble, sourceLang, _hasCjkContext) {
   if (!text) return false;
+  const trimmed = String(text).trim();
+  if (inBubble && ORPHAN_PUNCT_LINE_RE.test(trimmed) && trimmed.length <= 4) {
+    return Number.isFinite(conf) && conf >= 30;
+  }
   const cjkCount = countCjkChars(text);
   const compact = text.replace(/\s+/g, "");
   const noiseCount = (compact.match(/[?？ヽゝ々・_|~^\\/]/g) || []).length;
@@ -260,9 +316,11 @@ function isPlausibleOcrLine(text, conf, inBubble, sourceLang, _hasCjkContext) {
 
   let minRequiredConf;
   if (cjkCount >= 4 && noiseRatio < 0.25) {
-    minRequiredConf = 45;
+    minRequiredConf = 25;
   } else if (inBubble) {
     minRequiredConf = cjkCount >= 2 ? MIN_BUBBLE_OCR_CONF : MIN_OCR_CONF;
+  } else if (cjkCount >= 2 && KANA_CHAR_RE.test(text) && noiseRatio < 0.2) {
+    minRequiredConf = 38;
   } else {
     minRequiredConf = compact.length <= 3 ? MIN_OUTSIDE_BUBBLE_OCR_CONF : MIN_OCR_CONF;
   }
@@ -290,6 +348,7 @@ function isPlausibleOcrLine(text, conf, inBubble, sourceLang, _hasCjkContext) {
   }
 
   if (cjkCount === 1 && text.length <= 2) {
+    if (/\d\s*[\u4E00-\u9FFF]/.test(compact)) return conf >= 65;
     return conf >= 82;
   }
   return true;
@@ -391,7 +450,84 @@ function hasSignificantChromaticPixels(imgData) {
   return sampled > 0 && colored / sampled > 0.06;
 }
 
-function buildHighLumInvertedCanvas(srcImgData, fw, fh) {
+function analyzeLocalDarkCardBlocks(srcImgData, fw, fh) {
+  const blockSize = 16;
+  const cols = Math.max(1, Math.ceil(fw / blockSize));
+  const rows = Math.max(1, Math.ceil(fh / blockSize));
+  const totalBlocks = cols * rows;
+  const darkRatioGrid = new Float32Array(totalBlocks);
+  const brightStrokeGrid = new Uint8Array(totalBlocks);
+  const src = srcImgData.data;
+
+  for (let by = 0; by < rows; by++) {
+    const y0 = by * blockSize;
+    const y1 = Math.min(fh, y0 + blockSize);
+    for (let bx = 0; bx < cols; bx++) {
+      const x0 = bx * blockSize;
+      const x1 = Math.min(fw, x0 + blockSize);
+      let darkCnt = 0;
+      let brightCnt = 0;
+      let totalCnt = 0;
+      for (let y = y0; y < y1; y += 2) {
+        let rowOff = y * fw * 4;
+        for (let x = x0; x < x1; x += 2) {
+          const off = rowOff + x * 4;
+          const r = src[off], g = src[off + 1], b = src[off + 2];
+          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+          const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+          const brightness = lum > maxC * 0.88 ? lum : maxC * 0.88;
+          if (lum < 124) darkCnt++;
+          if (brightness >= 146) brightCnt++;
+          totalCnt++;
+        }
+      }
+      const bIdx = by * cols + bx;
+      darkRatioGrid[bIdx] = totalCnt > 0 ? darkCnt / totalCnt : 0;
+      if (brightCnt >= 2 && darkCnt >= 3) {
+        brightStrokeGrid[bIdx] = 1;
+      }
+    }
+  }
+
+  // Mark blocks inside a local dark neighborhood (3x3 average >= 36% dark)
+  const inDarkRegion = new Uint8Array(totalBlocks);
+  let darkCardBlocks = 0;
+  let darkCardStrokeBlocks = 0;
+  for (let by = 0; by < rows; by++) {
+    for (let bx = 0; bx < cols; bx++) {
+      let sum = 0;
+      let cnt = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = by + dy;
+        if (ny < 0 || ny >= rows) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = bx + dx;
+          if (nx < 0 || nx >= cols) continue;
+          sum += darkRatioGrid[ny * cols + nx];
+          cnt++;
+        }
+      }
+      const bIdx = by * cols + bx;
+      if (cnt > 0 && sum / cnt >= 0.36) {
+        inDarkRegion[bIdx] = 1;
+        darkCardBlocks++;
+        if (brightStrokeGrid[bIdx]) darkCardStrokeBlocks++;
+      }
+    }
+  }
+
+  return {
+    blockSize,
+    cols,
+    rows,
+    inDarkRegion,
+    darkBlockRatio: darkCardBlocks / Math.max(1, totalBlocks),
+    darkCardStrokeBlocks
+  };
+}
+
+function buildHighLumInvertedCanvas(srcImgData, fw, fh, darkCards, gridInfo) {
+  const info = gridInfo || analyzeLocalDarkCardBlocks(srcImgData, fw, fh);
   const outCanvas = document.createElement("canvas");
   outCanvas.width = fw;
   outCanvas.height = fh;
@@ -399,22 +535,50 @@ function buildHighLumInvertedCanvas(srcImgData, fw, fh) {
   const outImg = octx.createImageData(fw, fh);
   const src = srcImgData.data;
   const dst = outImg.data;
-  for (let i = 0; i < src.length; i += 4) {
-    const r = src[i], g = src[i + 1], b = src[i + 2];
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
-    const minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
-    const sat = maxC - minC;
-    let v = 255;
-    if (lum >= 202 && sat <= 68) {
-      v = 0;
-    } else if (lum >= 172 && sat <= 82) {
-      v = Math.max(0, Math.min(255, Math.round((255 - lum) * 1.5)));
+  const cards = Array.isArray(darkCards)
+    ? darkCards.map((c) => [
+        Math.floor((c.bbox[0] / 1000) * fh),
+        Math.floor((c.bbox[1] / 1000) * fw),
+        Math.ceil((c.bbox[2] / 1000) * fh),
+        Math.ceil((c.bbox[3] / 1000) * fw)
+      ])
+    : [];
+
+  for (let y = 0; y < fh; y++) {
+    const by = Math.min(info.rows - 1, (y / info.blockSize) | 0);
+    const rowBlockOff = by * info.cols;
+    for (let x = 0; x < fw; x++) {
+      const i = (y * fw + x) * 4;
+      const bx = Math.min(info.cols - 1, (x / info.blockSize) | 0);
+      let isLocalDark = info.inDarkRegion[rowBlockOff + bx] === 1;
+      if (!isLocalDark && cards.length > 0) {
+        for (let c = 0; c < cards.length; c++) {
+          const cb = cards[c];
+          if (y >= cb[0] && y <= cb[2] && x >= cb[1] && x <= cb[3]) {
+            isLocalDark = true;
+            break;
+          }
+        }
+      }
+
+      let v = 255;
+      if (isLocalDark) {
+        const r = src[i], g = src[i + 1], b = src[i + 2];
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        // Capture both pure white text and glowing colored/off-white Japanese strokes
+        const brightness = lum > maxC * 0.88 ? lum : maxC * 0.88;
+        if (brightness >= 158) {
+          v = 0;
+        } else if (brightness > 88) {
+          v = Math.max(0, Math.min(255, Math.round(((158 - brightness) / 70) * 255)));
+        }
+      }
+      dst[i] = v;
+      dst[i + 1] = v;
+      dst[i + 2] = v;
+      dst[i + 3] = 255;
     }
-    dst[i] = v;
-    dst[i + 1] = v;
-    dst[i + 2] = v;
-    dst[i + 3] = 255;
   }
   octx.putImageData(outImg, 0, 0);
   return outCanvas;
@@ -426,69 +590,140 @@ function hasPpocrRuntime() {
   return (
     typeof globalThis.ort === "object" &&
     globalThis.ort !== null &&
-    typeof globalThis["esearch-ocr"] === "object" &&
-    globalThis["esearch-ocr"] !== null
+    (typeof globalThis.VietLensPpocrV5 === "object" && globalThis.VietLensPpocrV5 !== null)
   );
 }
 
-function canUsePpocr(sourceLang) {
-  return sourceLang !== "ja" && hasPpocrRuntime();
+function canUsePpocr(_sourceLang) {
+  return hasPpocrRuntime();
+}
+
+function imageDataOrCanvasToCanvas(input) {
+  if (input && typeof input.getContext === "function" && typeof input.width === "number") {
+    return input;
+  }
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, input.width || 1);
+  c.height = Math.max(1, input.height || 1);
+  c.getContext("2d", { willReadFrequently: true }).putImageData(input, 0, 0);
+  return c;
 }
 
 async function getPpocrEngine() {
   if (ppocrEnginePromise) return ppocrEnginePromise;
-  const ocrMod = globalThis["esearch-ocr"];
-  const ort = globalThis.ort;
-  if (!ocrMod || !ort) {
-    throw new Error("Không tìm thấy PaddleOCR ONNX runtime.");
+  const v5 = globalThis.VietLensPpocrV5;
+  if (!v5) {
+    throw new Error("Không tìm thấy PP-OCRv5 ONNX runtime.");
   }
 
   ppocrEnginePromise = (async () => {
-    const baseUrl = chrome.runtime.getURL("ocr/ppocr/");
-    if (ort.env && ort.env.wasm) {
-      ort.env.wasm.wasmPaths = baseUrl;
-      ort.env.wasm.numThreads = 1;
-      ort.env.wasm.proxy = false;
-    }
-
-    if (typeof ocrMod.setOCREnv === "function") {
-      ocrMod.setOCREnv({
-        canvas: (cw, ch) => {
-          const c = document.createElement("canvas");
-          c.width = cw;
-          c.height = ch;
-          return c;
-        },
-        imageData: (arr, cw, ch) => new ImageData(arr, cw, ch)
-      });
-    }
-
-    const [detBuf, recBuf, dictTxt] = await Promise.all([
-      fetch(`${baseUrl}ch_PP-OCRv4_det_infer.onnx`).then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status} loading PP-OCRv4 det`);
-        return r.arrayBuffer();
-      }),
-      fetch(`${baseUrl}ch_PP-OCRv4_rec_infer.onnx`).then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status} loading PP-OCRv4 rec`);
-        return r.arrayBuffer();
-      }),
-      fetch(`${baseUrl}ppocr_keys_v1.txt`).then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status} loading ppocr keys`);
-        return r.text();
-      })
-    ]);
-
-    return await ocrMod.init({
-      det: { input: new Uint8Array(detBuf) },
-      rec: { input: new Uint8Array(recBuf), decodeDic: dictTxt },
-      ort
-    });
+    await v5.ensureCoreSessions({});
+    return {
+      ocr: (imgInput, opts) => v5.runPpocrV5OnCanvas(imageDataOrCanvasToCanvas(imgInput), opts),
+      det: (imgInput, opts) => v5.runPpocrV5DetOnly(imageDataOrCanvasToCanvas(imgInput), opts),
+      recognizeDirectCrop: (cropCanvas, isVert, opts) =>
+        typeof v5.recognizeDirectCrop === "function"
+          ? v5.recognizeDirectCrop(imageDataOrCanvasToCanvas(cropCanvas), isVert, opts)
+          : null,
+      detectYoloBubbles: (canvas, w, h, opts) => v5.detectYoloBubbles(canvas, w, h, opts),
+      mergeYoloAndHeuristicBubbles: (yolo, heur) => v5.mergeYoloAndHeuristicBubbles(yolo, heur)
+    };
   })().catch((err) => {
     ppocrEnginePromise = null;
     throw err;
   });
 
   return ppocrEnginePromise;
+}
+
+async function runBatchedTesseractOnGroup(items) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const out = new Array(items.length).fill(null);
+  const langCode = items[0].langCode;
+  const psm = items[0].psm;
+  const isVertStrip = Boolean(items[0].useVert);
+  const chunkSize = 5;
+
+  for (let start = 0; start < items.length; start += chunkSize) {
+    const chunk = items.slice(start, start + chunkSize);
+    if (chunk.length === 1) {
+      const r = await runTesseractRecognize(langCode, psm, chunk[0].canvas);
+      out[start] = extractLinesFromTesseractResult(r, 32);
+      continue;
+    }
+
+    const margin = 44;
+    const gap = 80;
+    const slots = [];
+    let totalW = margin * 2;
+    let totalH = margin * 2;
+
+    if (isVertStrip) {
+      // Arrange vertical text regions side-by-side in ONE single horizontal row so PSM 5 never merges vertical blocks
+      let curX = margin;
+      let maxH = 0;
+      for (let k = 0; k < chunk.length; k++) {
+        const it = chunk[k];
+        slots.push({ cx: curX, cy: margin, cw: it.cw, ch: it.ch, localIdx: start + k, rawLines: [] });
+        curX += it.cw + gap;
+        if (it.ch > maxH) maxH = it.ch;
+      }
+      totalW = curX - gap + margin;
+      totalH = maxH + margin * 2;
+    } else {
+      // Arrange horizontal text regions stacked vertically in ONE column so PSM 6 reads each cleanly
+      let curY = margin;
+      let maxW = 0;
+      for (let k = 0; k < chunk.length; k++) {
+        const it = chunk[k];
+        slots.push({ cx: margin, cy: curY, cw: it.cw, ch: it.ch, localIdx: start + k, rawLines: [] });
+        curY += it.ch + gap;
+        if (it.cw > maxW) maxW = it.cw;
+      }
+      totalW = maxW + margin * 2;
+      totalH = curY - gap + margin;
+    }
+
+    const batchCanvas = document.createElement("canvas");
+    batchCanvas.width = Math.max(1, totalW);
+    batchCanvas.height = Math.max(1, totalH);
+    const bctx = batchCanvas.getContext("2d", { willReadFrequently: true });
+    bctx.fillStyle = "#ffffff";
+    bctx.fillRect(0, 0, batchCanvas.width, batchCanvas.height);
+    for (let k = 0; k < slots.length; k++) {
+      const s = slots[k];
+      bctx.drawImage(chunk[k].canvas, s.cx, s.cy);
+    }
+
+    const batchRes = await runTesseractRecognize(langCode, psm, batchCanvas);
+    const allLines = extractLinesFromTesseractResult(batchRes, 32);
+    for (let l = 0; l < allLines.length; l++) {
+      const ln = allLines[l];
+      const mx = (ln.bbox.x0 + ln.bbox.x1) / 2;
+      const my = (ln.bbox.y0 + ln.bbox.y1) / 2;
+      for (let sIdx = 0; sIdx < slots.length; sIdx++) {
+        const s = slots[sIdx];
+        if (mx >= s.cx - 18 && mx <= s.cx + s.cw + 18 && my >= s.cy - 18 && my <= s.cy + s.ch + 18) {
+          // Translate line bbox back to cell-local coordinates for missed-bubble mapping
+          s.rawLines.push({
+            text: ln.text,
+            conf: ln.conf,
+            bbox: {
+              x0: ln.bbox.x0 - s.cx,
+              y0: ln.bbox.y0 - s.cy,
+              x1: ln.bbox.x1 - s.cx,
+              y1: ln.bbox.y1 - s.cy
+            }
+          });
+          break;
+        }
+      }
+    }
+    for (let sIdx = 0; sIdx < slots.length; sIdx++) {
+      out[slots[sIdx].localIdx] = slots[sIdx].rawLines;
+    }
+  }
+  return out;
 }
 
 async function collectMissedBubbleLinesWithTesseract(
@@ -512,9 +747,9 @@ async function collectMissedBubbleLinesWithTesseract(
   const allowBrightHorizontal = Boolean(options && options.allowBrightHorizontal);
   const overrideVertical = Boolean(options && options.overrideVertical);
   const maxCrops = Number((options && options.maxCrops) || 12);
-  let extraCrops = 0;
 
-  for (let i = 0; i < bubbleList.length && extraCrops < maxCrops; i++) {
+  const candidates = [];
+  for (let i = 0; i < bubbleList.length && candidates.length < maxCrops; i++) {
     const bubble = bubbleList[i];
     if (!bubble || !Array.isArray(bubble.bbox) || bubble.bbox.length < 4) continue;
     const rawSx = Math.max(0, Math.floor((bubble.bbox[1] / 1000) * w));
@@ -525,22 +760,23 @@ async function collectMissedBubbleLinesWithTesseract(
     const rawSh = rawEy - rawSy;
     if (rawSw < 22 || rawSh < 20) continue;
 
+    const rawAreaRatio = (rawSw * rawSh) / Math.max(1, w * h);
     const isVertical = rawSh >= rawSw * 1.05 && sourceLang !== "en";
-    if (coveredBubbleIndices.has(i) && !(overrideVertical && isVertical)) continue;
+    if (rawAreaRatio < 0.0075 && !isVertical && !bubble.isDark) continue;
+    if (coveredBubbleIndices.has(i)) continue;
     const isSolidBrightBubble =
-      allowBrightHorizontal && !bubble.isDark && (bubble.fillRatio === undefined || bubble.fillRatio >= 0.48);
+      allowBrightHorizontal && !bubble.isDark && (bubble.fillRatio === undefined || bubble.fillRatio >= 0.24);
     if (!isVertical && !bubble.isDark && !isSolidBrightBubble) continue;
 
-    // Inset bright bubbles by 8% to strip black outline border stroke that hurts Tesseract PSM 6
-    const insetX = !bubble.isDark ? Math.min(12, Math.floor(rawSw * 0.08)) : 0;
-    const insetY = !bubble.isDark ? Math.min(12, Math.floor(rawSh * 0.08)) : 0;
+    const insetRatio = Math.min(rawSw, rawSh) < 55 ? 0.05 : 0.08;
+    const insetX = !bubble.isDark ? Math.min(12, Math.floor(rawSw * insetRatio)) : 0;
+    const insetY = !bubble.isDark ? Math.min(12, Math.floor(rawSh * insetRatio)) : 0;
     const sx = rawSx + insetX;
     const sy = rawSy + insetY;
     const sw = Math.max(12, rawSw - insetX * 2);
     const sh = Math.max(12, rawSh - insetY * 2);
 
-    extraCrops++;
-    const scale = sw < 240 ? Math.min(2.4, 240 / sw) : 1;
+    const scale = sw < 150 ? Math.min(2.0, 150 / sw) : 1;
     const pad = 16;
     const cw = Math.max(1, Math.round(sw * scale) + pad * 2);
     const ch = Math.max(1, Math.round(sh * scale) + pad * 2);
@@ -557,9 +793,14 @@ async function collectMissedBubbleLinesWithTesseract(
       const imgData = ctx.getImageData(pad, pad, cw - pad * 2, ch - pad * 2);
       const px = imgData.data;
       for (let k = 0; k < px.length; k += 4) {
-        px[k] = 255 - px[k];
-        px[k + 1] = 255 - px[k + 1];
-        px[k + 2] = 255 - px[k + 2];
+        const r = px[k], g = px[k + 1], b = px[k + 2];
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        const brightness = lum > maxC * 0.88 ? lum : maxC * 0.88;
+        const v = brightness >= 158 ? 0 : brightness <= 88 ? 255 : Math.round(((158 - brightness) / 70) * 255);
+        px[k] = v;
+        px[k + 1] = v;
+        px[k + 2] = v;
       }
       ctx.putImageData(imgData, pad, pad);
     } else {
@@ -577,29 +818,89 @@ async function collectMissedBubbleLinesWithTesseract(
 
     let langCode = "chi_sim";
     if (sourceLang === "ja") {
-      langCode = isVertical ? "jpn_vert" : "jpn";
+      langCode = isVertical && !bubble.isDark ? "jpn_vert" : "jpn";
     } else if (sourceLang === "en") {
       langCode = "eng";
-    } else if (isVertical) {
+    } else if (isVertical && !bubble.isDark) {
       langCode = "chi_sim_vert";
     }
-    const psm = isVertical ? "5" : "6";
+    const psm = langCode.endsWith("_vert") ? "5" : "6";
+    const minCropConf = bubble.isDark ? 38 : langCode.startsWith("jpn") ? 38 : MIN_BUBBLE_OCR_CONF;
+    candidates.push({
+      i,
+      bubble,
+      isVertical,
+      rawSw,
+      rawSh,
+      rawAreaRatio,
+      sx,
+      sy,
+      sw,
+      sh,
+      scale,
+      pad,
+      cw,
+      ch,
+      canvas,
+      langCode,
+      psm,
+      useVert: langCode.endsWith("_vert"),
+      minCropConf
+    });
+  }
+  if (candidates.length === 0) return;
 
-    const worker = await getTesseractWorker(langCode);
-    await worker.setParameters({ tessedit_pageseg_mode: psm });
-    const res = await worker.recognize(canvas, {}, { blocks: true });
-    const minCropConf = bubble.isDark
-      ? MIN_OCR_CONF
-      : langCode.startsWith("jpn")
-      ? 42
-      : MIN_BUBBLE_OCR_CONF;
-    const cropLines = extractLinesFromTesseractResult(res, minCropConf);
+  // Group missed bubbles by orientation/language and run ONE batched Tesseract strip per group
+  const groups = new Map();
+  for (let c = 0; c < candidates.length; c++) {
+    const key = `${candidates[c].langCode}|${candidates[c].psm}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(candidates[c]);
+  }
+  const candResults = new Map();
+  for (const [, items] of groups.entries()) {
+    const rawPerItem = await runBatchedTesseractOnGroup(items);
+    for (let k = 0; k < items.length; k++) {
+      const it = items[k];
+      const filtered = (rawPerItem[k] || []).filter((l) => l && l.conf >= it.minCropConf);
+      candResults.set(it, filtered);
+    }
+  }
+
+  for (let c = 0; c < candidates.length; c++) {
+    const it = candidates[c];
+    const { i, bubble, isVertical, rawSw, rawSh, rawAreaRatio, sx, sy, sw, sh, scale, pad, canvas, langCode, minCropConf } = it;
+    let cropLines = candResults.get(it) || [];
+    if (cropLines.length === 0 && candidates.length > 1) {
+      const rSingle = await runTesseractRecognize(langCode, it.psm, canvas);
+      cropLines = extractLinesFromTesseractResult(rSingle, Math.max(32, minCropConf - 4));
+    }
+    if (cropLines.length === 0 && langCode.endsWith("_vert")) {
+      const r6 = await runTesseractRecognize(langCode, "6", canvas);
+      cropLines = extractLinesFromTesseractResult(r6, Math.max(32, minCropConf - 6));
+    }
+    if (cropLines.length === 0 && sourceLang !== "en" && (bubble.isDark || !isVertical || rawSh < rawSw * 1.45)) {
+      const altLang =
+        langCode === "jpn_vert"
+          ? "jpn"
+          : langCode === "jpn"
+          ? "jpn_vert"
+          : langCode === "chi_sim_vert"
+          ? "chi_sim"
+          : "chi_sim_vert";
+      const altPsm = altLang.endsWith("_vert") ? "5" : "6";
+      const rAlt = await runTesseractRecognize(altLang, altPsm, canvas);
+      cropLines = extractLinesFromTesseractResult(rAlt, Math.max(34, minCropConf - 4));
+    }
 
     const newCropResults = [];
     for (let j = 0; j < cropLines.length; j++) {
       const cl = cropLines[j];
       const cjkCount = countCjkChars(cl.text);
-      if (bubble.isDark && cjkCount < 2 && cl.conf < 80) continue;
+      if (bubble.isDark && sourceLang !== "en" && cjkCount < 2 && cl.conf < 72) continue;
+      if (!bubble.isDark && rawAreaRatio < 0.014 && cjkCount <= 3 && /^[「『"'()]/.test(cl.text) && cl.conf < 72) {
+        continue;
+      }
       if (!isPlausibleOcrLine(cl.text, cl.conf, true, sourceLang, hasCjkContext)) {
         continue;
       }
@@ -619,12 +920,25 @@ async function collectMissedBubbleLinesWithTesseract(
         rawConf: cl.conf,
         score: Math.round(boostedConf) / 100,
         inBubble: true,
+        isDarkBubble: Boolean(bubble.isDark),
         bbox: [ny1, nx1, ny2, nx2]
       });
     }
 
+    if (
+      (newCropResults.length === 0 || (newCropResults.length === 1 && newCropResults[0].rawConf < 56 && newCropResults[0].text.length <= 3)) &&
+      options &&
+      Array.isArray(options.lowConfRegions)
+    ) {
+      options.lowConfRegions.push({
+        bbox: bubble.bbox.slice(),
+        isDark: Boolean(bubble.isDark),
+        confidence: 0,
+        ocrText: ""
+      });
+    }
+
     if (newCropResults.length > 0 && overrideVertical && isVertical && coveredBubbleIndices.has(i)) {
-      // Replace broken horizontal-pass fragments inside this vertical bubble with vertical-pass lines
       for (let e = collectedLines.length - 1; e >= 0; e--) {
         const eb = collectedLines[e].bbox;
         const ecy = (eb[0] + eb[2]) / 2;
@@ -833,24 +1147,30 @@ function hasDarkDividerBetween(imgData, dw, dh, boxA, boxB) {
 
 function clusterDetBoxesIntoRegions(detBoxes, bubbleList, w, h, imgData, dw, dh) {
   if (!Array.isArray(detBoxes) || detBoxes.length === 0) return [];
-  const tagged = detBoxes.map((d) => {
-    const bb = d.bbox;
+  const tagged = [];
+  for (let i = 0; i < detBoxes.length; i++) {
+    const d = detBoxes[i];
+    const bb = d && d.bbox;
+    if (!Array.isArray(bb) || bb.length < 4) continue;
+    const pxW = ((bb[3] - bb[1]) / 1000) * w;
+    const pxH = ((bb[2] - bb[0]) / 1000) * h;
+    // Skip tiny edge/border speckles (< 8px) before Tesseract clustering
+    if (pxW < 8 || pxH < 8) continue;
     const cy = (bb[0] + bb[2]) / 2;
     const cx = (bb[1] + bb[3]) / 2;
     let bIdx = findContainingBubbleIndex(bb[0], bb[1], bb[2], bb[3], bubbleList);
     if (bIdx >= 0 && bubbleList[bIdx] && bubbleList[bIdx].isDark) {
       bIdx = -1;
     }
-    const pxW = ((bb[3] - bb[1]) / 1000) * w;
-    const pxH = ((bb[2] - bb[0]) / 1000) * h;
-    return {
+    tagged.push({
       bbox: bb.slice(),
       bubbleIdx: bIdx,
       isVert: pxH > pxW * 1.15,
       cy,
       cx
-    };
-  });
+    });
+  }
+  if (tagged.length === 0) return [];
 
   const used = new Array(tagged.length).fill(false);
   const regions = [];
@@ -868,12 +1188,14 @@ function clusterDetBoxesIntoRegions(detBoxes, bubbleList, w, h, imgData, dw, dh)
       for (let j = 0; j < tagged.length; j++) {
         if (used[j]) continue;
         const cand = tagged[j];
-        if (seedBIdx >= 0 && cand.bubbleIdx >= 0 && cand.bubbleIdx !== seedBIdx) continue;
+        if (seedBIdx !== cand.bubbleIdx) continue;
 
         let match = false;
+        const maxGroupH = 880;
+        const maxGroupW = seedBIdx >= 0 ? 760 : 520;
         const nextH = Math.max(union[2], cand.bbox[2]) - Math.min(union[0], cand.bbox[0]);
         const nextW = Math.max(union[3], cand.bbox[3]) - Math.min(union[1], cand.bbox[1]);
-        if (nextH <= 880 && nextW <= 760) {
+        if (nextH <= maxGroupH && nextW <= maxGroupW) {
           for (let g = 0; g < group.length; g++) {
             const gb = group[g].bbox;
             const gh = Math.max(4, gb[2] - gb[0]);
@@ -955,7 +1277,7 @@ function clusterDetBoxesIntoRegions(detBoxes, bubbleList, w, h, imgData, dw, dh)
   return regions;
 }
 
-async function recognizeSingleDetRegionWithTesseract(bitmap, w, h, region, langPrefix) {
+function prepareTesseractRegionCrop(bitmap, w, h, region, langPrefix) {
   const padNormY = 2;
   const padNormX = 2;
   const ry1 = Math.max(0, region.bbox[0] - padNormY);
@@ -971,9 +1293,9 @@ async function recognizeSingleDetRegionWithTesseract(bitmap, w, h, region, langP
   const sh = Math.max(12, ey - sy);
 
   const minSide = Math.min(sw, sh);
-  const targetMin = (region.colCount || 1) >= 2 ? 360 : 240;
-  const scale = minSide < targetMin ? Math.min(2.6, targetMin / Math.max(12, minSide)) : 1;
-  const pad = Math.min(sw, sh) < 55 ? 24 : 18;
+  const targetMin = (region.colCount || 1) >= 2 ? 220 : 150;
+  const scale = minSide < targetMin ? Math.min(2.0, targetMin / Math.max(12, minSide)) : 1;
+  const pad = Math.min(sw, sh) < 55 ? 20 : 14;
   const cw = Math.max(1, Math.round(sw * scale) + pad * 2);
   const ch = Math.max(1, Math.round(sh * scale) + pad * 2);
 
@@ -985,7 +1307,6 @@ async function recognizeSingleDetRegionWithTesseract(bitmap, w, h, region, langP
   ctx.fillRect(0, 0, cw, ch);
   ctx.drawImage(bitmap, sx, sy, sw, sh, pad, pad, cw - pad * 2, ch - pad * 2);
 
-  // Gentle contrast stretch preserving thin anti-aliased Kana strokes
   const imgData = ctx.getImageData(pad, pad, cw - pad * 2, ch - pad * 2);
   const px = imgData.data;
   let darkCount = 0;
@@ -995,19 +1316,20 @@ async function recognizeSingleDetRegionWithTesseract(bitmap, w, h, region, langP
     if (lum < 128) darkCount++;
     totalSample++;
   }
-  const isDarkBg = totalSample > 0 && darkCount / totalSample > 0.55;
+  const isDarkBg = Boolean(region && region.isDark) || (totalSample > 0 && darkCount / totalSample > 0.52);
   for (let k = 0; k < px.length; k += 4) {
     const r = px[k], g = px[k + 1], b = px[k + 2];
     const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
     const minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
     const sat = maxC - minC;
-    let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
     let v;
-    if (!isDarkBg && sat > 52 && lum > 95 && r > g + 20 && r > b + 15) {
-      // Strip red hearts, pink blush hatching, and reddish decorations without erasing dark/gray JPG text strokes
+    if (isDarkBg) {
+      const brightness = lum > maxC * 0.88 ? lum : maxC * 0.88;
+      v = brightness >= 154 ? 0 : brightness <= 84 ? 255 : Math.round(((154 - brightness) / 70) * 255);
+    } else if (sat > 52 && lum > 95 && r > g + 20 && r > b + 15) {
       v = 255;
     } else {
-      if (isDarkBg) lum = 255 - lum;
       v = lum >= 220 ? 255 : lum <= 105 ? 0 : Math.round(((lum - 105) / 115) * 255);
     }
     px[k] = v;
@@ -1016,34 +1338,25 @@ async function recognizeSingleDetRegionWithTesseract(bitmap, w, h, region, langP
   }
   ctx.putImageData(imgData, pad, pad);
 
-  const useVert = region.isVert || sh >= sw * 0.95;
-  const langCode = langPrefix === "ja" ? (useVert ? "jpn_vert" : "jpn") : (useVert ? "chi_sim_vert" : "chi_sim");
+  const isEn = langPrefix === "en";
+  const useVert = !isEn && (isDarkBg ? (region.isVert && sh >= sw * 1.15) : (region.isVert || sh >= sw * 0.95));
+  const langCode = isEn
+    ? "eng"
+    : langPrefix === "ja"
+    ? (useVert ? "jpn_vert" : "jpn")
+    : (useVert ? "chi_sim_vert" : "chi_sim");
   const psm = useVert ? "5" : "6";
+  return { canvas, cw, ch, sw, sh, isDarkBg, isEn, useVert, langCode, psm, region };
+}
 
-  const worker = await getTesseractWorker(langCode);
-  await worker.setParameters({ tessedit_pageseg_mode: psm });
-  const res = await worker.recognize(canvas, {}, { blocks: true });
-  let rawLines = extractLinesFromTesseractResult(res, 42);
-  if (rawLines.length === 0) {
-    rawLines = extractLinesFromTesseractResult(res, 32);
-  }
-  // Single narrow 1-column Japanese strips often return empty under PSM 5; retry PSM 6 (uniform block)
-  if (rawLines.length === 0 && useVert) {
-    await worker.setParameters({ tessedit_pageseg_mode: "6" });
-    const psm6Res = await worker.recognize(canvas, {}, { blocks: true });
-    rawLines = extractLinesFromTesseractResult(psm6Res, 32);
-  }
-  if (rawLines.length === 0 && useVert && (region.colCount || 1) === 1 && sw >= sh * 0.65) {
-    const horizLang = langPrefix === "ja" ? "jpn" : "chi_sim";
-    const horizWorker = await getTesseractWorker(horizLang);
-    await horizWorker.setParameters({ tessedit_pageseg_mode: "6" });
-    const hRes = await horizWorker.recognize(canvas, {}, { blocks: true });
-    rawLines = extractLinesFromTesseractResult(hRes, 35);
-  }
-  if (rawLines.length === 0) return null;
+function finalizeTesseractRegionLines(rawLines, prep, minAcceptConf) {
+  if (!Array.isArray(rawLines) || rawLines.length === 0) return null;
+  const { isEn, useVert, isDarkBg, region } = prep;
+  const floorConf = Number.isFinite(minAcceptConf) ? minAcceptConf : 32;
+  const kept = rawLines.filter((l) => l && l.conf >= floorConf);
+  if (kept.length === 0) return null;
 
-  // Order columns right-to-left for vertical Japanese/Chinese, top-to-bottom for horizontal
-  const ordered = rawLines.slice().sort((a, b) => {
+  const ordered = kept.slice().sort((a, b) => {
     if (useVert) {
       const ax = (a.bbox.x0 + a.bbox.x1) / 2;
       const bx = (b.bbox.x0 + b.bbox.x1) / 2;
@@ -1053,9 +1366,14 @@ async function recognizeSingleDetRegionWithTesseract(bitmap, w, h, region, langP
     return a.bbox.y0 - b.bbox.y0 || a.bbox.x0 - b.bbox.x0;
   });
 
-  const joined = ordered.map((l) => l.text.trim()).filter(Boolean).join("");
+  const joined = ordered.map((l) => l.text.trim()).filter(Boolean).join(isEn ? " " : "");
   const cleaned = cleanOcrLineText(joined);
-  if (!cleaned || !CJK_OR_KANA_RE.test(cleaned)) return null;
+  if (!cleaned) return null;
+  if (isEn) {
+    if (!/[A-Za-z]{2,}/.test(cleaned)) return null;
+  } else if (!CJK_OR_KANA_RE.test(cleaned)) {
+    return null;
+  }
 
   const avgConf = Math.round(
     ordered.reduce((acc, l) => acc + l.conf, 0) / Math.max(1, ordered.length)
@@ -1065,21 +1383,28 @@ async function recognizeSingleDetRegionWithTesseract(bitmap, w, h, region, langP
   const compactLen = cleaned.replace(/\s+/g, "").length;
   const noiseCount = (cleaned.match(/[?？ヽゝ々・_|~^\\/]/g) || []).length;
   const noiseRatio = noiseCount / Math.max(1, compactLen);
+  const kanaMatches = cleaned.match(/[\u3040-\u30FF]/g);
+  const kanaCount = kanaMatches ? kanaMatches.length : 0;
 
-  // If >= 4 valid CJK/Kana chars and < 25% noise, accept down to rawConf >= 45 regardless of inBubble.
-  // Only apply >= 72 threshold to short (<= 3 char) outside-bubble snippets.
-  if (cjkCount >= 4 && noiseRatio < 0.25) {
-    if (avgConf < 45) return null;
+  if (isEn) {
+    if (avgConf < (regionInBubble ? 42 : 52)) return null;
+  } else if (isDarkBg && !regionInBubble) {
+    // Unenclosed dark highlights (e.g. black hair/collar glare) require higher confidence,
+    // while clean zero-noise Kanji labels (e.g. 超強力) pass at >= 50
+    const pureCleanKanji = /^[\u4E00-\u9FFF]{3,}$/.test(cleaned);
+    const minDarkUnenclosedConf = pureCleanKanji ? 48 : 64;
+    if (avgConf < minDarkUnenclosedConf || cjkCount < 3 || noiseRatio >= 0.2) return null;
+  } else if (cjkCount >= 4 && noiseRatio < 0.25) {
+    if (avgConf < 42) return null;
   } else if (!regionInBubble) {
     if (compactLen <= 1) return null;
-    if (compactLen <= 3 && avgConf < MIN_OUTSIDE_BUBBLE_OCR_CONF) return null;
+    const hasExpressiveKana = kanaCount >= 2 && /[!！ッっー〜♡♥]/.test(cleaned);
+    const shortMinConf = hasExpressiveKana || isDarkBg ? 46 : MIN_OUTSIDE_BUBBLE_OCR_CONF;
+    if (compactLen <= 3 && avgConf < shortMinConf) return null;
     if (noiseRatio >= 0.35 && cjkCount < 4) return null;
   }
 
-  // Reject 1-char artwork noise unless confident; allow 2+ Kana chars inside DBNet bubble regions
-  const kanaMatches = cleaned.match(/[\u3040-\u30FF]/g);
-  const kanaCount = kanaMatches ? kanaMatches.length : 0;
-  if (cjkCount <= 1 && cleaned.length <= 2 && kanaCount < 2 && avgConf < 78) return null;
+  if (!isEn && cjkCount <= 1 && cleaned.length <= 2 && kanaCount < 2 && avgConf < 78) return null;
 
   return {
     text: cleaned,
@@ -1087,6 +1412,7 @@ async function recognizeSingleDetRegionWithTesseract(bitmap, w, h, region, langP
     rawConf: avgConf,
     score: (regionInBubble ? Math.max(avgConf, 65) : avgConf) / 100,
     inBubble: regionInBubble,
+    isDarkBubble: isDarkBg,
     lockedRegion: true,
     bbox: [
       Math.round(region.bbox[0] * 10) / 10,
@@ -1097,6 +1423,32 @@ async function recognizeSingleDetRegionWithTesseract(bitmap, w, h, region, langP
   };
 }
 
+async function recognizeSingleDetRegionWithTesseract(bitmap, w, h, region, langPrefix, precomputedPrep) {
+  const prep = precomputedPrep || prepareTesseractRegionCrop(bitmap, w, h, region, langPrefix);
+  const { canvas, sw, sh, isEn, useVert, isDarkBg, langCode, psm } = prep;
+
+  const res = await runTesseractRecognize(langCode, psm, canvas);
+  let rawLines = extractLinesFromTesseractResult(res, 42);
+  if (rawLines.length === 0) {
+    rawLines = extractLinesFromTesseractResult(res, 32);
+  }
+  if (rawLines.length === 0 && useVert && (region.colCount || 1) === 1 && sh <= sw * 2.4) {
+    const psm6Res = await runTesseractRecognize(langCode, "6", canvas);
+    rawLines = extractLinesFromTesseractResult(psm6Res, 32);
+  }
+  if (rawLines.length === 0 && useVert && !isEn && sh <= sw * 1.45) {
+    const horizLang = langPrefix === "ja" ? "jpn" : "chi_sim";
+    const hRes = await runTesseractRecognize(horizLang, "6", canvas);
+    rawLines = extractLinesFromTesseractResult(hRes, 35);
+  }
+  if (rawLines.length === 0 && !useVert && !isEn && isDarkBg && sh >= sw * 0.95) {
+    const vertLang = langPrefix === "ja" ? "jpn_vert" : "chi_sim_vert";
+    const vRes = await runTesseractRecognize(vertLang, "5", canvas);
+    rawLines = extractLinesFromTesseractResult(vRes, 34);
+  }
+  return finalizeTesseractRegionLines(rawLines, prep, 32);
+}
+
 async function recognizeDetRegionsDetailed(bitmap, w, h, regions, langPrefix) {
   if (
     typeof globalThis.Tesseract !== "object" ||
@@ -1105,19 +1457,65 @@ async function recognizeDetRegionsDetailed(bitmap, w, h, regions, langPrefix) {
   ) {
     return { lines: [], lowConfRegions: [] };
   }
+  const limit = Math.min(22, regions.length);
+  const preps = [];
+  const results = new Array(limit).fill(null);
+  const groups = new Map();
+
+  for (let i = 0; i < limit; i++) {
+    const prep = prepareTesseractRegionCrop(bitmap, w, h, regions[i], langPrefix);
+    prep.index = i;
+    preps.push(prep);
+    const key = `${prep.langCode}|${prep.psm}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(prep);
+  }
+
+  let singleRetriesUsed = 0;
+  for (const [, items] of groups.entries()) {
+    if (items.length === 1) {
+      results[items[0].index] = await recognizeSingleDetRegionWithTesseract(
+        bitmap,
+        w,
+        h,
+        items[0].region,
+        langPrefix,
+        items[0]
+      );
+      continue;
+    }
+
+    const rawPerItem = await runBatchedTesseractOnGroup(items);
+    for (let sIdx = 0; sIdx < items.length; sIdx++) {
+      const it = items[sIdx];
+      const slotLines = rawPerItem[sIdx] || [];
+      let out = finalizeTesseractRegionLines(slotLines, it, 40);
+      if (!out && slotLines.length > 0) {
+        out = finalizeTesseractRegionLines(slotLines, it, 32);
+      }
+      const weakBubbleRead =
+        out && it.region.bubbleIdx >= 0 && out.rawConf < 54 && it.sh > 80 && countCjkChars(out.text) <= 3;
+      if ((!out || weakBubbleRead) && singleRetriesUsed < 12 && (it.region.bubbleIdx >= 0 || it.isDarkBg)) {
+        singleRetriesUsed++;
+        const retried = await recognizeSingleDetRegionWithTesseract(bitmap, w, h, it.region, langPrefix, it);
+        if (retried) out = retried;
+      }
+      results[it.index] = out;
+    }
+  }
+
   const lines = [];
   const lowConfRegions = [];
-  const limit = Math.min(28, regions.length);
   for (let i = 0; i < limit; i++) {
     const reg = regions[i];
-    const res = await recognizeSingleDetRegionWithTesseract(bitmap, w, h, reg, langPrefix);
+    const res = results[i];
     if (res) {
       lines.push(res);
       const trueConf = Number.isFinite(res.rawConf) ? res.rawConf : res.conf;
-      if (trueConf < 50 && reg && Array.isArray(reg.bbox)) {
+      if (trueConf < 60 && reg && Array.isArray(reg.bbox)) {
         lowConfRegions.push({
           bbox: reg.bbox.slice(),
-          isDark: false,
+          isDark: Boolean(reg.isDark || res.isDarkBubble),
           confidence: Math.max(0, Math.min(1, trueConf / 100)),
           ocrText: res.text || ""
         });
@@ -1125,7 +1523,7 @@ async function recognizeDetRegionsDetailed(bitmap, w, h, regions, langPrefix) {
     } else if (reg && Array.isArray(reg.bbox)) {
       lowConfRegions.push({
         bbox: reg.bbox.slice(),
-        isDark: false,
+        isDark: Boolean(reg.isDark),
         confidence: 0,
         ocrText: ""
       });
@@ -1173,10 +1571,201 @@ async function detectJapaneseMangaInRegions(bitmap, w, h, regions, bubbleList) {
   return kanaTotal >= 3;
 }
 
+async function runDarkCardInvertedPass(
+  engine,
+  bitmap,
+  w,
+  h,
+  imgData,
+  dw,
+  dh,
+  bubbleList,
+  invLang,
+  collectedLines,
+  lowConfRegions,
+  imageSceneMode
+) {
+  const isEcommerce = imageSceneMode === "ecommerce";
+  const darkCards = Array.isArray(bubbleList) ? bubbleList.filter((b) => b && b.isDark) : [];
+  const gridInfo = analyzeLocalDarkCardBlocks(imgData, dw, dh);
+  const minStrokeBlocks = isEcommerce ? 6 : 4;
+  const minDarkRatio = isEcommerce ? 0.12 : 0.025;
+  const hasLocalDarkText =
+    darkCards.length > 0 || (gridInfo.darkBlockRatio >= minDarkRatio && gridInfo.darkCardStrokeBlocks >= minStrokeBlocks);
+  if (!hasLocalDarkText) return;
+
+  try {
+    const invCanvas = buildHighLumInvertedCanvas(imgData, dw, dh, darkCards, gridInfo);
+    const invCtx = invCanvas.getContext("2d", { willReadFrequently: true });
+    const invImgData = invCtx.getImageData(0, 0, dw, dh);
+    let invBoxes = [];
+    // First run high-res 2x inverted OCR directly on enclosed dark inset cards (e.g. a3's chalk card)
+    if (!isEcommerce && darkCards.length > 0 && invLang !== "en" && typeof engine.ocr === "function") {
+      const targetCards = darkCards
+        .filter((dc) => {
+          const a = ((dc.bbox[2] - dc.bbox[0]) * (dc.bbox[3] - dc.bbox[1])) / 1000000;
+          return a >= 0.015;
+        })
+        .slice(0, 2);
+      for (let c = 0; c < targetCards.length; c++) {
+        const dc = targetCards[c];
+        const sx = Math.max(0, Math.floor((dc.bbox[1] / 1000) * w));
+        const sy = Math.max(0, Math.floor((dc.bbox[0] / 1000) * h));
+        const ex = Math.min(w, Math.ceil((dc.bbox[3] / 1000) * w));
+        const ey = Math.min(h, Math.ceil((dc.bbox[2] / 1000) * h));
+        const sw = ex - sx;
+        const sh = ey - sy;
+        if (sw < 40 || sh < 40) continue;
+        const scale = Math.min(2.2, Math.max(1.5, 420 / Math.min(sw, sh)));
+        const cw = Math.max(32, Math.round(sw * scale));
+        const ch = Math.max(32, Math.round(sh * scale));
+        const cardCanvas = document.createElement("canvas");
+        cardCanvas.width = cw;
+        cardCanvas.height = ch;
+        const cctx = cardCanvas.getContext("2d", { willReadFrequently: true });
+        cctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, cw, ch);
+        const cardData = cctx.getImageData(0, 0, cw, ch);
+        const px = cardData.data;
+        for (let k = 0; k < px.length; k += 4) {
+          const r = px[k], g = px[k + 1], b = px[k + 2];
+          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+          const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+          const brightness = lum > maxC * 0.88 ? lum : maxC * 0.88;
+          const v = brightness >= 152 ? 0 : brightness <= 82 ? 255 : Math.round(((152 - brightness) / 70) * 255);
+          px[k] = v;
+          px[k + 1] = v;
+          px[k + 2] = v;
+          px[k + 3] = 255;
+        }
+        cctx.putImageData(cardData, 0, 0);
+        const cardOcr = await engine.ocr(cardCanvas).catch(() => null);
+        const cardSrc = (cardOcr && Array.isArray(cardOcr.src) && cardOcr.src) || [];
+        const localDet = extractNormalizedDetBoxes(cardSrc, cw, ch);
+        for (let li = 0; li < localDet.length; li++) {
+          const ld = localDet[li];
+          const fb = [
+            dc.bbox[0] + ((ld.bbox[0] / 1000) * (dc.bbox[2] - dc.bbox[0])),
+            dc.bbox[1] + ((ld.bbox[1] / 1000) * (dc.bbox[3] - dc.bbox[1])),
+            dc.bbox[0] + ((ld.bbox[2] / 1000) * (dc.bbox[2] - dc.bbox[0])),
+            dc.bbox[1] + ((ld.bbox[3] / 1000) * (dc.bbox[3] - dc.bbox[1]))
+          ];
+          invBoxes.push(Object.assign({}, ld, { bbox: fb }));
+        }
+      }
+    }
+    if (invLang !== "en" && typeof engine.ocr === "function" && invBoxes.length === 0) {
+      const invOcr = await engine.ocr(invCanvas);
+      const invSrcList = (invOcr && Array.isArray(invOcr.src) && invOcr.src) || [];
+      invBoxes = extractNormalizedDetBoxes(invSrcList, dw, dh);
+    }
+    if (invBoxes.length > 0 && invLang !== "en") {
+      // Capture neural hits on inverted dark-card Kanji (e.g. 素手厳禁, 超強力, 媚薬粘液)
+      for (let i = 0; i < invBoxes.length; i++) {
+        const d = invBoxes[i];
+        const rawTxt = cleanOcrLineText(d.text || "");
+        const mean = d.mean;
+        if (!rawTxt || !Number.isFinite(mean) || mean < 0.45) continue;
+        const conf = Math.round(mean * 100);
+        if (!isPlausibleOcrLine(rawTxt, conf, false, invLang, true)) continue;
+        const overlaps = collectedLines.some((ex) => {
+          const ov = computeBboxOverlap(d.bbox, ex.bbox);
+          return ov.iou >= 0.25 || ov.containment >= 0.45;
+        });
+        if (!overlaps) {
+          collectedLines.push({
+            text: rawTxt,
+            conf,
+            score: Math.round(mean * 1000) / 1000,
+            inBubble: false,
+            isDarkBubble: true,
+            bbox: d.bbox.slice()
+          });
+        }
+      }
+    } else if (invLang === "en" || typeof engine.ocr !== "function") {
+      const invDet = await engine.det(invCanvas);
+      invBoxes = extractNormalizedDetBoxes(invDet, dw, dh);
+    }
+
+    if (invBoxes.length > 0) {
+      // Skip regions already well-covered by collectedLines so we don't duplicate expensive Tesseract passes
+      const rawInvRegions = clusterDetBoxesIntoRegions(invBoxes, darkCards, w, h, invImgData, dw, dh).map((r) =>
+        Object.assign({}, r, { isDark: true })
+      );
+      const invRegions = rawInvRegions.filter((reg) =>
+        !collectedLines.some((ex) => {
+          const ov = computeBboxOverlap(reg.bbox, ex.bbox);
+          return ov.containment >= 0.7 || ov.iou >= 0.35;
+        })
+      );
+      invRegions.sort((a, b) => {
+        const aInDark = findContainingBubbleIndex(a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3], darkCards) >= 0 ? 1 : 0;
+        const bInDark = findContainingBubbleIndex(b.bbox[0], b.bbox[1], b.bbox[2], b.bbox[3], darkCards) >= 0 ? 1 : 0;
+        return bInDark - aInDark;
+      });
+      const maxInv = isEcommerce ? 4 : collectedLines.length >= 2 ? 6 : 10;
+      if (invRegions.length > 0) {
+        const invRes = await recognizeDetRegionsDetailed(bitmap, w, h, invRegions.slice(0, maxInv), invLang);
+        for (let il = 0; il < invRes.lines.length; il++) {
+          const line = invRes.lines[il];
+          const overlaps = collectedLines.some((ex) => {
+            const ov = computeBboxOverlap(line.bbox, ex.bbox);
+            return ov.iou >= 0.25 || ov.containment >= 0.45;
+          });
+          if (!overlaps) {
+            collectedLines.push(Object.assign({}, line, { isDarkBubble: true }));
+          }
+        }
+        if (Array.isArray(invRes.lowConfRegions)) {
+          for (let lr = 0; lr < invRes.lowConfRegions.length; lr++) {
+            lowConfRegions.push(Object.assign({}, invRes.lowConfRegions[lr], { isDark: true }));
+          }
+        }
+      }
+    }
+
+    // Ensure any detected dark card still missing OCR gets a direct Tesseract crop attempt + lowConfRegion fallback
+    if (darkCards.length > 0) {
+      const darkLineCounts = new Map();
+      for (let k = 0; k < collectedLines.length; k++) {
+        const lb = collectedLines[k].bbox;
+        const dIdx = findContainingBubbleIndex(lb[0], lb[1], lb[2], lb[3], darkCards);
+        if (dIdx >= 0) {
+          darkLineCounts.set(dIdx, (darkLineCounts.get(dIdx) || 0) + 1);
+        }
+      }
+      const coveredDark = new Set();
+      for (let di = 0; di < darkCards.length; di++) {
+        const dc = darkCards[di];
+        const dcArea = ((dc.bbox[2] - dc.bbox[0]) * (dc.bbox[3] - dc.bbox[1])) / 1000000;
+        const needed = dcArea >= 0.025 ? 2 : 1;
+        if ((darkLineCounts.get(di) || 0) >= needed) {
+          coveredDark.add(di);
+        }
+      }
+      if (darkCards.length > coveredDark.size) {
+        await collectMissedBubbleLinesWithTesseract(
+          bitmap,
+          w,
+          h,
+          darkCards,
+          coveredDark,
+          invLang,
+          collectedLines.length > 0,
+          collectedLines,
+          { allowBrightHorizontal: true, maxCrops: isEcommerce ? 3 : 6, lowConfRegions }
+        );
+      }
+    }
+  } catch {
+    // Ignore inverted pass error
+  }
+}
+
 async function detectImageTextWithPpocr(bitmap, w, h, sourceLang, bubbleList, imageSceneMode) {
   const engine = await getPpocrEngine();
   const maxDim = Math.max(w, h);
-  const scale = maxDim > 1440 ? 1440 / maxDim : 1;
+  const scale = maxDim > 1600 ? 1600 / maxDim : 1;
   const dw = Math.max(32, Math.round(w * scale));
   const dh = Math.max(32, Math.round(h * scale));
 
@@ -1184,46 +1773,77 @@ async function detectImageTextWithPpocr(bitmap, w, h, sourceLang, bubbleList, im
   canvas.width = dw;
   canvas.height = dh;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
   ctx.drawImage(bitmap, 0, 0, dw, dh);
   const imgData = ctx.getImageData(0, 0, dw, dh);
 
-  // Explicit Japanese mode: use DBNet det() ONLY + jpn_vert/jpn per clustered bubble,
-  // then probe any uncovered speech bubbles (e.g. handwritten screams skipped by DBNet)
-  if (sourceLang === "ja") {
-    const detItems = await engine.det(imgData);
-    const detBoxes = extractNormalizedDetBoxes(detItems, dw, dh);
-    const regions = clusterDetBoxesIntoRegions(detBoxes, bubbleList, w, h, imgData, dw, dh);
-    const jaDet = await recognizeDetRegionsDetailed(bitmap, w, h, regions, "ja");
-    const jaCoveredBubbles = new Set();
-    for (let k = 0; k < jaDet.lines.length; k++) {
-      const lb = jaDet.lines[k].bbox;
-      const bIdx = findContainingBubbleIndex(lb[0], lb[1], lb[2], lb[3], bubbleList);
-      if (bIdx >= 0) jaCoveredBubbles.add(bIdx);
+  const isComicScene = imageSceneMode === "comic";
+  let activeBubbles = Array.isArray(bubbleList) ? bubbleList.slice() : [];
+  if (isComicScene && typeof engine.detectYoloBubbles === "function") {
+    try {
+      const yoloBubbles = await engine.detectYoloBubbles(canvas, dw, dh, { scoreThreshold: 0.30, iouThreshold: 0.45 });
+      if (Array.isArray(yoloBubbles) && yoloBubbles.length > 0) {
+        activeBubbles = engine.mergeYoloAndHeuristicBubbles(yoloBubbles, activeBubbles);
+      }
+    } catch (yoloErr) {
+      console.warn("[VietLens Offscreen] YOLO11n bubble fallback to heuristic:", yoloErr);
     }
-    if (bubbleList.length > jaCoveredBubbles.size) {
+  }
+
+  // Explicit English mode: use DBNet det() + Tesseract eng so spaces between English words are preserved cleanly
+  if (sourceLang === "en") {
+    const detItems = await engine.det(canvas);
+    const detBoxes = extractNormalizedDetBoxes(detItems, dw, dh);
+    const regions = clusterDetBoxesIntoRegions(detBoxes, activeBubbles, w, h, imgData, dw, dh).map((r) =>
+      Object.assign({}, r, { isVert: false })
+    );
+    const enDet = await recognizeDetRegionsDetailed(bitmap, w, h, regions, "en");
+    const enCoveredBubbles = new Set();
+    for (let k = 0; k < enDet.lines.length; k++) {
+      const lb = enDet.lines[k].bbox;
+      const bIdx = findContainingBubbleIndex(lb[0], lb[1], lb[2], lb[3], activeBubbles);
+      if (bIdx >= 0) enCoveredBubbles.add(bIdx);
+    }
+    if (activeBubbles.length > enCoveredBubbles.size) {
       await collectMissedBubbleLinesWithTesseract(
         bitmap,
         w,
         h,
-        bubbleList,
-        jaCoveredBubbles,
-        "ja",
-        jaDet.lines.length > 0,
-        jaDet.lines,
-        { allowBrightHorizontal: true, maxCrops: 8, overrideVertical: true }
+        activeBubbles,
+        enCoveredBubbles,
+        "en",
+        false,
+        enDet.lines,
+        { allowBrightHorizontal: true, maxCrops: 8, lowConfRegions: enDet.lowConfRegions }
       );
     }
+    await runDarkCardInvertedPass(
+      engine,
+      bitmap,
+      w,
+      h,
+      imgData,
+      dw,
+      dh,
+      activeBubbles,
+      "en",
+      enDet.lines,
+      enDet.lowConfRegions
+    );
     return {
       ok: true,
-      engine: "ppocr-det+jpn-vert",
+      engine: "ppocrv5-det+eng",
       width: w,
       height: h,
-      lines: jaDet.lines,
-      lowConfRegions: jaDet.lowConfRegions
+      lines: enDet.lines,
+      lowConfRegions: enDet.lowConfRegions,
+      bubbles: activeBubbles
     };
   }
 
-  const ocrRes = await engine.ocr(imgData);
+  // Unified PP-OCRv5 path for Chinese (Simplified/Traditional), Japanese (vertical/horizontal/handwriting), & Auto
+  const ocrRes = await engine.ocr(canvas);
   const srcList = (ocrRes && Array.isArray(ocrRes.src) && ocrRes.src) || [];
   const allDetBoxes = extractNormalizedDetBoxes(srcList, dw, dh);
 
@@ -1231,30 +1851,27 @@ async function detectImageTextWithPpocr(bitmap, w, h, sourceLang, bubbleList, im
   const mapped = [];
   const lowConfRegions = [];
   let cjkLineCount = 0;
-  let vertDetCount = 0;
-  let lowConfDetCount = 0;
-  let repetitiveTrashCount = 0;
 
   for (let i = 0; i < allDetBoxes.length; i++) {
     const d = allDetBoxes[i];
     const [ny1, nx1, ny2, nx2] = d.bbox;
-    if ((ny2 - ny1) * h > (nx2 - nx1) * w * 1.15) vertDetCount++;
-
     const mean = d.mean;
     const rawDetText = cleanOcrLineText(d.text || "");
-    const bIdx = findContainingBubbleIndex(ny1, nx1, ny2, nx2, bubbleList);
-    if (
-      (Number.isFinite(mean) && mean < 0.8) ||
-      (rawDetText && /^[啊阿唔呜哈呃哼呵呀哦喔一口日丨]+$/.test(rawDetText))
-    ) {
-      repetitiveTrashCount++;
-    }
-    if (!Number.isFinite(mean) || mean < MIN_OCR_SCORE) {
-      lowConfDetCount++;
-      if (Number.isFinite(mean) && mean < 0.6) {
+    const cjkLen = countCjkChars(rawDetText);
+    const bIdx = findContainingBubbleIndex(ny1, nx1, ny2, nx2, activeBubbles);
+    const hasKana = KANA_CHAR_RE.test(rawDetText);
+    const isOrphanPunct = bIdx >= 0 && ORPHAN_PUNCT_LINE_RE.test(rawDetText.trim());
+    const minScore = isOrphanPunct
+      ? 0.30
+      : bIdx >= 0
+      ? (cjkLen >= 2 ? 0.24 : 0.42)
+      : (hasKana && cjkLen >= 2 ? 0.38 : cjkLen >= 3 ? 0.48 : 0.65);
+
+    if (!Number.isFinite(mean) || mean < minScore) {
+      if (Number.isFinite(mean) && mean < 0.6 && bIdx >= 0) {
         lowConfRegions.push({
-          bbox: bIdx >= 0 ? bubbleList[bIdx].bbox.slice() : d.bbox.slice(),
-          isDark: bIdx >= 0 ? Boolean(bubbleList[bIdx].isDark) : false,
+          bbox: activeBubbles[bIdx].bbox.slice(),
+          isDark: Boolean(activeBubbles[bIdx].isDark),
           confidence: Math.max(0, Math.min(1, mean)),
           ocrText: rawDetText
         });
@@ -1265,7 +1882,7 @@ async function detectImageTextWithPpocr(bitmap, w, h, sourceLang, bubbleList, im
     if (!text) continue;
 
     const conf = Math.round(mean * 100);
-    if (countCjkChars(text) > 0 && conf >= MIN_OCR_CONF) cjkLineCount++;
+    if (countCjkChars(text) > 0 && conf >= MIN_BUBBLE_OCR_CONF) cjkLineCount++;
 
     mapped.push({
       text,
@@ -1292,122 +1909,140 @@ async function detectImageTextWithPpocr(bitmap, w, h, sourceLang, bubbleList, im
     });
   }
 
-  // Auto-detect Japanese manga: PP-OCRv4's Chinese rec drops/scores low or hallucinates 啊/阿 on Japanese Kana;
-  // in comic mode, probe jpn_vert even if sourceLang was left on "zh" when repetitive trash / low-mean is detected.
-  const canProbeJa =
-    !sourceLang ||
-    sourceLang === "auto" ||
-    (imageSceneMode === "comic" &&
-      (repetitiveTrashCount >= 2 ||
-        lowConfDetCount >= 2 ||
-        (allDetBoxes.length > 0 && repetitiveTrashCount / allDetBoxes.length >= 0.4)));
-  if (canProbeJa) {
-    const shouldProbeJa =
-      vertDetCount >= 1 ||
-      lowConfDetCount >= 2 ||
-      repetitiveTrashCount >= 2 ||
-      (bubbleList.length >= 1 && collectedLines.length < bubbleList.length);
-    if (shouldProbeJa && (allDetBoxes.length > 0 || bubbleList.length >= 1)) {
-      const regions = clusterDetBoxesIntoRegions(allDetBoxes, bubbleList, w, h, imgData, dw, dh);
-      const isJaManga = await detectJapaneseMangaInRegions(bitmap, w, h, regions, bubbleList).catch(() => false);
-      if (isJaManga) {
-        const jaDet = await recognizeDetRegionsDetailed(bitmap, w, h, regions, "ja");
-        const jaCovered = new Set();
-        for (let k = 0; k < jaDet.lines.length; k++) {
-          const lb = jaDet.lines[k].bbox;
-          const bIdx = findContainingBubbleIndex(lb[0], lb[1], lb[2], lb[3], bubbleList);
-          if (bIdx >= 0) jaCovered.add(bIdx);
+  // For any bubble missed by full-page PP-OCRv5, zoom 2x on the crop and run PP-OCRv5 locally first before Tesseract
+  if ((isComicScene || collectedLines.length === 0) && activeBubbles.length > coveredBubbleIndices.size) {
+    let cropProbes = 0;
+    for (let bi = 0; bi < activeBubbles.length && cropProbes < 8; bi++) {
+      if (coveredBubbleIndices.has(bi)) continue;
+      const bb = activeBubbles[bi];
+      if (!bb || !Array.isArray(bb.bbox)) continue;
+      const sx = Math.max(0, Math.floor((bb.bbox[1] / 1000) * w));
+      const sy = Math.max(0, Math.floor((bb.bbox[0] / 1000) * h));
+      const ex = Math.min(w, Math.ceil((bb.bbox[3] / 1000) * w));
+      const ey = Math.min(h, Math.ceil((bb.bbox[2] / 1000) * h));
+      const bw = ex - sx;
+      const bh = ey - sy;
+      if (bw < 20 || bh < 20) continue;
+      cropProbes++;
+      const zoom = Math.min(2.2, Math.max(1.5, 360 / Math.min(bw, bh)));
+      const cw = Math.max(32, Math.round(bw * zoom));
+      const ch = Math.max(32, Math.round(bh * zoom));
+      const cCanv = document.createElement("canvas");
+      cCanv.width = cw;
+      cCanv.height = ch;
+      cCanv.getContext("2d", { willReadFrequently: true }).drawImage(bitmap, sx, sy, bw, bh, 0, 0, cw, ch);
+      const localRes = await engine.ocr(cCanv).catch(() => null);
+      const localDet = extractNormalizedDetBoxes((localRes && localRes.src) || [], cw, ch);
+      for (let li = 0; li < localDet.length; li++) {
+        const ld = localDet[li];
+        const lConf = Math.round((ld.mean || 0) * 100);
+        const lTxt = cleanOcrLineText(ld.text || "");
+        const lMinConf = countCjkChars(lTxt) >= 2 ? 25 : 48;
+        if (!lTxt || lConf < lMinConf || !isPlausibleOcrLine(lTxt, lConf, true, sourceLang, true)) continue;
+        const fullBox = [
+          bb.bbox[0] + (ld.bbox[0] / 1000) * (bb.bbox[2] - bb.bbox[0]),
+          bb.bbox[1] + (ld.bbox[1] / 1000) * (bb.bbox[3] - bb.bbox[1]),
+          bb.bbox[0] + (ld.bbox[2] / 1000) * (bb.bbox[2] - bb.bbox[0]),
+          bb.bbox[1] + (ld.bbox[3] / 1000) * (bb.bbox[3] - bb.bbox[1])
+        ];
+        const overlaps = collectedLines.some((exLine) => {
+          const ov = computeBboxOverlap(fullBox, exLine.bbox);
+          return ov.iou >= 0.25 || ov.containment >= 0.5;
+        });
+        if (!overlaps) {
+          coveredBubbleIndices.add(bi);
+          collectedLines.push({
+            text: lTxt,
+            conf: lConf,
+            score: Math.round((ld.mean || 0) * 1000) / 1000,
+            inBubble: true,
+            bbox: fullBox
+          });
         }
-        if (bubbleList.length > jaCovered.size) {
-          await collectMissedBubbleLinesWithTesseract(
-            bitmap,
-            w,
-            h,
-            bubbleList,
-            jaCovered,
-            "ja",
-            jaDet.lines.length > 0,
-            jaDet.lines,
-            { allowBrightHorizontal: true, maxCrops: 8, overrideVertical: true }
-          );
-        }
-        if (jaDet.lines.length > 0) {
-          return {
-            ok: true,
-            engine: "ppocr-det+jpn-vert",
-            width: w,
-            height: h,
-            lines: jaDet.lines,
-            lowConfRegions: jaDet.lowConfRegions
-          };
+      }
+      if (!coveredBubbleIndices.has(bi) && typeof engine.recognizeDirectCrop === "function") {
+        // Direct interior crop recognition bypassing DBNet when handwritten brushstrokes break apart
+        const inX = Math.max(2, Math.round(cw * 0.1));
+        const inY = Math.max(2, Math.round(ch * 0.1));
+        const icw = cw - inX * 2;
+        const ich = ch - inY * 2;
+        if (icw >= 16 && ich >= 16) {
+          const dCanv = document.createElement("canvas");
+          dCanv.width = icw;
+          dCanv.height = ich;
+          const dCtx = dCanv.getContext("2d", { willReadFrequently: true });
+          dCtx.drawImage(cCanv, inX, inY, icw, ich, 0, 0, icw, ich);
+          const dRes = await engine.recognizeDirectCrop(dCanv, bh >= bw * 1.15).catch(() => null);
+          const dTxt = cleanOcrLineText((dRes && dRes.text) || "");
+          const dConf = Math.round(((dRes && dRes.mean) || 0) * 100);
+          const dHasKana = KANA_CHAR_RE.test(dTxt);
+          const dMinConf = dHasKana ? 34 : 68;
+          if (dTxt && dConf >= dMinConf && isPlausibleOcrLine(dTxt, dConf, true, sourceLang, true)) {
+            coveredBubbleIndices.add(bi);
+            const padPctY = (bb.bbox[2] - bb.bbox[0]) * 0.1;
+            const padPctX = (bb.bbox[3] - bb.bbox[1]) * 0.1;
+            collectedLines.push({
+              text: dTxt,
+              conf: dConf,
+              score: Math.round(((dRes && dRes.mean) || 0) * 1000) / 1000,
+              inBubble: true,
+              bbox: [
+                bb.bbox[0] + padPctY,
+                bb.bbox[1] + padPctX,
+                bb.bbox[2] - padPctY,
+                bb.bbox[3] - padPctX
+              ]
+            });
+          }
         }
       }
     }
   }
 
-  // Fallback ONLY for bright speech bubbles skipped by DBNet (e.g. faint single-char "啊……")
-  await collectMissedBubbleLinesWithTesseract(
+  // Fallback for bright/dark speech bubbles still missed by PP-OCRv5
+  if (isComicScene && activeBubbles.length > coveredBubbleIndices.size) {
+    await collectMissedBubbleLinesWithTesseract(
+      bitmap,
+      w,
+      h,
+      activeBubbles,
+      coveredBubbleIndices,
+      sourceLang,
+      hasCjkContext,
+      collectedLines,
+      {
+        allowBrightHorizontal: true,
+        maxCrops: 4,
+        lowConfRegions
+      }
+    );
+  }
+
+  // Dark-background white/glowing-text fallback powered by PP-OCRv5
+  const invLang = sourceLang === "zh" ? "zh" : isComicScene ? "ja" : "zh";
+  await runDarkCardInvertedPass(
+    engine,
     bitmap,
     w,
     h,
-    bubbleList,
-    coveredBubbleIndices,
-    sourceLang,
-    hasCjkContext,
+    imgData,
+    dw,
+    dh,
+    activeBubbles,
+    invLang,
     collectedLines,
-    { allowBrightHorizontal: true, maxCrops: 6 }
+    lowConfRegions,
+    imageSceneMode
   );
-
-  // Dark-background white-text fallback (catches white handwritten/caption labels on black gradient cards)
-  if (collectedLines.length < 2 && sourceLang !== "en") {
-    const px = imgData.data;
-    let darkPx = 0;
-    let totPx = 0;
-    for (let k = 0; k < px.length; k += 16) {
-      const lum = (0.299 * px[k] + 0.587 * px[k + 1] + 0.114 * px[k + 2]) / 255;
-      if (lum < 0.28) darkPx++;
-      totPx++;
-    }
-    if (totPx > 0 && darkPx / totPx >= 0.22) {
-      try {
-        const invCanvas = buildHighLumInvertedCanvas(imgData, dw, dh);
-        const invCtx = invCanvas.getContext("2d", { willReadFrequently: true });
-        const invImgData = invCtx.getImageData(0, 0, dw, dh);
-        const invDet = await engine.det(invImgData);
-        const invBoxes = extractNormalizedDetBoxes(invDet, dw, dh);
-        if (invBoxes.length > 0) {
-          const invRegions = clusterDetBoxesIntoRegions(invBoxes, [], w, h, invImgData, dw, dh);
-          const invLang = sourceLang === "zh" ? "zh" : "ja";
-          const invRes = await recognizeDetRegionsDetailed(bitmap, w, h, invRegions, invLang);
-          for (let il = 0; il < invRes.lines.length; il++) {
-            const line = invRes.lines[il];
-            const overlaps = collectedLines.some((ex) => {
-              const ov = computeBboxOverlap(line.bbox, ex.bbox);
-              return ov.iou >= 0.25 || ov.containment >= 0.45;
-            });
-            if (!overlaps) {
-              collectedLines.push(Object.assign({}, line, { inBubble: false }));
-            }
-          }
-          if (Array.isArray(invRes.lowConfRegions)) {
-            for (let lr = 0; lr < invRes.lowConfRegions.length; lr++) {
-              lowConfRegions.push(Object.assign({}, invRes.lowConfRegions[lr], { isDark: true }));
-            }
-          }
-        }
-      } catch {
-        // Ignore inverted pass error
-      }
-    }
-  }
 
   return {
     ok: true,
-    engine: "ppocr-v4-onnx",
+    engine: "ppocr-v5-onnx",
     width: w,
     height: h,
     lines: collectedLines,
-    lowConfRegions
+    lowConfRegions,
+    bubbles: activeBubbles
   };
 }
 
@@ -1425,7 +2060,7 @@ async function detectImageTextWithWasm(imageBase64, mimeType, sourceLang, bubble
       try {
         return await detectImageTextWithPpocr(bitmap, w, h, effectiveLang, bubbleList, imageSceneMode);
       } catch (ppErr) {
-        console.warn("[VietLens Offscreen] PP-OCRv4 fallback to Tesseract:", ppErr);
+        console.warn("[VietLens Offscreen] PP-OCRv5 fallback to Tesseract:", ppErr);
       }
     }
 
@@ -1460,9 +2095,7 @@ async function detectImageTextWithWasm(imageBase64, mimeType, sourceLang, bubble
     const fullImgData = fctx.getImageData(0, 0, fw, fh);
 
     const fullLang = effectiveLang === "ja" ? "jpn" : effectiveLang === "en" ? "eng" : "chi_sim";
-    const fullWorker = await getTesseractWorker(fullLang);
-    await fullWorker.setParameters({ tessedit_pageseg_mode: "11" });
-    const fullRes = await fullWorker.recognize(fullCanvas, {}, { blocks: true });
+    const fullRes = await runTesseractRecognize(fullLang, "11", fullCanvas);
     const rawFullLines = extractLinesFromTesseractResult(fullRes, 20);
     const lowConfRegions = [];
 
@@ -1526,7 +2159,7 @@ async function detectImageTextWithWasm(imageBase64, mimeType, sourceLang, bubble
     // 2) White-on-color / dark-banner inversion pass (catches white pills, pink/blue/red/dark banners skipped by global Otsu)
     if (hasSignificantChromaticPixels(fullImgData) || collectedLines.length < 4) {
       const invCanvas = buildHighLumInvertedCanvas(fullImgData, fw, fh);
-      const invRes = await fullWorker.recognize(invCanvas, {}, { blocks: true });
+      const invRes = await runTesseractRecognize(fullLang, "11", invCanvas);
       const rawInvLines = extractLinesFromTesseractResult(invRes, MIN_BUBBLE_OCR_CONF);
       const hasCjkOrInv = hasCjkContext || rawInvLines.some((r) => countCjkChars(r.text) > 0 && r.conf >= MIN_BUBBLE_OCR_CONF);
 
@@ -1621,6 +2254,32 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     detectImageTextWithBrowser(msg.imageBase64, msg.mimeType)
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
+  if (msg.type === "vl:offscreen-yolo-bubbles") {
+    (async () => {
+      const bitmap = await base64ToBitmap(msg.imageBase64, msg.mimeType);
+      try {
+        const w = Math.max(1, bitmap.width);
+        const h = Math.max(1, bitmap.height);
+        const maxDim = Math.max(w, h);
+        const scale = maxDim > 1600 ? 1600 / maxDim : 1;
+        const dw = Math.max(32, Math.round(w * scale));
+        const dh = Math.max(32, Math.round(h * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = dw;
+        canvas.height = dh;
+        canvas.getContext("2d", { willReadFrequently: true }).drawImage(bitmap, 0, 0, dw, dh);
+        const engine = await getPpocrEngine();
+        const yoloBubbles = await engine.detectYoloBubbles(canvas, dw, dh, { scoreThreshold: 0.30, iouThreshold: 0.45 });
+        return { ok: true, bubbles: yoloBubbles };
+      } finally {
+        bitmap.close();
+      }
+    })()
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
     return true;
   }
 
