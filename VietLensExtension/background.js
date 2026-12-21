@@ -1,9 +1,10 @@
 "use strict";
 
-importScripts("manga-utils.js", "vietphrase-engine.js", "multi-lang-engine.js");
+importScripts("manga-utils.js", "vietphrase-engine.js", "multi-lang-engine.js", "mt-utils.js");
 
 const MangaUtils = globalThis.VietLensMangaUtils;
-const { isChineseText, containsHanzi, preprocessChineseOcrText, toSimplifiedChinese } = globalThis.VietLensVietPhrase;
+const MtUtils = globalThis.VietLensMtUtils;
+const { isChineseText, containsHanzi, preprocessChineseOcrText, toSimplifiedChinese, postProcessVietnamese } = globalThis.VietLensVietPhrase;
 const { MultiLangEngine, detectLanguage } = globalThis.VietLensMultiLang;
 const multiLangEngine = new MultiLangEngine();
 const FREE_DAILY_IMAGE_LIMIT = 10;
@@ -46,6 +47,7 @@ const DEFAULT_SETTINGS = {
   displayMode: "replace", // "replace" | "bilingual" | "original"
   styleProfile: "vietphrase", // "vietphrase" | "google-smooth"
   readingMode: "thuanviet", // "thuanviet" | "novel"
+  offlineMtEngine: "moxhimt-30", // "moxhimt-30" | "vp2vi" | "dict"
   imageMode: "auto", // "auto" | "ecommerce" | "comic"
   sourceLang: "auto", // "auto" | "zh" | "ja" | "ko" | "en"
   autoDomains: [],
@@ -591,9 +593,195 @@ function applyGlossaryPostProcess(text, glossary) {
   return out;
 }
 
+function normalizeOfflineMtEngine(engine, settings) {
+  const raw = String(engine || (settings && settings.offlineMtEngine) || "moxhimt-30").toLowerCase();
+  if (raw === "vp2vi") return "vp2vi";
+  if (raw === "dict" || raw === "off" || raw === "none") return "dict";
+  return "moxhimt-30";
+}
+
+function collectLockedAsciiNamesForDraft(sourceText, draftText, vpEngine, glossary) {
+  const names = new Set();
+  const draft = String(draftText || "");
+  if (!draft) return [];
+  const simp = toSimplifiedChinese(String(sourceText || ""));
+
+  if (Array.isArray(glossary)) {
+    for (let i = 0; i < glossary.length; i++) {
+      const g = glossary[i];
+      if (!g || !g.target) continue;
+      const t = String(g.target).trim();
+      if (t && draft.includes(t)) names.add(t);
+    }
+  }
+  if (MtUtils && MtUtils.MT_LOCKED_BRANDS instanceof Map) {
+    for (const [k, v] of MtUtils.MT_LOCKED_BRANDS.entries()) {
+      if (simp.includes(k) && v && draft.includes(v)) names.add(v);
+    }
+  }
+  const namesOverride = vpEngine && vpEngine._namesOverride instanceof Map ? vpEngine._namesOverride : null;
+  if (namesOverride && simp.length >= 2) {
+    for (let i = 0; i < simp.length; i++) {
+      const maxLen = Math.min(10, simp.length - i);
+      for (let len = maxLen; len >= 2; len--) {
+        const sub = simp.slice(i, i + len);
+        if (!namesOverride.has(sub)) continue;
+        const val = namesOverride.get(sub);
+        if (val && /[A-Za-z]/.test(val) && draft.includes(val)) names.add(val);
+      }
+    }
+  }
+  return Array.from(names);
+}
+
+async function applyLocalNeuralMtIfEnabled(texts, langs, fallbackOut, glossary, options) {
+  const opts = options || {};
+  const mtEngine = normalizeOfflineMtEngine(opts.offlineMtEngine || "dict");
+  if (mtEngine === "dict" || !MtUtils) return fallbackOut;
+
+  const isThuanViet = normalizeReadingMode(opts.readingMode) === "thuanviet";
+  const vpEngine = multiLangEngine && multiLangEngine.zh ? multiLangEngine.zh : null;
+  if (!vpEngine) return fallbackOut;
+
+  // Gather only Chinese lines that benefit from neural MT (bypassing short UI labels & Taobao keyword soups)
+  const jobs = [];
+  const flatChunks = [];
+
+  for (let i = 0; i < texts.length; i++) {
+    if (langs[i] !== "zh") continue;
+    const rawSrc = String(texts[i] || "").trim();
+    if (!rawSrc || !containsHanzi(rawSrc)) continue;
+    if (isThuanViet && MtUtils.shouldBypassNeuralMtForThuanViet(rawSrc, vpEngine, glossary)) {
+      continue;
+    }
+
+    if (mtEngine === "moxhimt-30") {
+      const normalizedSrc = opts.isOcr ? preprocessChineseOcrText(rawSrc) : rawSrc;
+      const chunks = MtUtils.splitTextIntoMtChunks(normalizedSrc, 190);
+      if (chunks.length === 0) continue;
+      const jobChunks = [];
+      for (let c = 0; c < chunks.length; c++) {
+        const chunkText = chunks[c].text;
+        const { maskedText, placeholders } = MtUtils.protectTermsForNeuralMt(chunkText, vpEngine, glossary);
+        const chunkFallback = vpEngine.translate(chunkText, glossary, {
+          readingMode: isThuanViet ? "thuanviet" : "novel",
+          isOcr: Boolean(opts.isOcr)
+        });
+        jobChunks.push({
+          flatIdx: flatChunks.length,
+          lineIndex: chunks[c].lineIndex,
+          maskedText,
+          placeholders,
+          fallback: chunkFallback
+        });
+        flatChunks.push(maskedText);
+      }
+      jobs.push({ index: i, mode: "moxhimt-30", jobChunks, wholeFallback: fallbackOut[i] });
+    } else if (mtEngine === "vp2vi") {
+      // Feed Layer 1 VietPhrase draft (novel register preserves proper terms best for vp2vi, then we convert register cleanly)
+      const draftText = vpEngine.translate(rawSrc, glossary, {
+        readingMode: "novel",
+        isOcr: Boolean(opts.isOcr)
+      });
+      if (!draftText || draftText.length < 6) continue;
+      const lockedNames = collectLockedAsciiNamesForDraft(rawSrc, draftText, vpEngine, glossary);
+      const chunks = MtUtils.splitTextIntoMtChunks(draftText, 220);
+      if (chunks.length === 0) continue;
+      const jobChunks = [];
+      for (let c = 0; c < chunks.length; c++) {
+        jobChunks.push({
+          flatIdx: flatChunks.length,
+          lineIndex: chunks[c].lineIndex,
+          draft: chunks[c].text,
+          lockedNames
+        });
+        flatChunks.push(chunks[c].text);
+      }
+      jobs.push({ index: i, mode: "vp2vi", jobChunks, wholeFallback: fallbackOut[i] });
+    }
+  }
+
+  if (jobs.length === 0 || flatChunks.length === 0) return fallbackOut;
+
+  const t0 = Date.now();
+  const resp = await sendToOffscreen(
+    {
+      type: "vl:offscreen-mt-translate",
+      modelKey: mtEngine,
+      texts: flatChunks
+    },
+    90000
+  );
+
+  if (!resp || !resp.ok || !Array.isArray(resp.translations) || resp.translations.length !== flatChunks.length) {
+    vlTrace("LAYER1:NEURAL-MT:FALLBACK", {
+      model: mtEngine,
+      reason: (resp && resp.error) || "unavailable"
+    });
+    return fallbackOut;
+  }
+
+  const out = fallbackOut.slice();
+  let validChunks = 0;
+  let totalChunks = 0;
+
+  for (let j = 0; j < jobs.length; j++) {
+    const job = jobs[j];
+    const linesMap = new Map();
+    for (let c = 0; c < job.jobChunks.length; c++) {
+      const jc = job.jobChunks[c];
+      const rawMt = resp.translations[jc.flatIdx];
+      totalChunks++;
+      let chunkResult = "";
+      if (job.mode === "moxhimt-30") {
+        const check = MtUtils.restoreAndValidateMtOutput(
+          jc.maskedText,
+          rawMt,
+          jc.placeholders,
+          jc.fallback,
+          { thuanVietMode: isThuanViet }
+        );
+        if (check.valid) validChunks++;
+        else vlTrace("LAYER1:MOXHI:GUARD-FALLBACK", { reason: check.reason });
+        chunkResult = check.text;
+      } else {
+        const check = MtUtils.validatePolishOutput(jc.draft, rawMt, jc.lockedNames);
+        if (check.valid) {
+          validChunks++;
+          chunkResult = isThuanViet ? postProcessVietnamese(check.text, { thuanVietMode: true }) : check.text;
+        } else {
+          vlTrace("LAYER1:VP2VI:GUARD-FALLBACK", { reason: check.reason });
+          chunkResult = isThuanViet ? postProcessVietnamese(jc.draft, { thuanVietMode: true }) : jc.draft;
+        }
+      }
+      if (!linesMap.has(jc.lineIndex)) linesMap.set(jc.lineIndex, []);
+      if (chunkResult) linesMap.get(jc.lineIndex).push(chunkResult);
+    }
+
+    const joined = Array.from(linesMap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([, parts]) => parts.join(" ").replace(/\s{2,}/g, " ").trim())
+      .filter(Boolean)
+      .join("\n");
+    if (joined) {
+      out[job.index] = joined;
+    }
+  }
+
+  vlTrace("LAYER1:NEURAL-MT:OK", {
+    model: mtEngine,
+    device: resp.device || "unknown",
+    jobs: jobs.length,
+    validChunks,
+    totalChunks,
+    latencyMs: Date.now() - t0
+  });
+  return out;
+}
+
 /**
  * Layer 1 Offline Translation (Zero external servers, zero API key, single shared multiLangEngine):
- *   1. Chinese (zh): Primary VietPhrase (Names Override -> Names -> Smooth -> Base -> LuatNhan -> HanViet + T2S + PostProcess)
+ *   1. Chinese (zh): Primary VietPhrase + optional local ONNX Neural MT (MoxhiMT-30 or vp2vi-polish)
  *   2. Japanese (ja): Browser on-device Translator (if ready) OR JaVi Offline Engine + Shinjitai HanViet + Katakana
  *   3. English (en): Browser on-device Translator (if ready) OR EnVi Offline Engine + Lemmatizer + Syntax Rules
  */
@@ -601,7 +789,7 @@ async function translateLayer1Offline(texts, sourceLang, glossary, options) {
   await multiLangEngine.ensureLoaded();
 
   const { translations: engineOut, langs } = multiLangEngine.translateBatch(texts, sourceLang, glossary, options);
-  const out = engineOut.slice();
+  let out = engineOut.slice();
 
   // Opportunistically leverage Chrome/Edge built-in on-device Translator for JA/EN (never replaces primary Chinese VietPhrase!)
   const jaIndices = [];
@@ -624,6 +812,11 @@ async function translateLayer1Offline(texts, sourceLang, glossary, options) {
       enIndices.push(i);
       enTexts.push(texts[i]);
     }
+  }
+
+  // Local ONNX Neural MT for Chinese prose (MoxhiMT-30 direct or vp2vi polish; gracefully falls back to dictionary)
+  if (options && options.offlineMtEngine && options.offlineMtEngine !== "dict") {
+    out = await applyLocalNeuralMtIfEnabled(texts, langs, out, glossary, options);
   }
 
   if (jaTexts.length > 0) {
@@ -1803,7 +1996,8 @@ async function runOfflineOcrOnTile(
   readingMode,
   imageSceneMode,
   useLayer2AI,
-  cloudVisionApiKey
+  cloudVisionApiKey,
+  offlineMtEngine
 ) {
   let ocrLines = [];
   let lowConfRegionsFromWasm = [];
@@ -2131,7 +2325,8 @@ async function runOfflineOcrOnTile(
     const l1 = await translateLayer1Offline(preparedTexts, sourceLang, glossary, {
       isOcr: true,
       readingMode: normalizeReadingMode(readingMode),
-      imageSceneMode
+      imageSceneMode,
+      offlineMtEngine
     });
     translations = l1.translations;
     langs = l1.langs;
@@ -2831,9 +3026,11 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     imgUrl,
     tabId,
     settings,
-    useLayer2AI
+    useLayer2AI,
+    offlineMtEngine
   } = options;
   const resolvedReadingMode = normalizeReadingMode(readingMode, settings);
+  const resolvedOfflineMtEngine = normalizeOfflineMtEngine(offlineMtEngine, settings);
   const imageSceneMode = MangaUtils.resolveImageSceneMode(imageMode, pageUrl, sourceLang, resolvedReadingMode);
 
   let bitmap = null;
@@ -3488,7 +3685,8 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
             resolvedReadingMode,
             imageSceneMode,
             false,
-            settings && settings.googleCloudVisionApiKey
+            settings && settings.googleCloudVisionApiKey,
+            resolvedOfflineMtEngine
           );
           if (layer1Res.ocrEngine !== "none") {
             anyOfflineOcrAvailable = true;
@@ -3545,7 +3743,8 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
           resolvedReadingMode,
           imageSceneMode,
           useLayer2AI,
-          settings && settings.googleCloudVisionApiKey
+          settings && settings.googleCloudVisionApiKey,
+          resolvedOfflineMtEngine
         );
         if (layer1Res.ocrEngine !== "none") {
           anyOfflineOcrAvailable = true;
@@ -3937,6 +4136,7 @@ async function handleTranslateTexts(payload) {
   const settings = await getSettings();
   const styleProfile = payload.styleProfile || settings.styleProfile;
   const readingMode = normalizeReadingMode(payload.readingMode, settings);
+  const offlineMtEngine = normalizeOfflineMtEngine(payload.offlineMtEngine, settings);
   const sourceLang = payload.sourceLang || settings.sourceLang;
   const glossary = Array.isArray(payload.glossary) ? payload.glossary : settings.glossary;
   const texts = Array.isArray(payload.texts) ? payload.texts : [];
@@ -3946,7 +4146,7 @@ async function handleTranslateTexts(payload) {
   const useLayer2AI = isPro && hasAI && styleProfile !== "vietphrase";
   const engineTag = useLayer2AI
     ? `layer2:${settings.aiProvider}:${settings.aiQuality}`
-    : "layer1:offline";
+    : `layer1:${offlineMtEngine}`;
 
   if (texts.length === 0) {
     return { ok: true, translations: [], cacheHits: 0, engine: engineTag, layer: useLayer2AI ? 2 : 1 };
@@ -3974,7 +4174,7 @@ async function handleTranslateTexts(payload) {
   if (uncachedTexts.length > 0) {
     try {
       // Layer 1 ALWAYS runs offline first (Chinese primary -> Japanese secondary -> English basic)
-      const layer1 = await translateLayer1Offline(uncachedTexts, sourceLang, glossary, { readingMode });
+      const layer1 = await translateLayer1Offline(uncachedTexts, sourceLang, glossary, { readingMode, offlineMtEngine });
       let translated = layer1.translations;
 
       // Layer 2 AI refinement (Pro + API Key only; otherwise PASS!)
@@ -4046,6 +4246,7 @@ async function handleTranslateImage(payload, sender) {
   const hasAI = hasConfiguredAI(settings);
   const styleProfile = payload.styleProfile || settings.styleProfile;
   const readingMode = normalizeReadingMode(payload.readingMode, settings);
+  const offlineMtEngine = normalizeOfflineMtEngine(payload.offlineMtEngine, settings);
   const imageMode = payload.imageMode || settings.imageMode || "auto";
   const sourceLang = payload.sourceLang || settings.sourceLang;
   // Unified 2-layer toggle: respect styleProfile ("vietphrase" = Layer 1 Offline only) identically for text and images
@@ -4070,7 +4271,7 @@ async function handleTranslateImage(payload, sender) {
   }
 
   const glossSig = glossary.map((g) => `${g.source}=${g.target}`).join(";");
-  const tierSig = useLayer2AI ? `l2:${settings.aiProvider}:${settings.aiQuality}` : "l1:offline";
+  const tierSig = useLayer2AI ? `l2:${settings.aiProvider}:${settings.aiQuality}` : `l1:${offlineMtEngine}`;
   const cacheKey = `ai:${useLayer2AI ? 1 : 0}|${tierSig}|scene:${imageSceneMode}|mode:${readingMode}|style:${styleProfile}|lang:${sourceLang}|sfx:${includeSfx ? 1 : 0}|${glossSig}|${imgUrl}`;
   const layer1BaseKey = `l1base|${imageSceneMode}|${sourceLang}|sfx:${includeSfx}|${imgUrl}`;
   const reuseLayer1Cache = Boolean(payload.reuseLayer1Cache);
@@ -4122,7 +4323,8 @@ async function handleTranslateImage(payload, sender) {
       const sources = baseBlocks.map((b) => String(b.sourceText || "").trim());
       const l1 = await translateLayer1Offline(sources, sourceLang, glossary, {
         isOcr: true,
-        readingMode
+        readingMode,
+        offlineMtEngine
       });
       baseBlocks = baseBlocks.map((b, idx) =>
         Object.assign({}, b, {
@@ -4319,7 +4521,8 @@ async function handleTranslateImage(payload, sender) {
       imgUrl,
       tabId,
       settings,
-      useLayer2AI
+      useLayer2AI,
+      offlineMtEngine
     });
 
     if (chapterContextEnabled && tabId && result.nextContext) {
@@ -4481,6 +4684,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           error: err instanceof Error ? err.message : "Không thể thao tác trên trang này."
         })
       );
+    return true;
+  }
+
+  if (message.type === "vl:dispose-mt") {
+    sendToOffscreen({ type: "vl:offscreen-mt-dispose" }, 5000)
+      .then(sendResponse)
+      .catch(() => sendResponse({ ok: false }));
     return true;
   }
 

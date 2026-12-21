@@ -737,7 +737,7 @@
     [/(?<!\p{L})tại trong(?!\p{L})/giu, "trong"],
     [/(?<!\p{L})vẫn là không(?!\p{L})/giu, "vẫn không"],
     [/(?<!\p{L})nếu nhỡ mà nói(?!\p{L})/giu, "nếu"],
-    [/(?<!\p{L})(của|đã|không|đang|là|và)\s+\1(?!\p{L})/giu, "$1"]
+    [/(?<!\p{L})(trong|tại|ở|của|đã|không|đang|là|và|rất|cũng)\s+\1(?!\p{L})/giu, "$1"]
   ];
 
   /**
@@ -747,11 +747,13 @@
    */
   const THUAN_VIET_POST_RULES = [
     // Classic convert pronouns / possessives -> modern everyday Vietnamese
-    [/(?<!\p{L})(của|với|cho|từ|bên|lên|xuống|về|giúp|nhìn|hỏi|bảo|nhớ|tin|cứu)\s+ta(?!\p{L})/giu, "$1 tôi"],
-    [/^ta(?=\s+(?:đang|đã|sẽ|không|chẳng|chỉ|muốn|cần|biết|thấy|nghe|nghĩ|nói|làm|phải|có|là|rất|thật|cũng|vẫn|đều|đừng)\b)/giu, "tôi"],
+    [/(?<!\p{L})(của|với|cho|từ|bên|lên|xuống|về|giúp|nhìn|hỏi|bảo|nhớ|tin|cứu|nhờ)\s+ta(?!\p{L})/giu, "$1 tôi"],
+    [/(^|[.!?…,:;]\s*["“(\[]?)(ta)(?=\s+(?:đang|đã|sẽ|không|chẳng|chỉ|muốn|cần|biết|thấy|nghe|nghĩ|nói|làm|phải|có|là|rất|thật|cũng|vẫn|đều|đừng|đặt|lấy|mua|bán|ăn|uống|đi|chạy|ngồi|đứng|nhớ|quên|hiểu|yêu|ghét|gặp|về|vào|ra|lên|xuống|đưa|cầm|nhận|cho|gửi|giữ|tìm|chờ|đợi|hỏi|trả|vừa|tự|cảm)(?!\p{L}))/giu, "$1tôi"],
+    [/(?<!\p{L})(tự)\s+ta(?!\p{L})/giu, "$1 tôi"],
     [/(?<!\p{L})ngươi(?!\p{L})/giu, "bạn"],
     [/(?<!\p{L})hắn(?!\p{L})/giu, "anh ấy"],
     [/(?<!\p{L})nàng(?!\p{L})/giu, "cô ấy"],
+    [/(?<!\p{L})bọn họ(?!\p{L})/giu, "họ"],
     [/(?<!\p{L})tại hạ(?!\p{L})/giu, "tôi"],
     [/(?<!\p{L})các hạ(?!\p{L})/giu, "bạn"],
     [/(?<!\p{L})bổn tọa(?!\p{L})/giu, "tôi"],
@@ -860,8 +862,16 @@
   }
 
   function postProcessVietnamese(raw, options) {
-    let s = String(raw || "").trim();
+    let s = String(raw || "").normalize("NFC").trim();
     if (!s) return "";
+    s = s
+      .replace(/，/g, ", ")
+      .replace(/。/g, ". ")
+      .replace(/！/g, "! ")
+      .replace(/？/g, "? ")
+      .replace(/；/g, "; ")
+      .replace(/：/g, ": ")
+      .replace(/、/g, ", ");
 
     for (let i = 0; i < VN_POST_RULES.length; i++) {
       s = s.replace(VN_POST_RULES[i][0], VN_POST_RULES[i][1]);
@@ -1573,6 +1583,11 @@
         const ch = normalized[i];
         const code = ch.charCodeAt(0);
         if (!isHanziCode(code)) {
+          if (PUNCTUATION_MAP.has(ch)) {
+            out.push(PUNCTUATION_MAP.get(ch).trim());
+            i++;
+            continue;
+          }
           const mixedHit = this._matchMixedCompoundAt(normalized, i, glossMap, glossMaxByChar, thuanVietMode);
           if (mixedHit !== null) {
             if (mixedHit.val && mixedHit.val !== "()" && mixedHit.val !== "[]") {
@@ -1637,7 +1652,13 @@
             if (sIdx <= argStart || sIdx - argStart > 16) continue;
 
             const argChinese = cur.slice(argStart, sIdx);
-            if (argChinese.includes("\u0001") || !containsHanzi(argChinese)) continue;
+            if (
+              argChinese.includes("\u0001") ||
+              /[，。！？；：、,.!?;:\n\r\t]/.test(argChinese) ||
+              !containsHanzi(argChinese)
+            ) {
+              continue;
+            }
 
             bestMatch = {
               rule,
@@ -1736,6 +1757,23 @@
           return `\u0001${this._translateSmoothChunk(clause, glossMap, glossMaxByChar, thuanVietMode)} thì\u0002`;
         }
       );
+
+      // 5) "一边A一边B" -> "vừa A vừa B" & "越来越X" -> "ngày càng X" (in Thuần Việt mode)
+      if (thuanVietMode) {
+        cur = cur.replace(
+          /一边([^\u0001\u0002，。！？、；：,.!?;:\n]{1,14})一边([^\u0001\u0002，。！？、；：,.!?;:\n]{1,14})/g,
+          (_m, a, b) =>
+            `\u0001vừa ${this._translateSmoothChunk(a, glossMap, glossMaxByChar, true)} vừa ${this._translateSmoothChunk(b, glossMap, glossMaxByChar, true)}\u0002`
+        );
+        cur = cur.replace(
+          /越来越([^\u0001\u0002，。！？、；：,.!?;:\s的了着过]{1,4})/g,
+          (_m, adj) => `\u0001ngày càng ${this._translateSmoothChunk(adj, glossMap, glossMaxByChar, true)}\u0002`
+        );
+        cur = cur.replace(
+          /([^\u0001\u0002，。！？、；：,.!?;:\s]{1,8})的时候/g,
+          (_m, act) => `\u0001lúc ${this._translateSmoothChunk(act, glossMap, glossMaxByChar, true)}\u0002`
+        );
+      }
 
       return cur;
     }

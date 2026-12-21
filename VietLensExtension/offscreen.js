@@ -50,8 +50,29 @@ async function detectBrowserCapabilities() {
     hasTextDetector,
     hasWasmOcr,
     hasPpocr,
+    hasLocalNeuralMt: true,
+    localMtStatus: globalThis.VietLensMtRunner ? globalThis.VietLensMtRunner.getStatus() : { ready: false, activeModelId: null, activeDevice: null, availableModels: ["moxhimt-30", "vp2vi"] },
     pairs: { en: enReady, ja: jaReady, zh: zhReady }
   };
+}
+
+let mtRunnerLoadPromise = null;
+async function ensureMtRunnerLoaded() {
+  if (globalThis.VietLensMtRunner) return globalThis.VietLensMtRunner;
+  if (!mtRunnerLoadPromise) {
+    mtRunnerLoadPromise = import("./mt/mt-runner.js")
+      .then(() => {
+        if (!globalThis.VietLensMtRunner) {
+          throw new Error("Không khởi tạo được VietLensMtRunner.");
+        }
+        return globalThis.VietLensMtRunner;
+      })
+      .catch((err) => {
+        mtRunnerLoadPromise = null;
+        throw err;
+      });
+  }
+  return await mtRunnerLoadPromise;
 }
 
 async function getTranslator(sourceLanguage, targetLanguage = "vi") {
@@ -2235,6 +2256,35 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
+  }
+
+  if (msg.type === "vl:offscreen-mt-translate") {
+    ensureMtRunnerLoaded()
+      .then((runner) => runner.translateBatch(msg.modelKey || "moxhimt-30", msg.texts || []))
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    return true;
+  }
+
+  if (msg.type === "vl:offscreen-mt-dispose") {
+    if (globalThis.VietLensMtRunner && typeof globalThis.VietLensMtRunner.disposeActiveModel === "function") {
+      globalThis.VietLensMtRunner.disposeActiveModel()
+        .then(() => sendResponse({ ok: true }))
+        .catch((err) => sendResponse({ ok: false, error: String(err) }));
+      return true;
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.type === "vl:offscreen-mt-status") {
+    sendResponse({
+      ok: true,
+      status: globalThis.VietLensMtRunner
+        ? globalThis.VietLensMtRunner.getStatus()
+        : { ready: false, activeModelId: null, activeDevice: null, availableModels: ["moxhimt-30", "vp2vi"] }
+    });
+    return false;
   }
 
   if (msg.type === "vl:offscreen-detect-lang") {

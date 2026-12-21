@@ -31,6 +31,7 @@
     displayMode: "replace",
     styleProfile: "vietphrase",
     readingMode: "thuanviet",
+    offlineMtEngine: "moxhimt-30",
     imageMode: "auto",
     sourceLang: "auto",
     autoDomains: [],
@@ -275,7 +276,7 @@
   }
 
   function makeCacheKey(text) {
-    return settings.styleProfile + "|" + (settings.readingMode || "thuanviet") + "|" + settings.sourceLang + "|" + text;
+    return settings.styleProfile + "|" + (settings.readingMode || "thuanviet") + "|" + (settings.offlineMtEngine || "moxhimt-30") + "|" + settings.sourceLang + "|" + text;
   }
 
   function isSkippedElement(el) {
@@ -655,6 +656,7 @@
           texts: batchTexts,
           styleProfile: settings.styleProfile,
           readingMode: settings.readingMode || "thuanviet",
+          offlineMtEngine: settings.offlineMtEngine || "moxhimt-30",
           sourceLang: settings.sourceLang,
           glossary: settings.glossary
         },
@@ -2345,6 +2347,7 @@
           pageUrl: window.location.href,
           styleProfile: settings.styleProfile,
           readingMode: settings.readingMode || "thuanviet",
+          offlineMtEngine: settings.offlineMtEngine || "moxhimt-30",
           imageMode: settings.imageMode || "auto",
           sourceLang: settings.sourceLang,
           glossary: settings.glossary,
@@ -2715,6 +2718,7 @@
       displayMode: settings.displayMode,
       styleProfile: settings.styleProfile,
       readingMode: settings.readingMode || "thuanviet",
+      offlineMtEngine: settings.offlineMtEngine || "moxhimt-30",
       sourceLang: settings.sourceLang,
       mangaAutoTranslate: settings.mangaAutoTranslate,
       translatedTextCount: translatedTextCount,
@@ -2821,6 +2825,7 @@
     if (msg.type === "vl:apply-settings") {
       var prevStyle = settings.styleProfile;
       var prevReadingMode = settings.readingMode || "thuanviet";
+      var prevOfflineMt = settings.offlineMtEngine || "moxhimt-30";
       var prevImageMode = settings.imageMode || "auto";
       var prevLang = settings.sourceLang;
       var prevGloss = JSON.stringify(settings.glossary || []);
@@ -2849,6 +2854,7 @@
       var needRetranslate =
         prevStyle !== settings.styleProfile ||
         prevReadingMode !== (settings.readingMode || "thuanviet") ||
+        prevOfflineMt !== (settings.offlineMtEngine || "moxhimt-30") ||
         prevImageMode !== (settings.imageMode || "auto") ||
         prevLang !== settings.sourceLang ||
         prevGloss !== JSON.stringify(settings.glossary || []);

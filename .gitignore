@@ -26,3 +26,9 @@ VietLensOverlay-Windows/
 Thumbs.db
 *.log
 .vs/
+
+# Locally bundled offline neural MT runtime & ONNX weights (keep on disk for Chrome extension)
+VietLensExtension/mt/transformers.web.min.js
+VietLensExtension/mt/ort-wasm-*.mjs
+VietLensExtension/mt/ort-wasm-*.wasm
+VietLensExtension/models/yennguyen45/

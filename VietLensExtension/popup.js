@@ -18,6 +18,7 @@ const DEFAULT_SETTINGS = {
   displayMode: "replace",
   styleProfile: "vietphrase",
   readingMode: "thuanviet",
+  offlineMtEngine: "moxhimt-30",
   imageMode: "auto",
   sourceLang: "auto",
   autoDomains: [],
@@ -64,6 +65,8 @@ const modeButtons = Array.from(document.querySelectorAll("#mode-group .seg-btn")
 const readingModeButtons = Array.from(document.querySelectorAll("#reading-mode-group .seg-btn"));
 const elReadingModeHint = document.getElementById("reading-mode-hint");
 const selectStyle = document.getElementById("select-style");
+const selectOfflineMt = document.getElementById("select-offline-mt");
+const elOfflineMtHint = document.getElementById("offline-mt-hint");
 const selectLang = document.getElementById("select-lang");
 const selectImageMode = document.getElementById("select-image-mode");
 const selectQuality = document.getElementById("select-quality");
@@ -232,6 +235,9 @@ function renderQuotaAndCapabilities() {
   } else if (cachedCapabilities.browser && cachedCapabilities.browser.hasWasmOcr) {
     ocrParts.push("WASM-OCR");
   }
+  if (cachedCapabilities.browser && cachedCapabilities.browser.hasLocalNeuralMt) {
+    ocrParts.push("ONNX-MT");
+  }
   if (cachedCapabilities.browser && cachedCapabilities.browser.hasTranslator) {
     ocrParts.push("ChromeAI");
   }
@@ -305,6 +311,21 @@ function renderSettingsUi() {
         : "Thuần Việt 100%: tối ưu web, mua sắm, Pixiv, game, đời thường.";
   }
   selectStyle.value = settings.styleProfile;
+  if (selectOfflineMt) {
+    const mtVal =
+      settings.offlineMtEngine === "vp2vi" || settings.offlineMtEngine === "dict"
+        ? settings.offlineMtEngine
+        : "moxhimt-30";
+    selectOfflineMt.value = mtVal;
+    if (elOfflineMtHint) {
+      elOfflineMtHint.textContent =
+        mtVal === "vp2vi"
+          ? "Khóa cứng Names Override/Glossary ở Lớp 1 rồi làm mượt bằng vp2vi (by DanVP · CC-BY-4.0)."
+          : mtVal === "dict"
+          ? "Chỉ dùng từ điển offline 1.1M+ mục (siêu nhanh, không nạp ONNX vào RAM)."
+          : "Từ điển 0ms cho nhãn ngắn/TMĐT + MoxhiMT-30 (by DanVP · CC-BY-4.0) cho câu văn dài.";
+    }
+  }
   selectLang.value = settings.sourceLang;
   if (selectImageMode) {
     selectImageMode.value =
@@ -451,6 +472,22 @@ selectStyle.addEventListener("change", () => {
   renderQuotaAndCapabilities();
   saveSettingsAndSync();
 });
+
+if (selectOfflineMt) {
+  selectOfflineMt.addEventListener("change", () => {
+    const nextMt =
+      selectOfflineMt.value === "vp2vi" || selectOfflineMt.value === "dict"
+        ? selectOfflineMt.value
+        : "moxhimt-30";
+    settings.offlineMtEngine = nextMt;
+    if (nextMt === "dict") {
+      chrome.runtime.sendMessage({ type: "vl:dispose-mt" });
+    }
+    chrome.runtime.sendMessage({ type: "vl:clear-cache" });
+    renderSettingsUi();
+    saveSettingsAndSync();
+  });
+}
 
 if (btnEnableLayer2) {
   btnEnableLayer2.addEventListener("click", () => {
