@@ -727,6 +727,12 @@ test("background Layer 2 reuses Layer 1 OCR cache, passes s+l1, and preserves ex
     atob: (s: string) => Buffer.from(s, "base64").toString("binary"),
     importScripts: () => {},
     VietLensMangaUtils: utils,
+    VietLensTranslationPipeline: (() => {
+      const tpMod = require("../../VietLensExtension/manga/translation-pipeline.js");
+      return tpMod && tpMod.buildTwoTierPrompt
+        ? tpMod
+        : (globalThis as any).VietLensTranslationPipeline;
+    })(),
     VietLensVietPhrase: vpResolved,
     VietLensMultiLang: Object.assign({}, mlResolved, {
       MultiLangEngine: function () {

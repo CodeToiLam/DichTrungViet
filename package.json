@@ -1,0 +1,13 @@
+{
+  "name": "vietlens-workspace",
+  "private": true,
+  "type": "module",
+  "workspaces": ["web"],
+  "scripts": {
+    "dev": "npm run dev --workspace=vietlens-web",
+    "build": "npm run build --workspace=vietlens-web",
+    "start": "npm run start --workspace=vietlens-web",
+    "lint": "npm run lint --workspace=vietlens-web",
+    "test": "npm run test --workspace=vietlens-web"
+  }
+}

@@ -165,7 +165,7 @@ if (!IS_PROD) {
   const vite = await createViteServer({
     root: __dirname,
     configFile: path.resolve(__dirname, "vite.config.ts"),
-    server: { middlewareMode: true, hmr: false },
+    server: { middlewareMode: true, hmr: false, allowedHosts: true },
     appType: "spa"
   });
   app.use(vite.middlewares);

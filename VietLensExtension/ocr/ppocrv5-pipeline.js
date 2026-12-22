@@ -59,7 +59,46 @@
     return o;
   }
 
+  let coreUnavailableError = null;
+  let yoloUnavailableError = null;
+  let webgpuProbePromise = null;
+
+  async function canUseWebGpu() {
+    if (!webgpuProbePromise) {
+      webgpuProbePromise = (async () => {
+        try {
+          if (typeof navigator === "undefined" || !navigator.gpu || typeof navigator.gpu.requestAdapter !== "function") {
+            return false;
+          }
+          const adapter = await navigator.gpu.requestAdapter();
+          return Boolean(adapter);
+        } catch {
+          return false;
+        }
+      })();
+    }
+    return webgpuProbePromise;
+  }
+
+  async function createOptimizedSession(ort, bytes, preferWebGpu) {
+    if (preferWebGpu) {
+      try {
+        return await ort.InferenceSession.create(bytes, {
+          executionProviders: ["webgpu", "wasm"],
+          graphOptimizationLevel: "all"
+        });
+      } catch {
+        // Gracefully fall back to WASM when WebGPU kernels/driver reject a graph
+      }
+    }
+    return await ort.InferenceSession.create(bytes, {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "basic"
+    });
+  }
+
   async function ensureCoreSessions(options) {
+    if (coreUnavailableError) throw coreUnavailableError;
     if (sessionsPromise) return sessionsPromise;
     const ort = getOrt(options && options.ort);
     const baseUrl = resolveBaseUrl(options && options.baseUrl);
@@ -70,7 +109,7 @@
     }
 
     sessionsPromise = (async () => {
-      const [detBuf, recBuf, dictText] = await Promise.all([
+      const [detBuf, recBuf, dictText, preferWebGpu] = await Promise.all([
         fetch(`${baseUrl}PP-OCRv5_mobile_det_infer.onnx`).then((r) => {
           if (!r.ok) throw new Error(`HTTP ${r.status} loading PP-OCRv5 det`);
           return r.arrayBuffer();
@@ -82,13 +121,13 @@
         fetch(`${baseUrl}ppocrv5_dict.txt`).then((r) => {
           if (!r.ok) throw new Error(`HTTP ${r.status} loading ppocrv5_dict`);
           return r.text();
-        })
+        }),
+        canUseWebGpu()
       ]);
 
-      const sessOpts = { executionProviders: ["wasm"], graphOptimizationLevel: "basic" };
       const [detSess, recSess] = await Promise.all([
-        ort.InferenceSession.create(new Uint8Array(detBuf), sessOpts),
-        ort.InferenceSession.create(new Uint8Array(recBuf), sessOpts)
+        createOptimizedSession(ort, new Uint8Array(detBuf), preferWebGpu),
+        createOptimizedSession(ort, new Uint8Array(recBuf), preferWebGpu)
       ]);
 
       const dict = dictText.split(/\r?\n/);
@@ -98,9 +137,13 @@
         dict.push(" ");
       }
 
-      return { detSess, recSess, dict, ort, baseUrl };
+      return { detSess, recSess, dict, ort, baseUrl, preferWebGpu };
     })().catch((err) => {
       sessionsPromise = null;
+      const msg = err && err.message ? err.message : String(err || "");
+      if (/HTTP 404|Failed to fetch|ERR_FILE_NOT_FOUND|loading PP-OCRv5|not found/i.test(msg)) {
+        coreUnavailableError = err instanceof Error ? err : new Error(msg);
+      }
       throw err;
     });
 
@@ -108,6 +151,7 @@
   }
 
   async function ensureYoloSession(options) {
+    if (yoloUnavailableError) throw yoloUnavailableError;
     if (yoloPromise) return yoloPromise;
     const core = await ensureCoreSessions(options);
     yoloPromise = (async () => {
@@ -115,10 +159,13 @@
         if (!r.ok) throw new Error(`HTTP ${r.status} loading manga109 YOLO bubble model`);
         return r.arrayBuffer();
       });
-      const sessOpts = { executionProviders: ["wasm"], graphOptimizationLevel: "basic" };
-      return await core.ort.InferenceSession.create(new Uint8Array(yoloBuf), sessOpts);
+      return await createOptimizedSession(core.ort, new Uint8Array(yoloBuf), Boolean(core.preferWebGpu));
     })().catch((err) => {
       yoloPromise = null;
+      const msg = err && err.message ? err.message : String(err || "");
+      if (/HTTP 404|Failed to fetch|ERR_FILE_NOT_FOUND|loading manga109|not found/i.test(msg)) {
+        yoloUnavailableError = err instanceof Error ? err : new Error(msg);
+      }
       throw err;
     });
     return yoloPromise;
@@ -501,16 +548,17 @@
           }
         }
         const rectScore = rCnt > 0 ? meanRect / rCnt : 0;
-        const isVertCol = bh >= bw * 1.25 && bh / resizeRatio >= 40;
-        if (rectScore < (isVertCol ? 0.22 : boxThresh)) continue;
+        const isVertCol = bh >= bw * 1.25 && bh / resizeRatio >= 36;
+        if (rectScore < (isVertCol ? 0.19 : boxThresh)) continue;
 
         const area = bw * bh;
         const perim = 2 * (bw + bh);
         const offset = (area * unclipRatio) / Math.max(1, perim);
+        const vertExtraPad = isVertCol ? Math.max(2, bw * 0.28) : 0;
         const ox1 = Math.max(0, Math.round((minX - offset) / resizeRatio));
-        const oy1 = Math.max(0, Math.round((minY - offset) / resizeRatio));
+        const oy1 = Math.max(0, Math.round((minY - offset - vertExtraPad) / resizeRatio));
         const ox2 = Math.min(origW, Math.round((maxX + 1 + offset) / resizeRatio));
-        const oy2 = Math.min(origH, Math.round((maxY + 1 + offset) / resizeRatio));
+        const oy2 = Math.min(origH, Math.round((maxY + 1 + offset + vertExtraPad) / resizeRatio));
         if (ox2 - ox1 >= 6 && oy2 - oy1 >= 6) {
           boxes.push({
             x1: ox1,

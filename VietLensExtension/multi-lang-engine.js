@@ -25,6 +25,18 @@
     throw new Error("VietPhraseEngine must be loaded before multi-lang-engine.js");
   }
 
+  const sfxMod =
+    (root && root.VietLensSfxNormalizer) ||
+    (typeof require === "function"
+      ? (() => {
+          try {
+            return require("./engine/sfx-normalizer.js");
+          } catch {
+            return null;
+          }
+        })()
+      : null);
+
   const {
     VietPhraseEngine,
     containsHanzi,
@@ -435,7 +447,7 @@
     ["、", ", "], ["。", ". "], ["！", "! "], ["？", "? "],
     ["「", '"'], ["」", '"'], ["『", '"'], ["』", '"'],
     ["（", " ("], ["）", ") "], ["【", "["], ["】", "] "],
-    ["…", "..."], ["・", " · "], ["〜", "~"], ["～", "~"]
+    ["…", "…"], ["・", " · "], ["〜", "~"], ["～", "~"]
   ]);
 
   const JA_HONORIFIC_SUFFIXES = [
@@ -483,23 +495,27 @@
       return { loaded: this._loaded, count: this._dict.size };
     }
 
-    loadFromText(tsvText) {
+    loadFromText(tsvText, extTsvText) {
       this._dict.clear();
       this._maxLen = 1;
-      if (!tsvText) return;
-      const lines = tsvText.split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        const tab = line.indexOf("\t");
-        if (tab <= 0) continue;
-        const k = line.slice(0, tab).trim();
-        const v = line.slice(tab + 1).trim();
-        if (!k || !v) continue;
-        if (!this._dict.has(k)) {
-          this._dict.set(k, v);
-          if (k.length > this._maxLen) this._maxLen = k.length;
+      const loadOne = (raw) => {
+        if (!raw) return;
+        const lines = raw.split(/\r?\n/);
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          const tab = line.indexOf("\t");
+          if (tab <= 0) continue;
+          const k = line.slice(0, tab).trim();
+          const v = line.slice(tab + 1).trim();
+          if (!k || !v) continue;
+          if (!this._dict.has(k)) {
+            this._dict.set(k, v);
+            if (k.length > this._maxLen) this._maxLen = k.length;
+          }
         }
-      }
+      };
+      loadOne(extTsvText);
+      loadOne(tsvText);
       this._loaded = this._dict.size > 0;
     }
 
@@ -901,7 +917,11 @@
 
     _translateLine(line, glossMap, options) {
       const isThuanViet = resolveThuanVietMode(options);
-      const pre = this._preprocessPatterns(line);
+      const sfxPre =
+        sfxMod && typeof sfxMod.normalizeJapaneseSfx === "function"
+          ? sfxMod.normalizeJapaneseSfx(line, { useSentinels: true })
+          : line;
+      const pre = this._preprocessPatterns(sfxPre);
       const rawTokens = this._tokenizeJapanese(pre, glossMap);
 
       // Translate each token
@@ -1562,14 +1582,15 @@
       };
     }
 
-    loadFromTexts({ vpTsv, lnTsv, hvTsv, namesTsv, namesOverrideTsv, vpSmoothTsv, thuanVietTsv, thuanVietText, javiTsv, enviTsv }) {
+    loadFromTexts({ vpTsv, lnTsv, hvTsv, namesTsv, namesOverrideTsv, vpSmoothTsv, thuanVietTsv, thuanVietText, colloquialExtTsv, javiTsv, javiSfxExtTsv, enviTsv }) {
       this.zh.loadFromTexts(vpTsv, lnTsv, hvTsv, namesTsv, {
         namesOverrideTsv,
         vpSmoothTsv,
         thuanVietTsv,
-        thuanVietText
+        thuanVietText,
+        colloquialExtTsv
       });
-      if (javiTsv) this.ja.loadFromText(javiTsv);
+      if (javiTsv || javiSfxExtTsv) this.ja.loadFromText(javiTsv || "", javiSfxExtTsv || "");
       if (enviTsv) this.en.loadFromText(enviTsv);
       this._loaded = this.zh.stats.loaded || this.ja.stats.loaded || this.en.stats.loaded;
     }
@@ -1591,10 +1612,12 @@
           readGzipText("dict/names_override.tsv.gz").catch(() => ""),
           readGzipText("dict/vietphrase_smooth.tsv.gz").catch(() => ""),
           readGzipText("dict/thuanviet_override.tsv.gz").catch(() => ""),
+          readGzipText("dict/colloquial_ext.tsv.gz").catch(() => ""),
           readGzipText("dict/javi.tsv.gz").catch(() => ""),
+          readGzipText("dict/javi_sfx_ext.tsv.gz").catch(() => ""),
           readGzipText("dict/envi.tsv.gz").catch(() => "")
         ])
-          .then(([vpTsv, lnTsv, hvTsv, namesTsv, namesOverrideTsv, vpSmoothTsv, thuanVietTsv, javiTsv, enviTsv]) => {
+          .then(([vpTsv, lnTsv, hvTsv, namesTsv, namesOverrideTsv, vpSmoothTsv, thuanVietTsv, colloquialExtTsv, javiTsv, javiSfxExtTsv, enviTsv]) => {
             this.loadFromTexts({
               vpTsv,
               lnTsv,
@@ -1603,7 +1626,9 @@
               namesOverrideTsv,
               vpSmoothTsv,
               thuanVietTsv,
+              colloquialExtTsv,
               javiTsv,
+              javiSfxExtTsv,
               enviTsv
             });
           })

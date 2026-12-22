@@ -38,7 +38,15 @@
   "content_scripts": [
     {
       "matches": ["http://*/*", "https://*/*"],
-      "js": ["manga-utils.js", "content.js"],
+      "js": [
+        "engine/dom-chunker.js",
+        "manga/bubble-merger.js",
+        "manga/inpainter.js",
+        "manga/bubble-fitter.js",
+        "manga/typesetter.js",
+        "manga-utils.js",
+        "content.js"
+      ],
       "css": ["content.css"],
       "run_at": "document_idle"
     }

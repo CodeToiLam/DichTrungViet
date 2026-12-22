@@ -8,13 +8,18 @@
   }
   if (root && typeof root === "object") {
     root.VietLensMangaUtils = exportsObj;
+    root.MangaUtils = exportsObj;
+  }
+  if (typeof globalThis !== "undefined" && globalThis && typeof globalThis === "object") {
+    globalThis.VietLensMangaUtils = exportsObj;
+    globalThis.MangaUtils = exportsObj;
   }
 })(typeof globalThis !== "undefined" ? globalThis : this, function () {
   "use strict";
 
   const DEFAULT_TILE_TRIGGER_HEIGHT = 2400;
-  const DEFAULT_TILE_HEIGHT = 1600;
-  const DEFAULT_TILE_OVERLAP = 160;
+  const DEFAULT_TILE_HEIGHT = 1200;
+  const DEFAULT_TILE_OVERLAP = 240;
   const MIN_OCR_CONFIDENCE = 0.75;
 
   const HANZI_RE = /[\u4E00-\u9FFF]/;
@@ -22,7 +27,7 @@
   const CJK_OR_KANA_RE = /[\u3040-\u30FF\u4E00-\u9FFF]/;
   const DIMENSION_ONLY_RE = /\b\d+(?:\.\d+)?\s*[xX×*]\s*\d+(?:\.\d+)?(?:\s*[xX×*]\s*\d+(?:\.\d+)?)?\b/g;
 
-  const ECOMMERCE_HOST_RE = /(?:^|\.)(taobao\.com|1688\.com|tmall\.com|tmall\.hk|alicdn\.com|jd\.com|pinduoduo\.com|aliexpress\.com|alibaba\.com)$/i;
+  const ECOMMERCE_HOST_RE = /(?:^|\.)(?:taobao\.com|1688\.com|tmall\.com|tmall\.hk|alicdn\.com|tbcdn\.cn|jd\.com|360buyimg\.com|pinduoduo\.com|yangkeduo\.com|aliexpress\.com|alibaba\.com|suning\.com|dangdang\.com|vip\.com|shopee\.(?:com|vn|tw|sg|co\.th|co\.id|com\.my|ph|com\.br)|susercontent\.com|lazada\.(?:com|vn|sg|co\.th|co\.id|com\.my|com\.ph)|lzd\.co|tiki\.vn|sendo\.vn|amazon\.(?:com|co\.jp|co\.uk|de|fr|sg|com\.au)|ebay\.(?:com|co\.uk|de)|coupang\.com|rakuten\.co\.jp|shein\.com|temu\.com)$/i;
   const COMIC_HOST_RE = /(?:^|\.)(pixiv\.net|pximg\.net|mangadex\.org|webtoons\.com|bato\.to|manhuagui\.com|ac\.qq\.com|kuaikanmanhua\.com|colamanga\.com|shonenjumpplus\.com|comic-walker\.com|tonarinoyj\.jp|nicovideo\.jp|fanbox\.cc|x\.com|twitter\.com)$/i;
   const COMIC_HOST_KEYWORD_RE = /(?:manga|manhua|manhwa|webtoon|comic|nettruyen|truyenqq|cmanga|pixiv)/i;
 
@@ -2982,6 +2987,15 @@
           ) {
             continue;
           }
+          if (
+            typeof opts.hasDarkDividerWallFn === "function" &&
+            opts.imageRgba &&
+            opts.imgW > 0 &&
+            opts.imgH > 0 &&
+            opts.hasDarkDividerWallFn(opts.imageRgba, opts.imgW, opts.imgH, a.bbox, b.bbox, { normalized: true })
+          ) {
+            continue;
+          }
 
           const { iou, containment } = computeBoxOverlapMetrics(a.bbox, b.bbox);
           const hA = Math.max(1, a.bbox[2] - a.bbox[0]);
@@ -3042,10 +3056,39 @@
           const merged = Object.assign({}, a, {
             bbox: unionBox
           });
+          if (Array.isArray(a.text_bbox) && Array.isArray(b.text_bbox)) {
+            merged.text_bbox = [
+              Math.round(Math.min(a.text_bbox[0], b.text_bbox[0]) * 10) / 10,
+              Math.round(Math.min(a.text_bbox[1], b.text_bbox[1]) * 10) / 10,
+              Math.round(Math.max(a.text_bbox[2], b.text_bbox[2]) * 10) / 10,
+              Math.round(Math.max(a.text_bbox[3], b.text_bbox[3]) * 10) / 10
+            ];
+          } else if (Array.isArray(b.text_bbox) && !Array.isArray(a.text_bbox)) {
+            merged.text_bbox = b.text_bbox.slice(0, 4);
+          }
+          if (Array.isArray(a.ocrLineBoxes) || Array.isArray(b.ocrLineBoxes)) {
+            merged.ocrLineBoxes = []
+              .concat(Array.isArray(a.ocrLineBoxes) ? a.ocrLineBoxes : [])
+              .concat(Array.isArray(b.ocrLineBoxes) ? b.ocrLineBoxes : []);
+          }
+          if (Array.isArray(a._ocrLineBoxesFull) || Array.isArray(b._ocrLineBoxesFull)) {
+            merged._ocrLineBoxesFull = []
+              .concat(Array.isArray(a._ocrLineBoxesFull) ? a._ocrLineBoxesFull : [])
+              .concat(Array.isArray(b._ocrLineBoxesFull) ? b._ocrLineBoxesFull : []);
+          }
           if (isBlock) {
             merged.sourceText = mergeTextPair(a, b, true);
+            if (a.jp_text != null || b.jp_text != null) {
+              merged.jp_text = merged.sourceText;
+            }
             if (a.translatedText != null || b.translatedText != null) {
               merged.translatedText = mergeTranslatedPair(a, b);
+            }
+            if (a.raw_vi_text != null || b.raw_vi_text != null) {
+              merged.raw_vi_text = merged.translatedText;
+            }
+            if (a.final_vi_text != null || b.final_vi_text != null) {
+              merged.final_vi_text = merged.translatedText;
             }
           } else {
             merged.text = mergeTextPair(a, b, false);
@@ -3334,8 +3377,24 @@
     return hParts.length >= 2 ? hParts : [group];
   }
 
-  function clusterOcrLinesToBubbles(ocrLines, detectedBubbles, sourceLang) {
+  function clusterOcrLinesToBubbles(ocrLines, detectedBubbles, sourceLang, options) {
     if (!Array.isArray(ocrLines) || ocrLines.length === 0) return [];
+    const clusterOpts = options || {};
+    const dividerWallFn =
+      typeof clusterOpts.hasDarkDividerWallFn === "function" &&
+      clusterOpts.imageRgba &&
+      clusterOpts.imgW > 0 &&
+      clusterOpts.imgH > 0
+        ? (boxA, boxB) =>
+            clusterOpts.hasDarkDividerWallFn(
+              clusterOpts.imageRgba,
+              clusterOpts.imgW,
+              clusterOpts.imgH,
+              boxA,
+              boxB,
+              { normalized: true }
+            )
+        : null;
 
     const withAttachedPunct = attachOrphanPunctuationToLines(ocrLines);
     const filteredLines = filterOcrLines(withAttachedPunct, {
@@ -3392,7 +3451,11 @@
       : mergeOverlappingAndAdjacentBoxes(rawMapped, {
           iouThreshold: 0.3,
           containmentThreshold: 0.6,
-          mergeAdjacentSameRow: false
+          mergeAdjacentSameRow: false,
+          imageRgba: clusterOpts.imageRgba,
+          imgW: clusterOpts.imgW,
+          imgH: clusterOpts.imgH,
+          hasDarkDividerWallFn: clusterOpts.hasDarkDividerWallFn
         });
 
     const validLines = suppressRubyFuriganaLines(
@@ -3472,11 +3535,12 @@
               }
             } else if (isVertGroup) {
               const unionH = Math.max(4, union[2] - union[0]);
-              const maxHorizGap = Math.max(12, Math.min(22, avgColW * 0.6));
-              const alignedTop = Math.abs(union[0] - b[0]) <= Math.max(unionH, candH) * 0.38;
+              const maxHorizGap = Math.max(16, Math.min(34, avgColW * 0.95));
+              const alignedTop = Math.abs(union[0] - b[0]) <= Math.max(unionH, candH) * 0.45;
+              const maxColVertGap = Math.max(24, avgColW * 0.85);
               if (
-                (alignedTop && vertOverlap > Math.min(unionH, candH) * 0.45 && horizGap <= maxHorizGap) ||
-                (horizOverlap > Math.min(avgColW, candW) * 0.45 && vertGap <= 18)
+                (alignedTop && vertOverlap > Math.min(unionH, candH) * 0.35 && horizGap <= maxHorizGap) ||
+                (horizOverlap > Math.min(avgColW, candW) * 0.4 && vertGap <= maxColVertGap)
               ) {
                 shouldMerge = true;
               }
@@ -3534,6 +3598,15 @@
                     break;
                   }
                 }
+              }
+            }
+          }
+
+          if (shouldMerge && dividerWallFn) {
+            for (let g = 0; g < group.length; g++) {
+              if (dividerWallFn(group[g].bbox, b)) {
+                shouldMerge = false;
+                break;
               }
             }
           }
@@ -3717,7 +3790,11 @@
     const mergedFinalized = mergeOverlappingAndAdjacentBoxes(finalized, {
       iouThreshold: 0.3,
       containmentThreshold: 0.6,
-      mergeAdjacentSameRow: true
+      mergeAdjacentSameRow: true,
+      imageRgba: clusterOpts.imageRgba,
+      imgW: clusterOpts.imgW,
+      imgH: clusterOpts.imgH,
+      hasDarkDividerWallFn: clusterOpts.hasDarkDividerWallFn
     }).map((b) => {
       const cleaned = Object.assign({}, b);
       delete cleaned._bubbleIdx;
@@ -4617,6 +4694,78 @@
     };
   }
 
+  /**
+   * Detect blank/tiny inline placeholder URIs commonly placed on lazy-loaded webtoon images.
+   */
+  function isPlaceholderImageUrl(url) {
+    const s = String(url || "").trim();
+    if (!s) return true;
+    if (/^data:image\/(gif|svg\+xml|x-icon)/i.test(s) && s.length < 2048) return true;
+    if (/^(about:blank|javascript:)/i.test(s)) return true;
+    return false;
+  }
+
+  /**
+   * Resolve the real image URL from an `<img>` element or plain attribute map, preferring
+   * live `currentSrc`/`src` unless blank/placeholder, then checking lazy-load CDN attributes.
+   */
+  function resolveImageSourceUrl(imgOrAttrs, baseHref) {
+    if (!imgOrAttrs || typeof imgOrAttrs !== "object") return "";
+    const readAttr = (name) => {
+      if (typeof imgOrAttrs.getAttribute === "function") {
+        return String(imgOrAttrs.getAttribute(name) || "").trim();
+      }
+      return String(imgOrAttrs[name] || "").trim();
+    };
+    const candidates = [
+      String(imgOrAttrs.currentSrc || "").trim(),
+      String(imgOrAttrs.src || "").trim(),
+      readAttr("data-src"),
+      readAttr("data-original"),
+      readAttr("data-lazy-src"),
+      readAttr("data-actualsrc"),
+      readAttr("data-url")
+    ];
+    let picked = "";
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      if (!c || isPlaceholderImageUrl(c)) continue;
+      picked = c;
+      break;
+    }
+    if (!picked) return "";
+    if (/^(https?:|data:|blob:)/i.test(picked)) return picked;
+    if (picked.startsWith("//")) {
+      const proto = baseHref && /^http:/i.test(baseHref) ? "http:" : "https:";
+      return proto + picked;
+    }
+    if (baseHref) {
+      try {
+        return new URL(picked, baseHref).href;
+      } catch {
+        return picked;
+      }
+    }
+    return picked;
+  }
+
+  /**
+   * Returns true when `imgUrl` is a remote HTTP(S) image from a different origin than `pageUrl`,
+   * meaning `<canvas>.getImageData()` may hit `SecurityError: Tainted canvas` without background fetch.
+   */
+  function isCrossOriginImageUrl(imgUrl, pageUrl) {
+    const s = String(imgUrl || "").trim();
+    if (!s || /^data:|^blob:/i.test(s)) return false;
+    try {
+      const u = new URL(s, pageUrl || undefined);
+      if (!pageUrl) return /^https?:/i.test(u.protocol);
+      const p = new URL(pageUrl);
+      return u.origin !== p.origin;
+    } catch {
+      return false;
+    }
+  }
+
   return {
     DEFAULT_TILE_TRIGGER_HEIGHT,
     DEFAULT_TILE_HEIGHT,
@@ -4670,6 +4819,9 @@
     normalizeChapterKey,
     updateChapterContext,
     formatChapterContextPrompt,
-    generateDeviceId
+    generateDeviceId,
+    isPlaceholderImageUrl,
+    resolveImageSourceUrl,
+    isCrossOriginImageUrl
   };
 });

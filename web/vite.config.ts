@@ -6,6 +6,9 @@ export default defineConfig({
   root: import.meta.dirname,
   plugins: [react(), tailwindcss()],
   server: {
+    host: "0.0.0.0",
+    port: 3000,
+    allowedHosts: true,
     hmr: false
   },
   build: {

@@ -6,9 +6,9 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
-    "start": "node server.ts",
+    "start": "tsx server.ts",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/manga-utils.test.ts tests/vietphrase-engine.test.ts tests/multi-lang-engine.test.ts tests/mt-utils.test.ts ../cloudflare-worker/src/license-core.test.ts"
+    "test": "tsx --test tests/manga-utils.test.ts tests/vietphrase-engine.test.ts tests/multi-lang-engine.test.ts tests/mt-utils.test.ts tests/engine-v3.test.ts tests/manga-pipeline.test.ts tests/sfx-colloquial.test.ts tests/translation-pipeline.test.ts tests/manga-debug-polish.test.ts ../cloudflare-worker/src/license-core.test.ts"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",

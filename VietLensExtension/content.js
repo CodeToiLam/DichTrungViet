@@ -1108,9 +1108,15 @@
     }
   }
 
+  var activeDomScanTask = null;
+
   function startPageTranslation() {
     pageActive = true;
     hydrateMemoryCacheFromIdb();
+    if (activeDomScanTask && typeof activeDomScanTask.cancel === "function") {
+      activeDomScanTask.cancel();
+      activeDomScanTask = null;
+    }
     if (originalTitle && !shouldSkipText(originalTitle)) {
       enqueueEntry(
         {
@@ -1129,6 +1135,46 @@
       );
     }
 
+    var chunker = typeof globalThis !== "undefined" ? globalThis.VietLensDOMChunker : null;
+    if (chunker && typeof chunker.scanRootInChunks === "function" && document.body) {
+      activeDomScanTask = chunker.scanRootInChunks(
+        document.body,
+        {
+          isSkippedElement: isSkippedElement,
+          onElement: function (el) {
+            registerTooltipAttributes(el, false);
+            if (BLOCK_TAGS.has(el.tagName) || el.tagName === "A") {
+              tryRegisterInlineBlockGroup(el, false);
+            }
+            if (el.shadowRoot) {
+              observeShadowRoot(el.shadowRoot);
+              scanTextRoot(el.shadowRoot, false);
+            }
+          },
+          onTextNode: function (node) {
+            registerTextNode(node, false);
+          }
+        },
+        {
+          budgetMs: 8,
+          maxPerSlice: 220,
+          onComplete: function () {
+            activeDomScanTask = null;
+            if (!pageActive) return;
+            for (var i = 0; i < allEntries.length; i++) {
+              var entry = allEntries[i];
+              if (entry.translated) {
+                applyEntryDisplay(entry);
+              } else if (!entry.queued && entry.parentEl) {
+                textObserver.observe(entry.parentEl);
+              }
+            }
+          }
+        }
+      );
+      return allEntries.length;
+    }
+
     scanTextRoot(document.body, false);
 
     for (var i = 0; i < allEntries.length; i++) {
@@ -1144,6 +1190,10 @@
 
   function stopPageTranslation() {
     pageActive = false;
+    if (activeDomScanTask && typeof activeDomScanTask.cancel === "function") {
+      activeDomScanTask.cancel();
+      activeDomScanTask = null;
+    }
     pendingBySource.clear();
     applyAllDisplayModes();
   }
@@ -1378,13 +1428,15 @@
       text = text.toUpperCase();
     }
 
-    var isTinyBox = boxW < 48 || boxH < 40;
-    var isSmallBox = boxW < 76 || boxH < 56;
-    var minFont = isTinyBox ? 4.5 : isSmallBox ? 4.8 : 5.5;
+    var isTinyBox = boxW < 42 || boxH < 34;
+    var isSmallBox = boxW < 72 || boxH < 52;
+    // Keep normal speech bubbles readable instead of collapsing to 4.5-5.5px tiny lettering
+    var hardMinFont = isTinyBox ? 5.5 : 7.0;
+    var minFont = isTinyBox ? 6.0 : isSmallBox ? 8.0 : 9.5;
     var maxCapScale = Number(opts.maxCapScale) > 0 ? Number(opts.maxCapScale) : 1;
-    var maxCap = Math.max(14, Math.min(28, boxH * 0.28 * maxCapScale));
+    var maxCap = Math.max(18, Math.min(30, boxH * 0.34 * maxCapScale));
     var maxFont = Math.max(minFont, Math.min(maxCap, initialFontPx));
-    var paddingRatio = opts.paddingRatio != null ? Number(opts.paddingRatio) : isSmallBox ? 0.08 : 0.06;
+    var paddingRatio = opts.paddingRatio != null ? Number(opts.paddingRatio) : isSmallBox ? 0.07 : 0.055;
     var minPadPx = isTinyBox ? 1 : 2;
     var padX = Math.max(minPadPx, Math.round(boxW * paddingRatio));
     var padY = Math.max(minPadPx, Math.round(boxH * paddingRatio));
@@ -1418,32 +1470,41 @@
     };
 
     var utils = globalThis.VietLensMangaUtils;
+    var typesetterMod = globalThis.VietLensTypesetter;
     if (
       ctx &&
-      utils &&
-      typeof utils.layoutTextInBubbleContour === "function" &&
-      (Array.isArray(opts.contourLocalPx) && opts.contourLocalPx.length >= 3 || opts.useOvalProfile)
+      ((typesetterMod && typeof typesetterMod.layoutContourAwareVietnamese === "function") ||
+        (utils && typeof utils.layoutTextInBubbleContour === "function")) &&
+      ((Array.isArray(opts.contourLocalPx) && opts.contourLocalPx.length >= 3) || opts.useOvalProfile)
     ) {
       var contourPoly =
         Array.isArray(opts.contourLocalPx) && opts.contourLocalPx.length >= 3
           ? opts.contourLocalPx
-          : typeof utils.generateEllipseContour === "function"
+          : typesetterMod && typeof typesetterMod.generateShapeContour === "function"
+          ? typesetterMod.generateShapeContour("ellipse", boxW, boxH)
+          : utils && typeof utils.generateEllipseContour === "function"
           ? utils.generateEllipseContour(boxW, boxH)
           : null;
       if (contourPoly) {
-        var cRes = utils.layoutTextInBubbleContour(
-          contourPoly,
-          text,
-          function (str, fs) {
-            ctx.font = fontStyle + " " + fontWeight + " " + fs.toFixed(1) + "px " + fontFamily;
-            return ctx.measureText(str).width;
-          },
-          {
-            minFont: Math.max(6.5, minFont),
-            maxFont: maxFont,
-            linePitch: 1.2
+        var measureContourFn = function (str, fs) {
+          ctx.font = fontStyle + " " + fontWeight + " " + fs.toFixed(1) + "px " + fontFamily;
+          return ctx.measureText(str).width;
+        };
+        var layoutOpts = {
+          minFont: Math.max(6.5, minFont),
+          maxFont: maxFont,
+          linePitch: 1.2
+        };
+        var cRes =
+          typesetterMod && typeof typesetterMod.layoutContourAwareVietnamese === "function"
+            ? typesetterMod.layoutContourAwareVietnamese(contourPoly, text, measureContourFn, layoutOpts)
+            : null;
+        if ((!cRes || cRes.overflowed) && utils && typeof utils.layoutTextInBubbleContour === "function") {
+          var legacyRes = utils.layoutTextInBubbleContour(contourPoly, text, measureContourFn, layoutOpts);
+          if (legacyRes && Array.isArray(legacyRes.lines) && legacyRes.lines.length > 0 && (!cRes || legacyRes.fontSize >= cRes.fontSize)) {
+            cRes = legacyRes;
           }
-        );
+        }
         if (cRes && Array.isArray(cRes.lines) && cRes.lines.length > 0) {
           var chosenFs = Math.max(minFont, Math.min(maxFont, cRes.fontSize));
           div.style.padding = "0px";
@@ -1505,13 +1566,20 @@
       bestWrapped = applyCandidate(best);
     }
 
-    // Never expand overlay box outside original text/bubble bounds; tighten line-height if very dense
+    // Never expand overlay box outside original text/bubble bounds; if dense at minFont, retry down to hardMinFont
     if (!fitsBox(best)) {
+      var fallbackFont = minFont;
       bestWrapped = applyCandidate(minFont);
-      div.style.fontSize = minFont.toFixed(1) + "px";
-      div.style.lineHeight = "1.12";
+      if (!fitsBox(minFont) && hardMinFont < minFont) {
+        fallbackFont = hardMinFont;
+        bestWrapped = applyCandidate(hardMinFont);
+      }
+      best = fallbackFont;
+      div.style.fontSize = fallbackFont.toFixed(1) + "px";
+      div.style.lineHeight = "1.14";
     }
 
+    div.setAttribute("data-font-size", best.toFixed(1));
     return bestWrapped;
   }
 
@@ -1688,7 +1756,7 @@
     var imgH = rect.height || 800;
     var utils = globalThis.VietLensMangaUtils;
     var drawnBubbleMasks = new Map();
-    var targetComicFontPx = Math.max(12.5, Math.min(17.5, Math.round(imgW * 0.0145 * 10) / 10));
+    var targetComicFontPx = Math.max(14.5, Math.min(24, Math.round(imgW * 0.0185 * 10) / 10));
 
     // Track occupied bubble boxes so SFX callout labels never overlap speech bubbles
     var occupiedBboxes = [];
@@ -1713,7 +1781,14 @@
       var text = String(b.translatedText || "").trim();
       if (!text) continue;
 
-      var isEcommerceBlock = b.imageSceneMode === "ecommerce" || settings.imageMode === "ecommerce";
+      var pageSceneAuto =
+        utils && typeof utils.resolveImageSceneMode === "function"
+          ? utils.resolveImageSceneMode(settings.imageMode || "auto", window.location.href, settings.sourceLang, settings.readingMode)
+          : "ecommerce";
+      var isEcommerceBlock =
+        b.imageSceneMode === "ecommerce" ||
+        settings.imageMode === "ecommerce" ||
+        (b.imageSceneMode !== "comic" && settings.imageMode !== "comic" && pageSceneAuto === "ecommerce");
       var isScream = !isSfx && !isEcommerceBlock && boxType === "scream";
       var isWhisper = !isSfx && !isEcommerceBlock && boxType === "whisper";
       var isDialogueShape = !isSfx && !isEcommerceBlock && boxType !== "narration" && boxType !== "banner";
@@ -1727,18 +1802,28 @@
         b.isSolidBubble === false &&
         boxType !== "narration" &&
         boxType !== "banner";
-      var hasBubbleBounds = b.inBubble && Array.isArray(b.bubbleBbox) && b.bubbleBbox.length >= 4;
-      var bubbleAreaPct = hasBubbleBounds
-        ? ((b.bubbleBbox[2] - b.bubbleBbox[0]) * (b.bubbleBbox[3] - b.bubbleBbox[1])) / 10000
+      var hasBubbleBounds =
+        (b.inBubble && Array.isArray(b.bubbleBbox) && b.bubbleBbox.length >= 4) ||
+        (Array.isArray(b.bubble_bbox) && b.bubble_bbox.length >= 4);
+      var effectiveBubbleBbox =
+        Array.isArray(b.bubble_bbox) && b.bubble_bbox.length >= 4
+          ? b.bubble_bbox
+          : Array.isArray(b.bubbleBbox) && b.bubbleBbox.length >= 4
+          ? b.bubbleBbox
+          : null;
+      var bubbleAreaPct = hasBubbleBounds && effectiveBubbleBbox
+        ? ((effectiveBubbleBbox[2] - effectiveBubbleBbox[0]) * (effectiveBubbleBbox[3] - effectiveBubbleBbox[1])) / 10000
         : 0;
+      var textSrcBox = Array.isArray(b.text_bbox) && b.text_bbox.length >= 4 ? b.text_bbox : b.bbox;
       var textAreaPct = Math.max(
         0.5,
-        ((b.bbox[2] - b.bbox[0]) * (b.bbox[3] - b.bbox[1])) / 10000
+        ((textSrcBox[2] - textSrcBox[0]) * (textSrcBox[3] - textSrcBox[1])) / 10000
       );
       var isCompactEnclosedBubble =
         hasBubbleBounds &&
-        bubbleAreaPct <= (b.isDarkBubble ? 14 : 28) &&
-        bubbleAreaPct <= textAreaPct * (b.isDarkBubble ? 3.2 : 6.0);
+        bubbleAreaPct <= (b.isDarkBubble ? 14 : 32) &&
+        bubbleAreaPct <= textAreaPct * (b.isDarkBubble ? 3.6 : 7.5);
+      var isFlatPaperBubble = b.isSolidBubble === true || b.isFlatPaper === true || (!b.isDarkBubble && isCompactEnclosedBubble);
       var hasFullBubbleMask =
         !hasCanvasWipe &&
         !isUnboxedArtworkText &&
@@ -1746,14 +1831,25 @@
         isCompactEnclosedBubble &&
         (!b.isDarkBubble || Array.isArray(b.bubbleContour));
 
-      var renderBbox = b.bbox;
+      // Separate erase region (`text_bbox`) from layout/centering region (`bubble_bbox`):
+      // for comic bubbles, always typeset inside the roomy bubble interior rather than a skinny vertical column!
+      var isSingleUtteranceBubble = (Number(b.bubbleClusterCount) || 1) <= 1;
+      var renderBbox =
+        !isSfx && !isEcommerceBlock && isDialogueShape && effectiveBubbleBbox && isCompactEnclosedBubble && isSingleUtteranceBubble
+          ? [
+              effectiveBubbleBbox[0] + Math.max(2, (effectiveBubbleBbox[2] - effectiveBubbleBbox[0]) * 0.08),
+              effectiveBubbleBbox[1] + Math.max(2, (effectiveBubbleBbox[3] - effectiveBubbleBbox[1]) * 0.1),
+              effectiveBubbleBbox[2] - Math.max(2, (effectiveBubbleBbox[2] - effectiveBubbleBbox[0]) * 0.08),
+              effectiveBubbleBbox[3] - Math.max(2, (effectiveBubbleBbox[3] - effectiveBubbleBbox[1]) * 0.1)
+            ]
+          : b.bbox;
       var sharedMaskEntry = null;
       if (isSfx && utils && typeof utils.computeSfxAnnotationPlacement === "function") {
         renderBbox = utils.computeSfxAnnotationPlacement(b.bbox, occupiedBboxes, text.length);
         occupiedBboxes.push(renderBbox);
       } else if (hasFullBubbleMask) {
         // Draw solid border-hugging mask covering the whole speech bubble interior ONCE
-        var bb = b.bubbleBbox;
+        var bb = effectiveBubbleBbox;
         var maskKey = bb.join(",");
         if (drawnBubbleMasks.has(maskKey)) {
           sharedMaskEntry = drawnBubbleMasks.get(maskKey);
@@ -1899,6 +1995,22 @@
         ? "vl-bubble-dialogue vl-box-whisper"
         : "vl-bubble-dialogue vl-box-normal";
 
+      // Unified render styling: only apply contrast outline stroke when background is genuinely dark/non-flat artwork
+      var useOutlineStroke = isSfx || (!isFlatPaperBubble && (hasTeleaWipe || isUnboxedArtworkText));
+      var renderBranch = isSfx
+        ? "sfx"
+        : isEcommerceBlock
+        ? "ecommerce-banner"
+        : hasCanvasWipe
+        ? "canvas-wiped-flat"
+        : hasTeleaWipe
+        ? (useOutlineStroke ? "telea-wiped-stroke" : "telea-wiped-flat")
+        : isUnboxedArtworkText
+        ? (useOutlineStroke ? "artwork-stroke" : "flat-bubble")
+        : hasFullBubbleMask
+        ? "masked-flat"
+        : "dialogue-flat";
+
       div.className =
         "vl-ext-img-bubble " +
         shapeClass +
@@ -1910,9 +2022,12 @@
           ? " vl-bubble-artwork-backdrop"
           : hasFullBubbleMask
           ? " vl-bubble-masked-text"
-          : "");
+          : "") +
+        (useOutlineStroke ? " vl-bubble-outline-stroke" : " vl-bubble-no-stroke");
       div.setAttribute("data-vl-skip", "1");
       div.setAttribute("data-darkreader-ignore", "1");
+      div.setAttribute("data-render-branch", renderBranch);
+      if (b.id != null) div.setAttribute("data-block-id", String(b.id));
       div.style.left = leftPct.toFixed(2) + "%";
       div.style.top = topPct.toFixed(2) + "%";
       div.style.width = widthPct.toFixed(2) + "%";
@@ -1982,24 +2097,26 @@
 
       var lineCount = Math.max(1, Number(b.lineCount) || 1);
       var sourceLineH = boxH / lineCount;
-      var areaEst = Math.sqrt((boxW * boxH) / Math.max(10, text.length * 0.95));
+      var areaEst = Math.sqrt((boxW * boxH) / Math.max(8, text.length * 0.85));
       var baseInitial = isDialogueShape
-        ? Math.max(11.5, Math.min(targetComicFontPx, Math.max(targetComicFontPx * 0.9, Math.min(sourceLineH * 0.72, areaEst))))
+        ? Math.max(12.5, Math.min(targetComicFontPx, Math.max(areaEst, Math.min(sourceLineH * 0.8, targetComicFontPx))))
         : Math.max(10.5, Math.min(26, Math.max(sourceLineH * 0.72, areaEst)));
       var initialFont = isScream
-        ? Math.min(isDialogueShape ? 22 : 30, baseInitial * 1.18)
+        ? Math.min(isDialogueShape ? 24 : 30, baseInitial * 1.1)
         : isWhisper
-        ? Math.max(8.5, baseInitial * 0.88)
+        ? Math.max(9.5, baseInitial * 0.92)
         : isSfx
         ? Math.max(11, Math.min(18, baseInitial * 0.95))
         : baseInitial;
       var wrappedText = fitBubbleTypography(div, inner, boxW, boxH, initialFont, text, {
         uppercase: isScream,
-        maxCapScale: isScream ? 1.2 : 1,
+        maxCapScale: isScream ? 1.15 : 1,
         contourLocalPx: contourLocalPx,
         useOvalProfile: !isSfx && !isEcommerceBlock && isDialogueShape && (hasCanvasWipe || hasFullBubbleMask),
-        paddingRatio: isSfx || isUnboxedArtworkText ? 0.04 : hasCanvasWipe ? 0.025 : hasFullBubbleMask ? 0.04 : shapeClass.indexOf("vl-bubble-dialogue") !== -1 ? 0.09 : undefined
+        paddingRatio: isSfx || isUnboxedArtworkText ? 0.04 : hasCanvasWipe ? 0.03 : hasFullBubbleMask ? 0.04 : shapeClass.indexOf("vl-bubble-dialogue") !== -1 ? 0.08 : undefined
       });
+      b.font_size = Number(div.getAttribute("data-font-size")) || Math.round(initialFont * 10) / 10;
+      b.render_branch = renderBranch;
       if (b.sourceText) {
         (function (bubbleEl, spanEl, origTxt, trTxt) {
           var showingOrig = false;
@@ -2009,6 +2126,30 @@
             spanEl.textContent = showingOrig ? origTxt : trTxt;
           });
         })(div, inner, b.sourceText, wrappedText || (isScream ? text.toUpperCase() : text));
+      }
+    }
+
+    // Update debug map with final rendered font_size and render_branch when debug mode is enabled
+    if (state.debugArtifacts && typeof state.debugArtifacts === "object") {
+      try {
+        var existingMap = JSON.parse(state.debugArtifacts["02_debug_map.json"] || "[]");
+        var byBlockId = new Map();
+        for (var bi = 0; bi < state.blocks.length; bi++) {
+          var sb = state.blocks[bi];
+          if (sb) byBlockId.set(String(sb.id != null ? sb.id : bi), sb);
+        }
+        var updatedMap = existingMap.map(function (row) {
+          var match = byBlockId.get(String(row.id));
+          if (!match) return row;
+          return Object.assign({}, row, {
+            font_size: match.font_size != null ? match.font_size : row.font_size,
+            render_branch: match.render_branch || row.render_branch
+          });
+        });
+        state.debugArtifacts["02_debug_map.json"] = JSON.stringify(updatedMap, null, 2);
+        globalThis.__VIETLENS_LAST_DEBUG__ = state.debugArtifacts;
+      } catch (_dbgErr) {
+        // Non-fatal debug serialization error
       }
     }
   }
@@ -2107,6 +2248,7 @@
   }
 
   function trackImage(img) {
+    if (!img) return null;
     var curSrc = img.currentSrc || img.src || "";
     if (trackedImages.has(img)) {
       var existing = trackedImages.get(img);
@@ -2292,7 +2434,30 @@
       return;
     }
 
-    var imgUrl = img.currentSrc || img.src || "";
+    var _mangaUtils =
+      (typeof globalThis !== "undefined" && globalThis.VietLensMangaUtils) ||
+      (typeof MangaUtils !== "undefined" && MangaUtils ? MangaUtils : null);
+    var imgUrl = "";
+    try {
+      if (_mangaUtils && typeof _mangaUtils.resolveImageSourceUrl === "function") {
+        imgUrl = _mangaUtils.resolveImageSourceUrl(img, window.location.href);
+      } else if (img) {
+        var readFallbackAttr = function (name) {
+          return typeof img.getAttribute === "function" ? img.getAttribute(name) || "" : "";
+        };
+        imgUrl =
+          img.currentSrc ||
+          img.src ||
+          readFallbackAttr("data-src") ||
+          readFallbackAttr("data-original") ||
+          readFallbackAttr("data-lazy-src") ||
+          readFallbackAttr("data-actualsrc") ||
+          readFallbackAttr("data-url") ||
+          "";
+      }
+    } catch (_urlErr) {
+      imgUrl = (img && (img.currentSrc || img.src)) || "";
+    }
     if (!imgUrl) {
       if (onDone) onDone();
       return;
@@ -2303,15 +2468,37 @@
       Array.isArray(state.blocks) &&
       state.blocks.length > 0;
     var capturedBase64 = reuseLayer1Layout ? null : captureImageAsJpegBase64(img);
+    var needsBackgroundFetch = false;
+    try {
+      needsBackgroundFetch =
+        !reuseLayer1Layout &&
+        !capturedBase64 &&
+        (_mangaUtils && typeof _mangaUtils.isCrossOriginImageUrl === "function"
+          ? _mangaUtils.isCrossOriginImageUrl(imgUrl, window.location.href)
+          : /^https?:/i.test(imgUrl));
+    } catch (_corsErr) {
+      needsBackgroundFetch = !reuseLayer1Layout && !capturedBase64 && /^https?:/i.test(imgUrl);
+    }
 
     state.src = imgUrl;
     state.queued = false;
     state.loading = true;
-    state.progressText = reuseLayer1Layout ? "Đang tinh chỉnh AI..." : "Đang chuẩn bị ảnh...";
-    syncImageLayerPosition(img, state);
-    updateImageToolbar(state);
+    state.progressText = reuseLayer1Layout
+      ? "Đang tinh chỉnh AI..."
+      : needsBackgroundFetch
+        ? "Đang tải ảnh gốc qua nền..."
+        : "Đang chuẩn bị ảnh...";
+    try {
+      syncImageLayerPosition(img, state);
+      updateImageToolbar(state);
+    } catch (_uiErr) {
+      // Non-fatal UI sync error; keep request going
+    }
 
     var settled = false;
+    var startedAtMs = Date.now();
+    var HARD_IMAGE_DEADLINE_MS = 95000;
+    var IDLE_IMAGE_TIMEOUT_MS = 45000;
     var finishWithError = function (errMsg) {
       if (settled) return;
       settled = true;
@@ -2330,9 +2517,15 @@
     var armWatchdog = function () {
       if (settled) return;
       if (state.watchdogTimer) clearTimeout(state.watchdogTimer);
+      var remainingHardMs = HARD_IMAGE_DEADLINE_MS - (Date.now() - startedAtMs);
+      if (remainingHardMs <= 0) {
+        finishWithError("Dịch ảnh quá thời gian phản hồi (95s). Đã dừng để tránh treo hàng đợi — hãy thử lại.");
+        return;
+      }
+      var waitMs = Math.min(IDLE_IMAGE_TIMEOUT_MS, remainingHardMs);
       state.watchdogTimer = setTimeout(function () {
-        finishWithError("Dịch ảnh quá thời gian phản hồi (120s). Hãy kiểm tra kết nối hoặc bấm thử lại.");
-      }, 120000);
+        finishWithError("Dịch ảnh quá thời gian phản hồi. Hãy kiểm tra kết nối hoặc bấm thử lại.");
+      }, waitMs);
     };
     state.resetWatchdog = armWatchdog;
     armWatchdog();
@@ -2344,6 +2537,7 @@
           imgUrl: imgUrl,
           imageBase64: capturedBase64 || undefined,
           mimeType: capturedBase64 ? "image/jpeg" : undefined,
+          needsBackgroundFetch: needsBackgroundFetch,
           pageUrl: window.location.href,
           styleProfile: settings.styleProfile,
           readingMode: settings.readingMode || "thuanviet",
@@ -2391,65 +2585,89 @@
             if (onDone) onDone();
             return;
           }
-          ensureComicFontsLoaded(resp.availableFonts);
-          state.blocks = Array.isArray(resp.blocks) ? resp.blocks : [];
-          state.cleanOverlays = Array.isArray(resp.cleanOverlays) ? resp.cleanOverlays : [];
-          if (state._decodedCleanPatches) state._decodedCleanPatches.clear();
-          state.layerTag = resp.fallbackFromLayer2
-            ? "Lớp 1 · Fallback"
-            : resp.layer === 2
-            ? "Lớp 2 · AI"
-            : "Lớp 1 · Offline";
-          state.translated = true;
-          state.showOverlay = true;
-          syncImageLayerPosition(img, state);
-          renderImageBubbles(img, state);
-          updateImageToolbar(state);
-          if (resp.debugStats) {
-            console.info("[VietLens Image]", resp.debugStats);
-          } else {
-            console.info("[VietLens Image]", {
-              fromCache: Boolean(resp.fromCache),
-              layer: resp.layer,
-              finalBlocks: state.blocks.length
-            });
-          }
-          if (resp.visionFallbackError) {
-            console.warn("[VietLens][VisionFallback]", resp.visionFallbackError);
-          }
-          if (resp.fallbackFromLayer2) {
-            showToast("AI Lớp 2 tạm lỗi/mất mạng — đã giữ bản dịch Lớp 1 Offline.", 3200);
-          } else if (resp.missingZhPack && state.blocks.length === 0) {
-            showToast(
-              "Windows chưa cài gói OCR tiếng Trung (zh-CN). Hãy chạy Add-WindowsCapability Language.OCR~~~zh-CN~0.0.1.0.",
-              4500
-            );
-          } else if (state.blocks.length === 0) {
-            showToast("Không phát hiện thoại ngoại ngữ trong ảnh này.", 2500);
-          } else if (resp.quota && typeof resp.quota.remaining === "number") {
-            showToast(
-              "Lớp 1 Offline · Còn " + resp.quota.remaining + "/" + resp.quota.limit + " lượt ảnh miễn phí hôm nay.",
-              2600
-            );
-          }
-          if (state.pendingNextSrc) {
-            var nextLazySrc = state.pendingNextSrc;
-            state.pendingNextSrc = "";
-            if ((img.currentSrc || img.src || "") === nextLazySrc && nextLazySrc !== state.src) {
-              state.src = nextLazySrc;
-              state.translated = false;
-              state.blocks = [];
-              if (settings.mangaAutoTranslate && isEligibleMangaImage(img)) {
-                enqueueMangaAutoImage(img);
+          try {
+            ensureComicFontsLoaded(resp.availableFonts);
+            state.blocks = Array.isArray(resp.blocks) ? resp.blocks : [];
+            state.cleanOverlays = Array.isArray(resp.cleanOverlays) ? resp.cleanOverlays : [];
+            state.debugArtifacts = resp.debugArtifacts || null;
+            if (state.debugArtifacts) {
+              globalThis.__VIETLENS_LAST_DEBUG__ = state.debugArtifacts;
+              console.info("[VietLens DebugArtifacts]", {
+                files: Object.keys(state.debugArtifacts),
+                hint: "window.__VIETLENS_LAST_DEBUG__"
+              });
+            }
+            if (state._decodedCleanPatches) state._decodedCleanPatches.clear();
+            state.layerTag = resp.fallbackFromLayer2
+              ? "Lớp 1 · Fallback"
+              : resp.layer === 2
+              ? "Lớp 2 · AI"
+              : "Lớp 1 · Offline";
+            state.translated = true;
+            state.showOverlay = true;
+            syncImageLayerPosition(img, state);
+            renderImageBubbles(img, state);
+            updateImageToolbar(state);
+            if (resp.debugStats) {
+              console.info("[VietLens Image]", resp.debugStats);
+            } else {
+              console.info("[VietLens Image]", {
+                fromCache: Boolean(resp.fromCache),
+                layer: resp.layer,
+                finalBlocks: state.blocks.length
+              });
+            }
+            if (resp.visionFallbackError) {
+              console.warn("[VietLens][VisionFallback]", resp.visionFallbackError);
+            }
+            if (resp.fallbackFromLayer2) {
+              showToast("AI Lớp 2 tạm lỗi/mất mạng — đã giữ bản dịch Lớp 1 Offline.", 3200);
+            } else if (resp.missingZhPack && state.blocks.length === 0) {
+              showToast(
+                "Windows chưa cài gói OCR tiếng Trung (zh-CN). Hãy chạy Add-WindowsCapability Language.OCR~~~zh-CN~0.0.1.0.",
+                4500
+              );
+            } else if (state.blocks.length === 0) {
+              showToast("Không phát hiện thoại ngoại ngữ trong ảnh này.", 2500);
+            } else if (resp.quota && typeof resp.quota.remaining === "number") {
+              showToast(
+                "Lớp 1 Offline · Còn " + resp.quota.remaining + "/" + resp.quota.limit + " lượt ảnh miễn phí hôm nay.",
+                2600
+              );
+            }
+            if (state.pendingNextSrc) {
+              var nextLazySrc = state.pendingNextSrc;
+              state.pendingNextSrc = "";
+              if ((img.currentSrc || img.src || "") === nextLazySrc && nextLazySrc !== state.src) {
+                state.src = nextLazySrc;
+                state.translated = false;
+                state.blocks = [];
+                if (settings.mangaAutoTranslate && isEligibleMangaImage(img)) {
+                  enqueueMangaAutoImage(img);
+                }
               }
+            }
+          } catch (renderErr) {
+            console.warn("[VietLens][RenderImageError]", renderErr);
+            showToast("Không thể hiển thị lớp dịch lên ảnh này.", 3200);
+            try {
+              updateImageToolbar(state);
+            } catch (_tbErr) {
+              // Ignore secondary toolbar error
             }
           }
           if (onDone) onDone();
         }
       );
-    } catch {
-      handleInvalidatedContext();
-      finishWithError("Extension vừa được cập nhật, hãy tải lại trang (F5) rồi thử lại.");
+    } catch (sendErr) {
+      var sendMsg = sendErr && sendErr.message ? String(sendErr.message) : "";
+      if (/Extension context invalidated/i.test(sendMsg)) {
+        handleInvalidatedContext();
+        finishWithError("Extension vừa được cập nhật, hãy tải lại trang (F5) rồi thử lại.");
+      } else {
+        console.warn("[VietLens][SendImageError]", sendErr);
+        finishWithError("Không thể gửi yêu cầu dịch ảnh lúc này. Hãy thử lại.");
+      }
     }
   }
 
@@ -2457,7 +2675,8 @@
     var imgs = document.querySelectorAll("img");
     for (var i = 0; i < imgs.length; i++) {
       var img = imgs[i];
-      if (!img.dataset.vlImgHooked) {
+      if (!img) continue;
+      if (img.dataset && !img.dataset.vlImgHooked) {
         img.dataset.vlImgHooked = "1";
         img.addEventListener("load", function () {
           trackImage(this);

@@ -51,7 +51,7 @@ test("VietPhraseEngine loads compressed dictionaries cleanly and rapidly", () =>
   assert.ok(engine.stats.namesCount > 100_000, "Expected 100k+ Names entries");
   assert.ok(engine.stats.vpSmoothCount >= 200, "Expected 200+ VietPhrase Smooth entries");
   if (hasFullVp) {
-    assert.ok(engine.stats.vietPhraseCount > 1_000_000, "Expected 1M+ VietPhrase entries");
+    assert.ok(engine.stats.vietPhraseCount > 600_000, "Expected 600k+ clean deduplicated VietPhrase entries");
   }
   assert.ok(engine.stats.hanVietCount > 10_000, "Expected 10k+ Han-Viet entries");
   assert.ok(elapsed < 4000, `Dictionary load took too long: ${elapsed}ms`);

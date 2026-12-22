@@ -182,8 +182,14 @@
       }
     }
 
-    const thuanViet = vpEngine && vpEngine._thuanViet instanceof Map ? vpEngine._thuanViet : null;
-    const namesOverride = vpEngine && vpEngine._namesOverride instanceof Map ? vpEngine._namesOverride : null;
+    const thuanViet =
+      vpEngine && vpEngine._thuanViet && typeof vpEngine._thuanViet.has === "function"
+        ? vpEngine._thuanViet
+        : null;
+    const namesOverride =
+      vpEngine && vpEngine._namesOverride && typeof vpEngine._namesOverride.has === "function"
+        ? vpEngine._namesOverride
+        : null;
     const namesMaxByChar =
       vpEngine && vpEngine._namesOverrideMaxLenByFirstChar instanceof Map
         ? vpEngine._namesOverrideMaxLenByFirstChar

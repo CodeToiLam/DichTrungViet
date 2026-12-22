@@ -163,7 +163,7 @@
   display: none !important;
 }
 
-/* Unboxed / patterned-background text (no canvas wipe; soft semi-transparent backdrop hides source text cleanly) */
+/* Unboxed / patterned-background text (no canvas wipe; clean backdrop; stroke only when .vl-bubble-outline-stroke is set) */
 .vl-ext-img-bubble.vl-bubble-artwork-backdrop,
 .vl-ext-img-bubble.vl-bubble-artwork-backdrop.vl-box-normal,
 .vl-ext-img-bubble.vl-bubble-artwork-backdrop.vl-box-scream,
@@ -174,8 +174,7 @@
   z-index: 2;
   padding: 4% 6%;
   overflow: visible;
-  paint-order: stroke fill;
-  -webkit-text-stroke: 2px var(--vl-art-stroke, rgba(255, 255, 255, 0.92));
+  -webkit-text-stroke: 0 transparent;
 }
 
 .vl-ext-img-bubble.vl-bubble-artwork-backdrop::before,
@@ -183,7 +182,7 @@
   display: none !important;
 }
 
-/* Telea FMM inpainted unboxed / gradient text (artwork strokes wiped smoothly on canvas, legible outlined Vietnamese) */
+/* Telea FMM inpainted unboxed / gradient text (outline stroke applied ONLY via .vl-bubble-outline-stroke) */
 .vl-ext-img-bubble.vl-bubble-telea-wiped,
 .vl-ext-img-bubble.vl-bubble-telea-wiped.vl-box-normal,
 .vl-ext-img-bubble.vl-bubble-telea-wiped.vl-box-scream,
@@ -196,13 +195,23 @@
   z-index: 2;
   padding: 2% 3%;
   overflow: visible;
-  paint-order: stroke fill;
-  -webkit-text-stroke: 3.5px var(--vl-art-stroke, rgba(255, 255, 255, 0.96));
+  -webkit-text-stroke: 0 transparent;
 }
 
 .vl-ext-img-bubble.vl-bubble-telea-wiped::before,
 .vl-ext-img-bubble.vl-bubble-telea-wiped.vl-box-normal::before {
   display: none !important;
+}
+
+/* Explicit stroke opt-in ONLY for dark or non-flat artwork backgrounds */
+.vl-ext-img-bubble.vl-bubble-outline-stroke {
+  paint-order: stroke fill;
+  -webkit-text-stroke: 2.5px var(--vl-art-stroke, rgba(255, 255, 255, 0.94));
+}
+
+.vl-ext-img-bubble.vl-bubble-no-stroke,
+.vl-ext-img-bubble.vl-bubble-no-stroke.vl-box-scream {
+  -webkit-text-stroke: 0 transparent !important;
 }
 
 /* Text container centered over original text inside an already-masked speech bubble */
@@ -244,12 +253,10 @@
 
 .vl-ext-img-bubble.vl-box-scream {
   font-family: "VietLensComicScream", "VietLensComicNormal", "Be Vietnam Pro", "Nunito", "Comic Neue", "Segoe UI", system-ui, sans-serif;
-  font-weight: 800;
+  font-weight: 700;
   font-style: italic;
   text-transform: uppercase;
   letter-spacing: 0.01em;
-  paint-order: stroke fill;
-  -webkit-text-stroke: 1.5px var(--vl-bubble-bg, #ffffff);
 }
 
 .vl-ext-img-bubble.vl-box-whisper {

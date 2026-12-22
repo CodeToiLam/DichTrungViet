@@ -15,6 +15,7 @@ async function detectBrowserCapabilities() {
     (globalThis.translation && typeof globalThis.translation.createDetector === "function");
   const hasTextDetector = typeof globalThis.TextDetector === "function";
   const hasPpocr =
+    !ppocrUnavailable &&
     typeof globalThis.ort === "object" &&
     globalThis.ort !== null &&
     typeof globalThis["esearch-ocr"] === "object" &&
@@ -50,25 +51,34 @@ async function detectBrowserCapabilities() {
     hasTextDetector,
     hasWasmOcr,
     hasPpocr,
-    hasLocalNeuralMt: true,
+    hasLocalNeuralMt: !mtRunnerUnavailable,
     localMtStatus: globalThis.VietLensMtRunner ? globalThis.VietLensMtRunner.getStatus() : { ready: false, activeModelId: null, activeDevice: null, availableModels: ["moxhimt-30", "vp2vi"] },
     pairs: { en: enReady, ja: jaReady, zh: zhReady }
   };
 }
 
 let mtRunnerLoadPromise = null;
+let mtRunnerUnavailable = false;
 async function ensureMtRunnerLoaded() {
   if (globalThis.VietLensMtRunner) return globalThis.VietLensMtRunner;
+  if (mtRunnerUnavailable) {
+    throw new Error("Local Neural MT runner không khả dụng.");
+  }
   if (!mtRunnerLoadPromise) {
     mtRunnerLoadPromise = import("./mt/mt-runner.js")
       .then(() => {
         if (!globalThis.VietLensMtRunner) {
+          mtRunnerUnavailable = true;
           throw new Error("Không khởi tạo được VietLensMtRunner.");
         }
         return globalThis.VietLensMtRunner;
       })
       .catch((err) => {
         mtRunnerLoadPromise = null;
+        const msg = err && err.message ? err.message : String(err || "");
+        if (/failed to fetch|dynamically imported module|not found|ERR_FILE_NOT_FOUND|404/i.test(msg)) {
+          mtRunnerUnavailable = true;
+        }
         throw err;
       });
   }
@@ -231,6 +241,18 @@ async function detectImageTextWithBrowser(imageBase64, mimeType) {
 const tessWorkerCache = new Map(); // langCode -> Promise<Worker>
 let tesseractLockChain = Promise.resolve();
 
+function withTimeout(promise, ms, label) {
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label || "Operation"} timeout (${ms}ms)`)), ms);
+    })
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 function runWithTesseractLock(fn) {
   const next = tesseractLockChain.then(() => fn(), () => fn());
   tesseractLockChain = next.catch(() => {});
@@ -254,8 +276,8 @@ async function getTesseractWorker(langCode) {
     return p;
   }
 
-  // Cap active WASM workers to 4 (only called inside tesseract lock so live workers are never terminated mid-call)
-  while (tessWorkerCache.size >= 4) {
+  // Cap active WASM workers to 2 to avoid MV3 offscreen RAM thrashing & CPU stalls
+  while (tessWorkerCache.size >= 2) {
     const oldestKey = tessWorkerCache.keys().next().value;
     const oldestPromise = tessWorkerCache.get(oldestKey);
     tessWorkerCache.delete(oldestKey);
@@ -269,14 +291,18 @@ async function getTesseractWorker(langCode) {
     }
   }
 
-  const createPromise = globalThis.Tesseract.createWorker(langCode, 1, {
-    workerPath: chrome.runtime.getURL("ocr/worker.min.js"),
-    corePath: chrome.runtime.getURL("ocr/tesseract-core-simd-lstm.wasm.js"),
-    langPath: chrome.runtime.getURL("ocr/lang"),
-    workerBlobURL: false,
-    cacheMethod: "none",
-    gzip: true
-  }).catch((err) => {
+  const createPromise = withTimeout(
+    globalThis.Tesseract.createWorker(langCode, 1, {
+      workerPath: chrome.runtime.getURL("ocr/worker.min.js"),
+      corePath: chrome.runtime.getURL("ocr/tesseract-core-simd-lstm.wasm.js"),
+      langPath: chrome.runtime.getURL("ocr/lang"),
+      workerBlobURL: false,
+      cacheMethod: "none",
+      gzip: true
+    }),
+    15000,
+    `Tesseract init (${langCode})`
+  ).catch((err) => {
     tessWorkerCache.delete(langCode);
     throw err;
   });
@@ -285,20 +311,23 @@ async function getTesseractWorker(langCode) {
   return createPromise;
 }
 
-function runTesseractRecognize(langCode, psmMode, canvas) {
+function runTesseractRecognize(langCode, psmMode, canvas, timeoutMs = 14000) {
   return runWithTesseractLock(async () => {
     for (let attempt = 0; attempt < 2; attempt++) {
       let wk = null;
       try {
         wk = await getTesseractWorker(langCode);
-        await wk.setParameters({ tessedit_pageseg_mode: String(psmMode) });
-        return await wk.recognize(canvas, {}, { blocks: true });
+        await withTimeout(wk.setParameters({ tessedit_pageseg_mode: String(psmMode) }), 5000, "Tesseract setParameters");
+        return await withTimeout(wk.recognize(canvas, {}, { blocks: true }), timeoutMs, `Tesseract recognize (${langCode})`);
       } catch (err) {
         tessWorkerCache.delete(langCode);
         if (wk && typeof wk.terminate === "function") {
-          await wk.terminate().catch(() => {});
+          wk.terminate().catch(() => {});
         }
         const msg = err && err.message ? err.message : String(err || "");
+        if (/timeout/i.test(msg)) {
+          throw err;
+        }
         if (attempt === 0 && /postMessage|null|terminated|worker/i.test(msg)) {
           continue;
         }
@@ -606,9 +635,12 @@ function buildHighLumInvertedCanvas(srcImgData, fw, fh, darkCards, gridInfo) {
 }
 
 let ppocrEnginePromise = null;
+let ppocrUnavailable = false;
+let yoloBubblesUnavailable = false;
 
 function hasPpocrRuntime() {
   return (
+    !ppocrUnavailable &&
     typeof globalThis.ort === "object" &&
     globalThis.ort !== null &&
     (typeof globalThis.VietLensPpocrV5 === "object" && globalThis.VietLensPpocrV5 !== null)
@@ -631,14 +663,18 @@ function imageDataOrCanvasToCanvas(input) {
 }
 
 async function getPpocrEngine() {
+  if (ppocrUnavailable) {
+    throw new Error("PP-OCRv5 model không có sẵn trên máy.");
+  }
   if (ppocrEnginePromise) return ppocrEnginePromise;
   const v5 = globalThis.VietLensPpocrV5;
   if (!v5) {
+    ppocrUnavailable = true;
     throw new Error("Không tìm thấy PP-OCRv5 ONNX runtime.");
   }
 
   ppocrEnginePromise = (async () => {
-    await v5.ensureCoreSessions({});
+    await withTimeout(v5.ensureCoreSessions({}), 12000, "PP-OCRv5 load");
     return {
       ocr: (imgInput, opts) => v5.runPpocrV5OnCanvas(imageDataOrCanvasToCanvas(imgInput), opts),
       det: (imgInput, opts) => v5.runPpocrV5DetOnly(imageDataOrCanvasToCanvas(imgInput), opts),
@@ -651,6 +687,10 @@ async function getPpocrEngine() {
     };
   })().catch((err) => {
     ppocrEnginePromise = null;
+    const msg = err && err.message ? err.message : String(err || "");
+    if (/HTTP 404|Failed to fetch|ERR_FILE_NOT_FOUND|loading PP-OCRv5|not found/i.test(msg)) {
+      ppocrUnavailable = true;
+    }
     throw err;
   });
 
@@ -2068,6 +2108,7 @@ async function detectImageTextWithPpocr(bitmap, w, h, sourceLang, bubbleList, im
 }
 
 async function detectImageTextWithWasm(imageBase64, mimeType, sourceLang, bubbles, imageSceneMode) {
+  const wasmStartMs = Date.now();
   const bitmap = await base64ToBitmap(imageBase64, mimeType);
   const w = Math.max(1, bitmap.width);
   const h = Math.max(1, bitmap.height);
@@ -2099,7 +2140,7 @@ async function detectImageTextWithWasm(imageBase64, mimeType, sourceLang, bubble
         "ja",
         true,
         collectedLines,
-        { allowBrightHorizontal: true, maxCrops: 24, overrideVertical: true }
+        { allowBrightHorizontal: true, maxCrops: 6, overrideVertical: true }
       );
       if (collectedLines.length > 0) hasCjkContext = true;
     }
@@ -2116,7 +2157,7 @@ async function detectImageTextWithWasm(imageBase64, mimeType, sourceLang, bubble
     const fullImgData = fctx.getImageData(0, 0, fw, fh);
 
     const fullLang = effectiveLang === "ja" ? "jpn" : effectiveLang === "en" ? "eng" : "chi_sim";
-    const fullRes = await runTesseractRecognize(fullLang, "11", fullCanvas);
+    const fullRes = await runTesseractRecognize(fullLang, "11", fullCanvas, 12000);
     const rawFullLines = extractLinesFromTesseractResult(fullRes, 20);
     const lowConfRegions = [];
 
@@ -2177,11 +2218,11 @@ async function detectImageTextWithWasm(imageBase64, mimeType, sourceLang, bubble
       });
     }
 
-    // 2) White-on-color / dark-banner inversion pass (catches white pills, pink/blue/red/dark banners skipped by global Otsu)
-    if (hasSignificantChromaticPixels(fullImgData) || collectedLines.length < 4) {
+    // 2) White-on-color / dark-banner inversion pass (skip when full pass already consumed >10s)
+    if (Date.now() - wasmStartMs < 10000 && (hasSignificantChromaticPixels(fullImgData) || collectedLines.length < 4)) {
       const invCanvas = buildHighLumInvertedCanvas(fullImgData, fw, fh);
-      const invRes = await runTesseractRecognize(fullLang, "11", invCanvas);
-      const rawInvLines = extractLinesFromTesseractResult(invRes, MIN_BUBBLE_OCR_CONF);
+      const invRes = await runTesseractRecognize(fullLang, "11", invCanvas, 9000).catch(() => null);
+      const rawInvLines = invRes ? extractLinesFromTesseractResult(invRes, MIN_BUBBLE_OCR_CONF) : [];
       const hasCjkOrInv = hasCjkContext || rawInvLines.some((r) => countCjkChars(r.text) > 0 && r.conf >= MIN_BUBBLE_OCR_CONF);
 
       for (let j = 0; j < rawInvLines.length; j++) {
@@ -2215,18 +2256,20 @@ async function detectImageTextWithWasm(imageBase64, mimeType, sourceLang, bubble
       }
     }
 
-    // 3) Vertical & missed bubble crop pass (up to 16 bubbles on manga pages)
-    await collectMissedBubbleLinesWithTesseract(
-      bitmap,
-      w,
-      h,
-      bubbleList,
-      coveredBubbleIndices,
-      effectiveLang,
-      hasCjkContext,
-      collectedLines,
-      { allowBrightHorizontal: true, maxCrops: 16, overrideVertical: effectiveLang === "ja" }
-    );
+    // 3) Vertical & missed bubble crop pass (bounded to 6 crops and remaining 22s tile budget)
+    if (Date.now() - wasmStartMs < 18000 && bubbleList.length > coveredBubbleIndices.size) {
+      await collectMissedBubbleLinesWithTesseract(
+        bitmap,
+        w,
+        h,
+        bubbleList,
+        coveredBubbleIndices,
+        effectiveLang,
+        hasCjkContext,
+        collectedLines,
+        { allowBrightHorizontal: true, maxCrops: 6, overrideVertical: effectiveLang === "ja" }
+      ).catch(() => {});
+    }
 
     return {
       ok: true,
@@ -2308,6 +2351,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === "vl:offscreen-yolo-bubbles") {
+    if (yoloBubblesUnavailable || ppocrUnavailable) {
+      sendResponse({ ok: false, error: "YOLO bubble model unavailable" });
+      return false;
+    }
     (async () => {
       const bitmap = await base64ToBitmap(msg.imageBase64, msg.mimeType);
       try {
@@ -2322,8 +2369,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         canvas.height = dh;
         canvas.getContext("2d", { willReadFrequently: true }).drawImage(bitmap, 0, 0, dw, dh);
         const engine = await getPpocrEngine();
-        const yoloBubbles = await engine.detectYoloBubbles(canvas, dw, dh, { scoreThreshold: 0.30, iouThreshold: 0.45 });
+        const yoloBubbles = await withTimeout(
+          engine.detectYoloBubbles(canvas, dw, dh, { scoreThreshold: 0.30, iouThreshold: 0.45 }),
+          4000,
+          "YOLO bubble detect"
+        );
         return { ok: true, bubbles: yoloBubbles };
+      } catch (err) {
+        const m = err && err.message ? err.message : String(err || "");
+        if (/HTTP 404|Failed to fetch|ERR_FILE_NOT_FOUND|unavailable|not found/i.test(m)) {
+          yoloBubblesUnavailable = true;
+        }
+        throw err;
       } finally {
         bitmap.close();
       }

@@ -1,8 +1,29 @@
 "use strict";
 
-importScripts("manga-utils.js", "vietphrase-engine.js", "multi-lang-engine.js", "mt-utils.js");
+importScripts(
+  "engine/trie.js",
+  "engine/whitelist.js",
+  "engine/name-detector.js",
+  "engine/grammar-engine.js",
+  "engine/dict-cache.js",
+  "engine/sfx-normalizer.js",
+  "manga/bubble-merger.js",
+  "manga/inpainter.js",
+  "manga/bubble-fitter.js",
+  "manga/typesetter.js",
+  "manga/translation-pipeline.js",
+  "manga-utils.js",
+  "vietphrase-engine.js",
+  "multi-lang-engine.js",
+  "mt-utils.js"
+);
 
 const MangaUtils = globalThis.VietLensMangaUtils;
+const BubbleMergerMod = globalThis.VietLensBubbleMerger;
+const InpainterMod = globalThis.VietLensInpainter;
+const BubbleFitterMod = globalThis.VietLensBubbleFitter;
+const TypesetterMod = globalThis.VietLensTypesetter;
+const TranslationPipeline = globalThis.VietLensTranslationPipeline;
 const MtUtils = globalThis.VietLensMtUtils;
 const { isChineseText, containsHanzi, preprocessChineseOcrText, toSimplifiedChinese, postProcessVietnamese } = globalThis.VietLensVietPhrase;
 const { MultiLangEngine, detectLanguage } = globalThis.VietLensMultiLang;
@@ -38,6 +59,13 @@ const DEFAULT_SETTINGS = {
   openaiBaseUrl: "https://openrouter.ai/api/v1",
   openaiApiKey: "",
   openaiModel: "google/gemini-2.5-flash",
+  claudeApiKey: "",
+  claudeModel: "claude-3-5-sonnet-latest",
+  localLlmBaseUrl: "",
+  localLlmModel: "",
+  customStylePrompt: "",
+  storyGenre: "",
+  enableGoogleFreeFallback: true,
   // License & Anti-Share Device Binding (Cloudflare Worker + D1)
   workerBaseUrl: DEFAULT_WORKER_URL,
   licenseKey: "",
@@ -56,6 +84,7 @@ const DEFAULT_SETTINGS = {
   includeSfx: false,
   adaptiveBubbleColors: true,
   chapterContextEnabled: true,
+  debugMangaPipeline: false,
   glossary: [
     { source: "宗门", target: "Tông môn" },
     { source: "筑基", target: "Trúc Cơ" },
@@ -63,14 +92,99 @@ const DEFAULT_SETTINGS = {
   ]
 };
 
-// Short-term in-memory caches inside service worker
+// Short-term in-memory caches inside service worker (LRU + TTL + In-Flight Deduplication)
 const TEXT_CACHE = new Map();
 const TEXT_CACHE_MAX = 3000;
-const IMAGE_CACHE = new Map();
-const IMAGE_CACHE_MAX = 100;
+const IMAGE_CACHE_MAX = 150;
+const IMAGE_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24h TTL
+const IMAGE_CACHE = new TranslationPipeline.LruTtlCache({
+  maxEntries: IMAGE_CACHE_MAX,
+  ttlMs: IMAGE_CACHE_TTL_MS
+});
+const IMAGE_INFLIGHT = new TranslationPipeline.InFlightDeduplicator();
 const IMAGE_LAYER1_CACHE = new Map(); // ocrbase|sourceLang|sfx|imgUrl -> finalized Layer 1 OCR blocks
 const IMAGE_LAYER1_CACHE_MAX = 80;
 const TAB_CHAPTER_CONTEXT = new Map(); // tabId -> ChapterContext
+const ROLLING_CONTEXT = new TranslationPipeline.RollingContextMemory({ maxPairs: 10 });
+
+const PERSIST_CACHE_STORAGE_KEY = "vlImageResultCacheV1";
+const PERSIST_CONTEXT_STORAGE_KEY = "vlRollingContextV1";
+const PERSIST_CACHE_MAX = 40;
+let _translationStateHydrated = false;
+let _persistTimer = null;
+
+async function hydrateTranslationStateOnce() {
+  if (_translationStateHydrated) return;
+  _translationStateHydrated = true;
+  try {
+    const stored = await chrome.storage.local.get([
+      PERSIST_CACHE_STORAGE_KEY,
+      PERSIST_CONTEXT_STORAGE_KEY
+    ]);
+    if (stored && Array.isArray(stored[PERSIST_CACHE_STORAGE_KEY])) {
+      IMAGE_CACHE.fromJSON(stored[PERSIST_CACHE_STORAGE_KEY]);
+    }
+    if (stored && Array.isArray(stored[PERSIST_CONTEXT_STORAGE_KEY])) {
+      ROLLING_CONTEXT.fromJSON(stored[PERSIST_CONTEXT_STORAGE_KEY]);
+    }
+  } catch {
+    // Non-fatal: continue with empty in-memory caches
+  }
+}
+
+function schedulePersistTranslationState() {
+  if (_persistTimer) return;
+  _persistTimer = setTimeout(async () => {
+    _persistTimer = null;
+    try {
+      // Persist only lightweight text blocks (strip heavy base64 cleanOverlays) to stay tiny in chrome.storage.local
+      const lightEntries = IMAGE_CACHE.toJSON()
+        .slice(-PERSIST_CACHE_MAX)
+        .map((entry) => {
+          const val = entry && entry.value;
+          const rawBlocks = Array.isArray(val)
+            ? val
+            : val && Array.isArray(val.blocks)
+            ? val.blocks
+            : [];
+          const blocks = rawBlocks.map((b) => {
+            if (!b || typeof b !== "object") return b;
+            const light = Object.assign({}, b);
+            delete light._ocrLineBoxesFull;
+            delete light._snap;
+            if (light.mask && typeof light.mask === "object") {
+              light.mask = {
+                hasMask: Boolean(light.mask.hasMask),
+                width: light.mask.width,
+                height: light.mask.height,
+                offsetX: light.mask.offsetX,
+                offsetY: light.mask.offsetY
+              };
+            }
+            return light;
+          });
+          return {
+            key: entry.key,
+            expiresAt: entry.expiresAt,
+            value: { blocks, cleanOverlays: [] }
+          };
+        });
+      await chrome.storage.local.set({
+        [PERSIST_CACHE_STORAGE_KEY]: lightEntries,
+        [PERSIST_CONTEXT_STORAGE_KEY]: ROLLING_CONTEXT.toJSON()
+      });
+    } catch {
+      // Ignore quota errors gracefully
+    }
+  }, 1500);
+}
+
+function resolveComicReadingDirection(sourceLang, imageSceneMode) {
+  if (imageSceneMode === "comic" && String(sourceLang || "").toLowerCase() === "ja") {
+    return "rtl";
+  }
+  return "ttb";
+}
 
 async function getSettings() {
   const stored = await chrome.storage.local.get("vietlensSettings");
@@ -178,11 +292,14 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
     if (existing && existing.chapterKey !== nextKey) {
       TAB_CHAPTER_CONTEXT.delete(tabId);
     }
+    const { scopeKey, storyKey } = TranslationPipeline.deriveStoryScopeKey(tabId, changeInfo.url);
+    ROLLING_CONTEXT.ensureScope(scopeKey, storyKey);
   }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   TAB_CHAPTER_CONTEXT.delete(tabId);
+  ROLLING_CONTEXT.reset(`tab:${tabId}`);
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
@@ -619,7 +736,10 @@ function collectLockedAsciiNamesForDraft(sourceText, draftText, vpEngine, glossa
       if (simp.includes(k) && v && draft.includes(v)) names.add(v);
     }
   }
-  const namesOverride = vpEngine && vpEngine._namesOverride instanceof Map ? vpEngine._namesOverride : null;
+  const namesOverride =
+    vpEngine && vpEngine._namesOverride && typeof vpEngine._namesOverride.has === "function"
+      ? vpEngine._namesOverride
+      : null;
   if (namesOverride && simp.length >= 2) {
     for (let i = 0; i < simp.length; i++) {
       const maxLen = Math.min(10, simp.length - i);
@@ -634,10 +754,15 @@ function collectLockedAsciiNamesForDraft(sourceText, draftText, vpEngine, glossa
   return Array.from(names);
 }
 
+let neuralMtCooldownUntil = 0;
+let yoloBubblesDisabled = false;
+const browserTranslatorUnavailable = new Set();
+
 async function applyLocalNeuralMtIfEnabled(texts, langs, fallbackOut, glossary, options) {
   const opts = options || {};
   const mtEngine = normalizeOfflineMtEngine(opts.offlineMtEngine || "dict");
   if (mtEngine === "dict" || !MtUtils) return fallbackOut;
+  if (Date.now() < neuralMtCooldownUntil) return fallbackOut;
 
   const isThuanViet = normalizeReadingMode(opts.readingMode) === "thuanviet";
   const vpEngine = multiLangEngine && multiLangEngine.zh ? multiLangEngine.zh : null;
@@ -704,16 +829,18 @@ async function applyLocalNeuralMtIfEnabled(texts, langs, fallbackOut, glossary, 
   if (jobs.length === 0 || flatChunks.length === 0) return fallbackOut;
 
   const t0 = Date.now();
+  const mtTimeoutMs = opts.isOcr ? 12000 : 18000;
   const resp = await sendToOffscreen(
     {
       type: "vl:offscreen-mt-translate",
       modelKey: mtEngine,
       texts: flatChunks
     },
-    90000
+    mtTimeoutMs
   );
 
   if (!resp || !resp.ok || !Array.isArray(resp.translations) || resp.translations.length !== flatChunks.length) {
+    neuralMtCooldownUntil = Date.now() + 5 * 60 * 1000;
     vlTrace("LAYER1:NEURAL-MT:FALLBACK", {
       model: mtEngine,
       reason: (resp && resp.error) || "unavailable"
@@ -819,10 +946,10 @@ async function translateLayer1Offline(texts, sourceLang, glossary, options) {
     out = await applyLocalNeuralMtIfEnabled(texts, langs, out, glossary, options);
   }
 
-  if (jaTexts.length > 0) {
+  if (jaTexts.length > 0 && !browserTranslatorUnavailable.has("ja")) {
     const brJa = await sendToOffscreen(
       { type: "vl:offscreen-translate", sourceLang: "ja", texts: jaTexts },
-      15000
+      5000
     );
     if (brJa && brJa.ok && Array.isArray(brJa.translations) && brJa.translations.length === jaTexts.length) {
       for (let k = 0; k < jaIndices.length; k++) {
@@ -831,22 +958,27 @@ async function translateLayer1Offline(texts, sourceLang, glossary, options) {
       }
       vlTrace("LAYER1:CHROME-TRANSLATOR:JA", { count: jaTexts.length, viaPivot: Boolean(brJa.viaPivot) });
     } else {
+      if (!brJa || brJa.unsupported || /timeout|unavailable|not supported/i.test(String(brJa.error || ""))) {
+        browserTranslatorUnavailable.add("ja");
+      }
       vlTrace("LAYER1:CHROME-TRANSLATOR:JA-FALLBACK", {
         reason: (brJa && (brJa.error || (brJa.unsupported ? "unsupported" : "unknown"))) || "unavailable"
       });
     }
   }
 
-  if (enTexts.length > 0) {
+  if (enTexts.length > 0 && !browserTranslatorUnavailable.has("en")) {
     const brEn = await sendToOffscreen(
       { type: "vl:offscreen-translate", sourceLang: "en", texts: enTexts },
-      15000
+      5000
     );
     if (brEn && brEn.ok && Array.isArray(brEn.translations) && brEn.translations.length === enTexts.length) {
       for (let k = 0; k < enIndices.length; k++) {
         const candidate = applyGlossaryPostProcess(brEn.translations[k] || "", glossary);
         if (candidate.trim()) out[enIndices[k]] = candidate.trim();
       }
+    } else if (!brEn || brEn.unsupported || /timeout|unavailable|not supported/i.test(String(brEn.error || ""))) {
+      browserTranslatorUnavailable.add("en");
     }
   }
 
@@ -923,6 +1055,8 @@ async function callGeminiJson(apiKey, bodyPayload, aiQuality) {
   let lastErr = "Lỗi gọi Gemini API.";
   let lastTransient = false;
   const retryDelays = [0, 750];
+  const totalBudgetMs = 35000;
+  const startedAt = Date.now();
   const finalPayload = Object.assign({}, bodyPayload, {
     safetySettings: Array.isArray(bodyPayload && bodyPayload.safetySettings)
       ? bodyPayload.safetySettings
@@ -930,12 +1064,23 @@ async function callGeminiJson(apiKey, bodyPayload, aiQuality) {
   });
 
   for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+    const remainingBeforeAttempt = totalBudgetMs - (Date.now() - startedAt);
+    if (remainingBeforeAttempt < retryDelays[attempt] + 4000) {
+      break;
+    }
     if (retryDelays[attempt] > 0) {
       await sleepMs(retryDelays[attempt]);
     }
     let attemptTransient = false;
 
     for (const model of models) {
+      const remaining = totalBudgetMs - (Date.now() - startedAt);
+      if (remaining < 4000) {
+        lastErr = lastErr || "Gemini API phản hồi quá lâu (timeout).";
+        attemptTransient = false;
+        break;
+      }
+      const reqTimeoutMs = Math.min(18000, remaining);
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
       let resp;
       try {
@@ -946,7 +1091,7 @@ async function callGeminiJson(apiKey, bodyPayload, aiQuality) {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(finalPayload)
           },
-          25000
+          reqTimeoutMs
         );
       } catch (err) {
         lastErr = err && err.name === "AbortError"
@@ -971,7 +1116,7 @@ async function callGeminiJson(apiKey, bodyPayload, aiQuality) {
             : "";
         if (text.trim()) {
           try {
-            return { data: parseJsonSafe(text), model };
+            return { data: parseJsonSafe(text), rawText: text, model };
           } catch {
             lastErr = "Gemini trả về JSON không hợp lệ.";
             attemptTransient = true;
@@ -1011,12 +1156,26 @@ async function callGeminiJson(apiKey, bodyPayload, aiQuality) {
   throw new Error(lastErr);
 }
 
-async function callOpenAICompatibleJson(settings, systemPrompt, userContent) {
+async function callOpenAICompatibleJson(settings, systemPrompt, userContent, options) {
+  const opts = options || {};
+  const expectArray = Boolean(opts.expectArray);
   const baseUrl = String(settings.openaiBaseUrl || "").trim().replace(/\/+$/, "");
   const apiKey = String(settings.openaiApiKey || "").trim();
   const model = String(settings.openaiModel || "").trim();
   if (!baseUrl || !apiKey || !model) {
     throw new Error("Thiếu cấu hình Base URL, API Key hoặc Model cho OpenAI-compatible.");
+  }
+
+  const reqBody = {
+    model,
+    messages: [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: userContent }
+    ]
+  };
+  // Never force response_format: json_object when expecting a top-level JSON array (e.g. JP->VI polish)
+  if (!expectArray) {
+    reqBody.response_format = { type: "json_object" };
   }
 
   const resp = await fetchWithTimeout(
@@ -1027,16 +1186,9 @@ async function callOpenAICompatibleJson(settings, systemPrompt, userContent) {
         "Content-Type": "application/json",
         Authorization: `Bearer ${apiKey}`
       },
-      body: JSON.stringify({
-        model,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userContent }
-        ]
-      })
+      body: JSON.stringify(reqBody)
     },
-    35000
+    25000
   );
 
   const data = await resp.json().catch(() => ({}));
@@ -1056,7 +1208,257 @@ async function callOpenAICompatibleJson(settings, systemPrompt, userContent) {
   if (!content) {
     throw new Error("AI Provider không trả về nội dung.");
   }
-  return { data: parseJsonSafe(content), model };
+  if (expectArray) {
+    return { rawText: content, data: null, model };
+  }
+  return { rawText: content, data: parseJsonSafe(content), model };
+}
+
+async function callAnthropicJson(settings, systemPrompt, userContent) {
+  const apiKey = String(settings.claudeApiKey || "").trim();
+  const model = String(settings.claudeModel || "claude-3-5-sonnet-latest").trim();
+  if (!apiKey) {
+    throw new Error("Thiếu Claude API Key.");
+  }
+  const resp = await fetchWithTimeout(
+    "https://api.anthropic.com/v1/messages",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+        "anthropic-dangerous-direct-browser-access": "true"
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 2048,
+        system: systemPrompt,
+        messages: [{ role: "user", content: userContent }]
+      })
+    },
+    22000
+  );
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const msg =
+      (data && data.error && data.error.message) ||
+      `Claude trả về lỗi HTTP ${resp.status}`;
+    const err = new Error(msg);
+    err.status = resp.status;
+    throw err;
+  }
+  const text =
+    data && Array.isArray(data.content)
+      ? data.content.map((c) => (c && c.type === "text" ? c.text || "" : "")).join("")
+      : "";
+  if (!text.trim()) {
+    throw new Error("Claude không trả về nội dung.");
+  }
+  return { rawText: text, model };
+}
+
+async function callLocalLlmJson(settings, systemPrompt, userContent) {
+  const baseUrl = String(settings.localLlmBaseUrl || "").trim().replace(/\/+$/, "");
+  const model = String(settings.localLlmModel || "llama3").trim();
+  if (!baseUrl) {
+    throw new Error("Thiếu Base URL cho Local LLM.");
+  }
+  const headers = { "Content-Type": "application/json" };
+  if (settings.openaiApiKey && settings.openaiApiKey.trim()) {
+    headers.Authorization = `Bearer ${settings.openaiApiKey.trim()}`;
+  }
+  const resp = await fetchWithTimeout(
+    `${baseUrl}/chat/completions`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userContent }
+        ]
+      })
+    },
+    18000
+  );
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const err = new Error(`Local LLM lỗi HTTP ${resp.status}`);
+    err.status = resp.status;
+    throw err;
+  }
+  const content =
+    data &&
+    Array.isArray(data.choices) &&
+    data.choices[0] &&
+    data.choices[0].message &&
+    data.choices[0].message.content;
+  if (!content) {
+    throw new Error("Local LLM không trả về nội dung.");
+  }
+  return { rawText: content, model };
+}
+
+async function callGoogleFreeTranslateSingle(text, sourceLang) {
+  const clean = String(text || "").trim();
+  if (!clean) return "";
+  const url = TranslationPipeline.buildGoogleFreeTranslateUrl(clean, sourceLang, "vi");
+  const resp = await fetchWithTimeout(url, { method: "GET" }, 6000);
+  if (!resp.ok) {
+    const err = new Error(`Google Translate HTTP ${resp.status}`);
+    err.status = resp.status;
+    throw err;
+  }
+  const data = await resp.json();
+  return TranslationPipeline.parseGoogleFreeTranslateResponse(data);
+}
+
+async function callGoogleFreeTranslateBatch(texts, sourceLang) {
+  if (!Array.isArray(texts) || texts.length === 0) return [];
+  const results = new Array(texts.length).fill("");
+  const concurrency = Math.min(4, texts.length);
+  let cursor = 0;
+  async function worker() {
+    while (cursor < texts.length) {
+      const idx = cursor++;
+      const t = String(texts[idx] || "").trim();
+      if (!t) continue;
+      try {
+        results[idx] = await callGoogleFreeTranslateSingle(t, sourceLang);
+      } catch {
+        results[idx] = "";
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  return results;
+}
+
+function buildLayer2WaterfallProviders(settings, systemInstruction, userPrompt, orderedBubbles, sourceLang, extraOpts) {
+  const providers = [];
+  const primary = String(settings.aiProvider || "gemini").toLowerCase();
+  const activeSchema = (extraOpts && extraOpts.responseSchema) || IMAGE_BOX_REFINE_SCHEMA;
+  const expectArray = Boolean(extraOpts && extraOpts.expectArray);
+
+  const makeGemini = () => ({
+    name: "gemini",
+    timeoutMs: 22000,
+    run: async () => {
+      const res = await callGeminiJson(
+        settings.geminiApiKey.trim(),
+        {
+          systemInstruction: { parts: [{ text: systemInstruction }] },
+          contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+          generationConfig: {
+            responseMimeType: "application/json",
+            responseSchema: activeSchema
+          }
+        },
+        settings.aiQuality
+      );
+      return {
+        kind: "json",
+        raw: res.rawText != null ? res.rawText : res.data,
+        model: res.model || "gemini"
+      };
+    }
+  });
+
+  const makeOpenAI = () => ({
+    name: "openai-compatible",
+    timeoutMs: 20000,
+    run: async () => {
+      const res = await callOpenAICompatibleJson(settings, systemInstruction, userPrompt, { expectArray });
+      return {
+        kind: "json",
+        raw: res.rawText || res.data,
+        model: res.model || settings.openaiModel || "openai-compatible"
+      };
+    }
+  });
+
+  const makeClaude = () => ({
+    name: "claude",
+    timeoutMs: 20000,
+    run: async () => {
+      const res = await callAnthropicJson(settings, systemInstruction, userPrompt);
+      return { kind: "json", raw: res.rawText, model: res.model || "claude" };
+    }
+  });
+
+  const makeLocal = () => ({
+    name: "local-llm",
+    timeoutMs: 18000,
+    run: async () => {
+      const res = await callLocalLlmJson(settings, systemInstruction, userPrompt);
+      return { kind: "json", raw: res.rawText, model: res.model || "local-llm" };
+    }
+  });
+
+  const hasGemini = Boolean(settings.geminiApiKey && settings.geminiApiKey.trim());
+  const hasOpenAI = Boolean(
+    settings.openaiBaseUrl &&
+      settings.openaiBaseUrl.trim() &&
+      settings.openaiApiKey &&
+      settings.openaiApiKey.trim() &&
+      settings.openaiModel &&
+      settings.openaiModel.trim()
+  );
+  const hasClaude = Boolean(settings.claudeApiKey && settings.claudeApiKey.trim());
+  const hasLocal = Boolean(settings.localLlmBaseUrl && settings.localLlmBaseUrl.trim());
+
+  const candidateMap = {
+    gemini: hasGemini ? makeGemini : null,
+    "openai-compatible": hasOpenAI ? makeOpenAI : null,
+    claude: hasClaude ? makeClaude : null,
+    anthropic: hasClaude ? makeClaude : null,
+    local: hasLocal ? makeLocal : null,
+    "local-llm": hasLocal ? makeLocal : null
+  };
+
+  const added = new Set();
+  const pushIfReady = (key) => {
+    const canonical = key === "anthropic" ? "claude" : key === "local" ? "local-llm" : key;
+    if (added.has(canonical)) return;
+    const factory = candidateMap[key];
+    if (factory) {
+      providers.push(factory());
+      added.add(canonical);
+    }
+  };
+
+  pushIfReady(primary);
+  pushIfReady("gemini");
+  pushIfReady("openai-compatible");
+  pushIfReady("claude");
+  pushIfReady("local-llm");
+
+  if (settings.enableGoogleFreeFallback !== false) {
+    providers.push({
+      name: "google-free",
+      timeoutMs: 12000,
+      run: async () => {
+        const srcList = orderedBubbles.map((b) => b.sourceText);
+        const translated = await callGoogleFreeTranslateBatch(srcList, sourceLang);
+        const validCount = translated.filter((t) => t && t.trim()).length;
+        if (validCount === 0) {
+          throw new Error("Google Translate fallback returned empty.");
+        }
+        return {
+          kind: "translations-array",
+          translations: orderedBubbles.map((b, idx) => ({
+            id: b.id,
+            text: translated[idx] || ""
+          })),
+          model: "google-free"
+        };
+      }
+    });
+  }
+
+  return providers;
 }
 
 // ============================================================================
@@ -1065,6 +1467,7 @@ async function callOpenAICompatibleJson(settings, systemPrompt, userContent) {
 
 function normalizeReadingMode(readingMode, settings) {
   const raw = String(readingMode || (settings && settings.readingMode) || "thuanviet").toLowerCase();
+  if (raw === "hanviet" || raw === "hv" || raw === "han-viet") return "hanviet";
   return raw === "novel" ? "novel" : "thuanviet";
 }
 
@@ -1098,7 +1501,10 @@ function extractMatchedTermsForAI(texts, glossary) {
   }
 
   const namesMap =
-    multiLangEngine && multiLangEngine.zh && multiLangEngine.zh._namesOverride instanceof Map
+    multiLangEngine &&
+    multiLangEngine.zh &&
+    multiLangEngine.zh._namesOverride &&
+    typeof multiLangEngine.zh._namesOverride.entries === "function"
       ? multiLangEngine.zh._namesOverride
       : null;
   if (namesMap && namesMap.size > 0 && simpJoined) {
@@ -1507,77 +1913,300 @@ function sanitizeLayer2BoxText(raw) {
   return s;
 }
 
+const MANGA_JP_VI_POLISH_SCHEMA = {
+  type: "ARRAY",
+  items: {
+    type: "OBJECT",
+    properties: {
+      id: { type: "INTEGER" },
+      polished_vi: { type: "STRING" }
+    },
+    required: ["id", "polished_vi"]
+  }
+};
+
 async function refineImageBoxesWithLayer2AI(blocks, options) {
-  const { settings } = options;
-  const { systemInstruction, userPrompt, boxesPayload } = buildImageLayer2RefinePrompts(blocks, options);
+  const opts = options || {};
+  const settings = opts.settings || DEFAULT_SETTINGS;
+  const imageSceneMode = opts.imageSceneMode === "comic" ? "comic" : "ecommerce";
+  const sourceLang = opts.sourceLang || "auto";
+  const readingMode = normalizeReadingMode(opts.readingMode, settings);
+  const readingDirection = resolveComicReadingDirection(sourceLang, imageSceneMode);
+  const isComicScene = imageSceneMode === "comic";
 
-  let parsed;
-  let usedModel = "";
-  if (settings.aiProvider === "openai-compatible") {
-    const res = await callOpenAICompatibleJson(settings, systemInstruction, userPrompt);
-    parsed = res.data;
-    usedModel = res.model || settings.openaiModel || "openai-compatible";
-  } else {
-    const res = await callGeminiJson(
-      settings.geminiApiKey.trim(),
-      {
-        systemInstruction: { parts: [{ text: systemInstruction }] },
-        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-        generationConfig: {
-          responseMimeType: "application/json",
-          responseSchema: IMAGE_BOX_REFINE_SCHEMA
+  const hasJapaneseKana =
+    sourceLang === "ja" ||
+    blocks.some((b) => b && /[\u3040-\u30FF]/.test(String(b.jp_text || b.sourceText || "")));
+  const useStrictJpViPolish =
+    isComicScene &&
+    hasJapaneseKana &&
+    typeof TranslationPipeline.buildMangaPolishRequest === "function" &&
+    typeof TranslationPipeline.parseMangaPolishResponse === "function";
+
+  // Dedicated strict integer-ID JSON array polish mode for Japanese Manga -> Vietnamese
+  if (useStrictJpViPolish) {
+    const polishReq = TranslationPipeline.buildMangaPolishRequest(blocks);
+    if (polishReq.payloadItems.length === 0) {
+      return {
+        blocks: blocks.slice(),
+        model: "",
+        sceneSummary: "",
+        providerUsed: "",
+        fellBack: false,
+        polishDebugRaw: null
+      };
+    }
+
+    const orderedForFallback = polishReq.payloadItems.map((it) => ({
+      id: it.id,
+      sourceText: it.jp_text,
+      layer1Text: it.draft_vi
+    }));
+    const providers = buildLayer2WaterfallProviders(
+      settings,
+      polishReq.systemInstruction,
+      polishReq.userPrompt,
+      orderedForFallback,
+      sourceLang,
+      { responseSchema: MANGA_JP_VI_POLISH_SCHEMA, expectArray: true }
+    ).filter((p) => p.name !== "google-free");
+
+    if (providers.length === 0) {
+      return {
+        blocks: blocks.map((b) => Object.assign({}, b, { polished_from_api: false })),
+        model: "",
+        sceneSummary: "",
+        providerUsed: "",
+        fellBack: true,
+        polishDebugRaw: {
+          systemInstruction: polishReq.systemInstruction,
+          sentPayload: polishReq.userPrompt,
+          rawResponse: "",
+          providerUsed: "none",
+          errors: ["NO_POLISH_PROVIDER_CONFIGURED"]
         }
-      },
-      settings.aiQuality
+      };
+    }
+
+    let rawResponseStr = "";
+    let waterfall;
+    try {
+      waterfall = await TranslationPipeline.runTranslationWaterfall(
+        providers,
+        { expectedIds: polishReq.expectedIds },
+        { timeoutMs: 22000 }
+      );
+    } catch (wfErr) {
+      waterfall = {
+        ok: false,
+        result: null,
+        providerUsed: "",
+        fellBack: true,
+        attempts: [{ provider: "waterfall", error: wfErr instanceof Error ? wfErr.message : String(wfErr) }]
+      };
+    }
+
+    if (!waterfall.ok || !waterfall.result) {
+      const errSummary = (waterfall.attempts || []).map((a) => `${a.provider}:${a.error}`).join(" | ");
+      return {
+        blocks: blocks.map((b) => Object.assign({}, b, { polished_from_api: false })),
+        model: "",
+        sceneSummary: "",
+        providerUsed: "",
+        fellBack: true,
+        polishDebugRaw: {
+          systemInstruction: polishReq.systemInstruction,
+          sentPayload: polishReq.userPrompt,
+          rawResponse: errSummary,
+          providerUsed: waterfall.providerUsed || "failed",
+          errors: [errSummary || "POLISH_API_FAILED"]
+        }
+      };
+    }
+
+    rawResponseStr =
+      typeof waterfall.result.raw === "string"
+        ? waterfall.result.raw
+        : (() => {
+            try {
+              return JSON.stringify(waterfall.result.raw);
+            } catch {
+              return String(waterfall.result.raw || "");
+            }
+          })();
+
+    const parsedPolish = TranslationPipeline.parseMangaPolishResponse(
+      waterfall.result.raw,
+      polishReq.payloadItems,
+      polishReq.fallbackById
     );
-    parsed = res.data;
-    usedModel = res.model || "";
+    const validSet = new Set(parsedPolish.validIds);
+    const refinedBlocks = blocks.map((b) => Object.assign({}, b));
+
+    for (const [intId, origIdx] of polishReq.idToBlockIndex.entries()) {
+      const orig = blocks[origIdx];
+      if (!orig) continue;
+      const rawVi = String(orig.raw_vi_text != null ? orig.raw_vi_text : orig.translatedText || "").trim();
+      const gotPolished = validSet.has(intId);
+      const nextText = gotPolished
+        ? sanitizeLayer2BoxText(parsedPolish.byId.get(intId))
+        : rawVi;
+      const finalVi = gotPolished ? nextText : rawVi;
+      refinedBlocks[origIdx] = Object.assign({}, orig, {
+        jp_text: orig.jp_text != null ? orig.jp_text : orig.sourceText || "",
+        raw_vi_text: rawVi,
+        final_vi_text: finalVi,
+        translatedText: finalVi,
+        polished_from_api: gotPolished,
+        layer: gotPolished ? 2 : orig.layer || 1
+      });
+    }
+
+    return {
+      blocks: refinedBlocks,
+      model: waterfall.result.model || waterfall.providerUsed,
+      sceneSummary: "",
+      providerUsed: waterfall.providerUsed,
+      fellBack: !parsedPolish.exactMatch && parsedPolish.validIds.length === 0,
+      fallbackIds: parsedPolish.missingIds,
+      polishDebugRaw: {
+        systemInstruction: polishReq.systemInstruction,
+        sentPayload: polishReq.userPrompt,
+        rawResponse: rawResponseStr,
+        providerUsed: waterfall.providerUsed,
+        errors: parsedPolish.errors,
+        duplicateIds: parsedPolish.duplicateIds,
+        extraIds: parsedPolish.extraIds,
+        missingIds: parsedPolish.missingIds,
+        validCount: parsedPolish.validIds.length,
+        expectedCount: polishReq.expectedIds.length
+      }
+    };
   }
 
-  const rawItems = Array.isArray(parsed)
-    ? parsed
-    : Array.isArray(parsed && parsed.items)
-    ? parsed.items
-    : Array.isArray(parsed && parsed.boxes)
-    ? parsed.boxes
-    : Array.isArray(parsed && parsed.translations)
-    ? parsed.translations
-    : [];
+  // Pull rolling context window (8–12 recent pairs) ONLY for comic/manga/webtoon scenes.
+  // E-commerce product images must never inherit character dialogue context or pronouns.
+  const { scopeKey, storyKey } = TranslationPipeline.deriveStoryScopeKey(
+    opts.tabId || 0,
+    opts.pageUrl || ""
+  );
+  const rollingContextPairs =
+    isComicScene && settings.chapterContextEnabled !== false
+      ? ROLLING_CONTEXT.getPairs(scopeKey, storyKey)
+      : [];
 
-  if (rawItems.length === 0) {
-    throw new Error("AI Lớp 2 không trả về danh sách bản dịch hợp lệ.");
+  const chapterContextPrompt =
+    isComicScene && typeof MangaUtils.formatChapterContextPrompt === "function"
+      ? MangaUtils.formatChapterContextPrompt(opts.chapterContext)
+      : "";
+
+  const twoTier = TranslationPipeline.buildTwoTierPrompt({
+    bubbles: blocks,
+    readingDirection,
+    readingMode,
+    sourceLang,
+    imageSceneMode,
+    customStylePrompt: isComicScene ? settings.customStylePrompt || "" : "",
+    storyGenre: isComicScene ? settings.storyGenre || "" : "",
+    glossary: opts.glossary,
+    rollingContextPairs,
+    chapterContextPrompt
+  });
+
+  const { systemInstruction, userPrompt, orderedBubbles, expectedIds } = twoTier;
+  if (orderedBubbles.length === 0) {
+    return { blocks: blocks.slice(), model: "", sceneSummary: "", providerUsed: "", fellBack: false, polishDebugRaw: null };
   }
 
-  const imageSceneMode = options && options.imageSceneMode === "comic" ? "comic" : "ecommerce";
-  const refinedById = new Map();
-  for (let i = 0; i < rawItems.length; i++) {
-    const item = rawItems[i];
-    if (!item || typeof item !== "object") continue;
-    const itemId = item.id != null ? String(item.id).trim() : "";
-    const textVal = sanitizeLayer2BoxText(
-      item.t != null ? item.t : item.translatedText != null ? item.translatedText : item.text || ""
-    );
-    const rawBoxType = item.boxType != null ? String(item.boxType).trim() : "";
-    if (itemId && (textVal || rawBoxType)) {
-      refinedById.set(itemId, { text: textVal, rawBoxType });
+  const providers = buildLayer2WaterfallProviders(
+    settings,
+    systemInstruction,
+    userPrompt,
+    orderedBubbles,
+    sourceLang
+  );
+
+  // Fallback map keyed by strict 1-based numeric ID -> Layer 1 offline draft
+  const layer1FallbackById = new Map();
+  const origIdToNumericId = new Map();
+  for (const item of orderedBubbles) {
+    layer1FallbackById.set(item.id, item.layer1Text || item.sourceText || "");
+    if (item.origId) {
+      origIdToNumericId.set(String(item.origId).trim(), item.id);
     }
   }
 
-  // Strictly lock Layer 1 layout/order: ONLY update text and boxType matching 1-1 by ID.
-  // Any box whose ID is missing from AI output keeps its Layer 1 text & bbox intact.
-  const refinedBlocks = blocks.map((b, idx) => {
-    const bid = String(b.id || `box-${idx + 1}`);
-    const matched = refinedById.get(bid);
-    if (!matched) {
-      return Object.assign({}, b);
+  const waterfall = await TranslationPipeline.runTranslationWaterfall(
+    providers,
+    { expectedIds },
+    { timeoutMs: 22000 }
+  );
+
+  if (!waterfall.ok || !waterfall.result) {
+    const errSummary = waterfall.attempts.map((a) => `${a.provider}:${a.error}`).join(" | ");
+    throw new Error(errSummary || "Tất cả provider dịch AI đều thất bại.");
+  }
+
+  const wfRes = waterfall.result;
+  const rawPayload =
+    wfRes.kind === "translations-array"
+      ? { translations: wfRes.translations }
+      : wfRes.raw;
+
+  const parsed = TranslationPipeline.parseAndValidateTranslations(
+    rawPayload,
+    expectedIds,
+    layer1FallbackById,
+    origIdToNumericId
+  );
+
+  // If LLM returned JSON missing a few specific IDs, ONLY fallback those missing IDs
+  // to Google Free (if not already using Google Free) without discarding valid AI translations.
+  const finalTextByNumericId = new Map(parsed.translationsById);
+  const perIdFallbackUsed = parsed.missingIds.slice();
+  if (
+    parsed.missingIds.length > 0 &&
+    waterfall.providerUsed !== "google-free" &&
+    settings.enableGoogleFreeFallback !== false
+  ) {
+    const missingBubbles = orderedBubbles.filter((b) => parsed.missingIds.includes(b.id));
+    try {
+      const recovered = await callGoogleFreeTranslateBatch(
+        missingBubbles.map((b) => b.sourceText),
+        sourceLang
+      );
+      missingBubbles.forEach((b, idx) => {
+        const recText = String(recovered[idx] || "").trim();
+        if (recText) {
+          finalTextByNumericId.set(b.id, recText);
+        }
+      });
+    } catch {
+      // Keep Layer 1 fallback already stored in finalTextByNumericId
     }
-    const nextBoxType = matched.rawBoxType
-      ? MangaUtils.normalizeComicBoxType(matched.rawBoxType, b.blockType, imageSceneMode, {
-          sourceText: b.sourceText,
-          translatedText: matched.text || b.translatedText,
-          inBubble: Boolean(b.inBubble)
+  }
+
+  if (parsed.validIds.length === 0 && waterfall.providerUsed !== "google-free") {
+    throw new Error("AI Lớp 2 không trả về bản dịch hợp lệ nào.");
+  }
+
+  // Strictly lock Layer 1 layout/order: ONLY update text and boxType matching 1-1 via numeric ID -> origIndex.
+  const refinedBlocks = blocks.map((b) => Object.assign({}, b));
+  for (const item of orderedBubbles) {
+    const origIdx = item.origIndex;
+    const orig = blocks[origIdx];
+    if (!orig) continue;
+    const nextText = sanitizeLayer2BoxText(
+      finalTextByNumericId.get(item.id) || orig.translatedText || orig.sourceText
+    );
+    const rawBoxType = parsed.boxTypesById.get(item.id) || "";
+    const nextBoxType = rawBoxType
+      ? MangaUtils.normalizeComicBoxType(rawBoxType, orig.blockType, imageSceneMode, {
+          sourceText: orig.sourceText,
+          translatedText: nextText || orig.translatedText,
+          inBubble: Boolean(orig.inBubble)
         })
-      : b.boxType || "normal";
+      : orig.boxType || "normal";
     const nextBlockType =
       nextBoxType === "sfx"
         ? "sfx"
@@ -1587,21 +2216,34 @@ async function refineImageBoxesWithLayer2AI(blocks, options) {
         ? "skip"
         : "dialogue";
 
-    return Object.assign({}, b, {
-      translatedText: matched.text || b.translatedText,
+    const idSucceededOnPrimary = parsed.validIds.includes(item.id);
+    const rawVi = orig.raw_vi_text != null ? orig.raw_vi_text : orig.translatedText || "";
+    refinedBlocks[origIdx] = Object.assign({}, orig, {
+      jp_text: orig.jp_text != null ? orig.jp_text : orig.sourceText || "",
+      raw_vi_text: rawVi,
+      final_vi_text: nextText || orig.translatedText,
+      translatedText: nextText || orig.translatedText,
+      polished_from_api: idSucceededOnPrimary,
       boxType: nextBoxType,
       blockType: nextBlockType,
-      layer: 2
+      layer: idSucceededOnPrimary ? 2 : orig.layer || 1
     });
-  });
-
-  const sceneSummary =
-    parsed && typeof parsed.sceneSummary === "string" ? parsed.sceneSummary.trim() : "";
+  }
 
   return {
     blocks: refinedBlocks,
-    model: usedModel,
-    sceneSummary
+    model: wfRes.model || waterfall.providerUsed,
+    sceneSummary: parsed.sceneSummary || "",
+    providerUsed: waterfall.providerUsed,
+    fellBack: Boolean(waterfall.fellBack),
+    fallbackIds: perIdFallbackUsed,
+    polishDebugRaw: {
+      systemInstruction,
+      sentPayload: userPrompt,
+      rawResponse: typeof rawPayload === "string" ? rawPayload : JSON.stringify(rawPayload),
+      providerUsed: waterfall.providerUsed,
+      errors: []
+    }
   };
 }
 
@@ -1683,14 +2325,6 @@ function buildCropCollagePrompts(regionsMeta, styleProfile, sourceLang, glossary
           .join("\n")}`
       : "";
   const contextBlock = MangaUtils.formatChapterContextPrompt(chapterContext);
-
-  const pixelBubbleHintBlock =
-    isComicMode && Array.isArray(pixelHintBubbles) && pixelHintBubbles.length > 0
-      ? `Gợi ý vùng bóng thoại đã tách sẵn bằng pixel (MỖI mã B là 1 bóng thoại riêng biệt — hãy giữ tách riêng, KHÔNG gộp 2 mã B vào chung 1 block; bỏ qua nếu là nền tranh không có chữ, và bổ sung thêm các chữ viết tay / chữ không khung còn thiếu): ${pixelHintBubbles
-          .slice(0, 34)
-          .map((pb, idx) => `B${idx + 1}:[${pb.bbox.join(",")}]`)
-          .join(", ")}`
-      : "";
 
   const systemInstruction = [
     "Bạn là AI đọc & dịch chữ viết tay nguệch ngoạc / chữ dọc trong các ô bóng thoại truyện tranh được đánh số ID rõ ràng trên ảnh ghép (collage).",
@@ -2160,7 +2794,7 @@ async function runOfflineOcrOnTile(
         bubbles: detectedBubbles,
         imageSceneMode
       },
-      60000
+      30000
     );
     if (wasmRes && wasmRes.ok) {
       if (!forceWasmVerticalRetry || (Array.isArray(wasmRes.lines) && wasmRes.lines.length > 0)) {
@@ -2196,7 +2830,15 @@ async function runOfflineOcrOnTile(
 
   const clustered =
     ocrLines.length > 0
-      ? MangaUtils.clusterOcrLinesToBubbles(ocrLines, detectedBubbles, sourceLang)
+      ? MangaUtils.clusterOcrLinesToBubbles(ocrLines, detectedBubbles, sourceLang, {
+          imageRgba: tileRgba,
+          imgW: tileW,
+          imgH: tileH,
+          hasDarkDividerWallFn:
+            BubbleMergerMod && typeof BubbleMergerMod.hasDarkDividerWall === "function"
+              ? BubbleMergerMod.hasDarkDividerWall
+              : null
+        })
       : [];
 
   // Constraint #1: Only in `comic` mode with Layer 2 AI, collect missed/low-conf bubbles
@@ -2306,37 +2948,63 @@ async function runOfflineOcrOnTile(
     };
   }
 
-  // Step 3: Preprocess OCR text (NEVER run Chinese Simplified preprocessing on text with Japanese Kana)
-  const rawSources = clustered.map((c) => c.sourceText);
-  const preparedTexts = rawSources.map((txt) =>
-    containsHanzi(txt) && !/[\u3040-\u30FF]/.test(txt) ? preprocessChineseOcrText(txt) : txt
-  );
-
-  vlTrace("IMG:3-PREPROCESS", {
-    bubbleCount: clustered.length,
-    pairs: rawSources.slice(0, 5).map((raw, idx) => ({ raw, prepared: preparedTexts[idx] }))
+  // Step 3: Assign unique integer ID immediately after detect/group & carry unified block records
+  const trackedItems = clustered.map((c, idx) => {
+    const rawTxt = String(c.sourceText || "");
+    const preparedTxt =
+      containsHanzi(rawTxt) && !/[\u3040-\u30FF]/.test(rawTxt) ? preprocessChineseOcrText(rawTxt) : rawTxt;
+    return {
+      id: idx,
+      cluster: c,
+      text_bbox: Array.isArray(c.bbox) ? c.bbox.slice() : [0, 0, 0, 0],
+      bubble_bbox: c.inBubble && Array.isArray(c.bubbleBbox) ? c.bubbleBbox.slice() : null,
+      mask: null,
+      jp_text: rawTxt,
+      preparedText: preparedTxt,
+      raw_vi_text: "",
+      final_vi_text: "",
+      detectedLang: "AUTO"
+    };
   });
 
-  // Step 4: Layer 1 Offline Translation using the EXACT SAME shared multiLangEngine as web translation
+  vlTrace("IMG:3-PREPROCESS", {
+    bubbleCount: trackedItems.length,
+    pairs: trackedItems.slice(0, 5).map((it) => ({ id: it.id, raw: it.jp_text, prepared: it.preparedText }))
+  });
+
+  // Step 4: Layer 1 Offline Translation mapped back strictly by trackedItem.id (no fragile parallel zipping)
   const t0 = Date.now();
-  let translations;
-  let langs;
+  const translatedById = new Map();
+  const langById = new Map();
   try {
-    const l1 = await translateLayer1Offline(preparedTexts, sourceLang, glossary, {
-      isOcr: true,
-      readingMode: normalizeReadingMode(readingMode),
-      imageSceneMode,
-      offlineMtEngine
+    const l1 = await translateLayer1Offline(
+      trackedItems.map((it) => it.preparedText),
+      sourceLang,
+      glossary,
+      {
+        isOcr: true,
+        readingMode: normalizeReadingMode(readingMode),
+        imageSceneMode,
+        offlineMtEngine
+      }
+    );
+    trackedItems.forEach((it, pos) => {
+      const trVal = l1.translations && l1.translations[pos] != null ? String(l1.translations[pos]) : it.preparedText;
+      const lgVal = l1.langs && l1.langs[pos] != null ? String(l1.langs[pos]).toUpperCase() : "AUTO";
+      translatedById.set(it.id, trVal);
+      langById.set(it.id, lgVal);
+      it.raw_vi_text = trVal;
+      it.final_vi_text = trVal;
+      it.detectedLang = lgVal;
     });
-    translations = l1.translations;
-    langs = l1.langs;
     vlTrace("IMG:4-LAYER1:OK", {
       latencyMs: Date.now() - t0,
       dictStats: multiLangEngine.stats.zh,
-      samples: preparedTexts.slice(0, 5).map((src, idx) => ({
-        in: src,
-        lang: langs[idx],
-        out: translations[idx]
+      samples: trackedItems.slice(0, 5).map((it) => ({
+        id: it.id,
+        in: it.preparedText,
+        lang: langById.get(it.id),
+        out: translatedById.get(it.id)
       }))
     });
   } catch (err) {
@@ -2349,9 +3017,10 @@ async function runOfflineOcrOnTile(
 
   const extraGarbageRegions = [];
   const isEcommerceMode = imageSceneMode === "ecommerce";
-  const blocks = clustered.map((c, idx) => {
-    const srcText = preparedTexts[idx] || c.sourceText;
-    const trText = translations[idx] || srcText;
+  const blocks = trackedItems.map((it) => {
+    const c = it.cluster;
+    const srcText = it.preparedText || c.sourceText;
+    const trText = translatedById.get(it.id) || srcText;
     let inBubble = Boolean(c.inBubble);
     const isRepetitive = MangaUtils.isRepetitiveOcrGarbage(srcText, trText);
     const isGarbageNoise = MangaUtils.isOcrGarbageBlock(srcText, trText, inBubble);
@@ -2412,13 +3081,20 @@ async function runOfflineOcrOnTile(
         : "dialogue";
 
     return {
-      order: idx + 1,
+      id: it.id,
+      order: it.id + 1,
       blockType: resolvedBlockType,
       boxType: resolvedBoxType,
       imageSceneMode,
       sourceText: srcText,
       translatedText: trText,
-      detectedLang: String(langs[idx] || "AUTO").toUpperCase(),
+      jp_text: it.jp_text,
+      raw_vi_text: trText,
+      final_vi_text: trText,
+      text_bbox: it.text_bbox,
+      bubble_bbox: inBubble && Array.isArray(it.bubble_bbox) ? it.bubble_bbox.slice() : null,
+      mask: it.mask,
+      detectedLang: langById.get(it.id) || "AUTO",
       bbox: c.bbox,
       lineCount: c.lineCount || 1,
       lockedRegion: Boolean(c.lockedRegion),
@@ -2426,6 +3102,7 @@ async function runOfflineOcrOnTile(
       bubbleBbox: inBubble && Array.isArray(c.bubbleBbox) ? c.bubbleBbox.slice() : undefined,
       bubbleContour: inBubble && Array.isArray(c.bubbleContour) ? c.bubbleContour.map((p) => p.slice()) : undefined,
       sourceAnchorBbox: Array.isArray(c.sourceAnchorBbox) ? c.sourceAnchorBbox.slice() : undefined,
+      ocrLineBoxes: Array.isArray(c.ocrLineBoxes) ? c.ocrLineBoxes.map((lb) => lb.slice()) : [c.bbox.slice()],
       bubbleClusterCount: inBubble ? Number(c.bubbleClusterCount) || 0 : 0,
       isDarkBubble: Boolean(c.isDarkBubble),
       _isRepetitiveBg: isNonBubbleGarbage
@@ -2526,9 +3203,13 @@ function cloneBlocksArray(blocks) {
   return blocks.map((b) =>
     Object.assign({}, b, {
       bbox: Array.isArray(b.bbox) ? b.bbox.slice(0, 4) : b.bbox,
+      text_bbox: Array.isArray(b.text_bbox) ? b.text_bbox.slice(0, 4) : b.text_bbox,
+      bubble_bbox: Array.isArray(b.bubble_bbox) ? b.bubble_bbox.slice(0, 4) : b.bubble_bbox,
       bubbleBbox: Array.isArray(b.bubbleBbox) ? b.bubbleBbox.slice(0, 4) : b.bubbleBbox,
       sourceAnchorBbox: Array.isArray(b.sourceAnchorBbox) ? b.sourceAnchorBbox.slice(0, 4) : b.sourceAnchorBbox,
-      bubbleContour: Array.isArray(b.bubbleContour) ? b.bubbleContour.map((p) => p.slice(0, 2)) : b.bubbleContour
+      bubbleContour: Array.isArray(b.bubbleContour) ? b.bubbleContour.map((p) => p.slice(0, 2)) : b.bubbleContour,
+      ocrLineBoxes: Array.isArray(b.ocrLineBoxes) ? b.ocrLineBoxes.map((lb) => lb.slice(0, 4)) : b.ocrLineBoxes,
+      _ocrLineBoxesFull: Array.isArray(b._ocrLineBoxesFull) ? b._ocrLineBoxesFull.map((lb) => lb.slice(0, 4)) : b._ocrLineBoxesFull
     })
   );
 }
@@ -2723,17 +3404,41 @@ async function buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, full
       }
       return both / Math.max(1, Math.min(areaA, areaB));
     };
+    const resolveChamberContourPx = (snapObj) => {
+      if (Array.isArray(snapObj.maskContourPx) && snapObj.maskContourPx.length >= 3) {
+        return snapObj.maskContourPx;
+      }
+      if (BubbleFitterMod && typeof BubbleFitterMod.fitBubbleContourRayCast === "function" && tileRgba && tileW > 8 && tileH > 8) {
+        const pxBox = [
+          snapObj.offsetY,
+          snapObj.offsetX,
+          snapObj.offsetY + snapObj.height,
+          snapObj.offsetX + snapObj.width
+        ];
+        try {
+          const fitted = BubbleFitterMod.fitBubbleContourRayCast(tileRgba, tileW, tileH, pxBox, {
+            numRays: 36,
+            paddingRatio: 0.1,
+            expandXRatio: 0.08
+          });
+          if (fitted && Array.isArray(fitted.contour) && fitted.contour.length >= 6) {
+            return fitted.contour;
+          }
+        } catch {
+          // Fall back to ellipse contour below
+        }
+      }
+      return MangaUtils.generateEllipseContour(snapObj.width, snapObj.height).map((p) => ({
+        x: snapObj.offsetX + p.x,
+        y: snapObj.offsetY + p.y
+      }));
+    };
+
     if (solidBlocks.length >= 2 && typeof MangaUtils.partitionBubblePolygonsVoronoi === "function") {
       for (let i = 0; i < solidBlocks.length; i++) {
         const bi = solidBlocks[i];
         const snapI = bi._snap;
-        const polyI =
-          Array.isArray(snapI.maskContourPx) && snapI.maskContourPx.length >= 3
-            ? snapI.maskContourPx
-            : MangaUtils.generateEllipseContour(snapI.width, snapI.height).map((p) => ({
-                x: snapI.offsetX + p.x,
-                y: snapI.offsetY + p.y
-              }));
+        const polyI = resolveChamberContourPx(snapI);
         const peers = [snapI.anchorCenter];
         for (let j = 0; j < solidBlocks.length; j++) {
           if (i === j) continue;
@@ -2744,15 +3449,28 @@ async function buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, full
         }
         if (peers.length >= 2) {
           const cells = MangaUtils.partitionBubblePolygonsVoronoi(polyI, peers, 6);
-          if (cells && cells[0] && cells[0].length >= 3) {
-            snapI.voronoiPolyPx = cells[0];
+          const candidateCell = cells && cells[0] && cells[0].length >= 3 ? cells[0] : null;
+          if (candidateCell && TypesetterMod && typeof TypesetterMod.evaluateSharedBubbleRollback === "function") {
+            const check = TypesetterMod.evaluateSharedBubbleRollback(
+              polyI,
+              candidateCell,
+              bi.translatedText || bi.sourceText || "",
+              null,
+              { minSharedFontRatio: 0.85, minReadableFont: 10.5 }
+            );
+            snapI.voronoiPolyPx = check.poly;
+            bi._sharedCellRolledBack = Boolean(check.rolledBack);
+          } else if (candidateCell) {
+            snapI.voronoiPolyPx = candidateCell;
+          } else {
+            snapI.voronoiPolyPx = polyI;
           }
         } else {
           snapI.voronoiPolyPx = polyI;
         }
       }
-    } else if (solidBlocks.length === 1 && solidBlocks[0]._snap.maskContourPx) {
-      solidBlocks[0]._snap.voronoiPolyPx = solidBlocks[0]._snap.maskContourPx;
+    } else if (solidBlocks.length === 1) {
+      solidBlocks[0]._snap.voronoiPolyPx = resolveChamberContourPx(solidBlocks[0]._snap);
     }
 
     for (let k = 0; k < tileBlocks.length; k++) {
@@ -2779,6 +3497,26 @@ async function buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, full
           b.voronoiContour = MangaUtils.remapContourToFull(normCell, tile, fullHeight);
         }
 
+        // Precompute Voronoi polygon membership once per pixel (avoids 25x pointInPolygonXY inside dilation)
+        let cellMask = null;
+        if (Array.isArray(cellPoly) && cellPoly.length >= 3) {
+          cellMask = new Uint8Array(w * h);
+          for (let ly = 0; ly < h; ly++) {
+            const gy = oy + ly;
+            if (gy < 0 || gy >= tileH) continue;
+            const row = ly * w;
+            for (let lx = 0; lx < w; lx++) {
+              const idx = row + lx;
+              if (!mask[idx] || dist[idx] < minBorderDist) continue;
+              const gx = ox + lx;
+              if (gx < 0 || gx >= tileW) continue;
+              if (MangaUtils.pointInPolygonXY(gx + 0.5, gy + 0.5, cellPoly)) {
+                cellMask[idx] = 1;
+              }
+            }
+          }
+        }
+
         const inkMask = new Uint8Array(w * h);
         let hasInk = false;
         for (let ly = 0; ly < h; ly++) {
@@ -2789,9 +3527,9 @@ async function buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, full
           for (let lx = 0; lx < w; lx++) {
             const idx = row + lx;
             if (!mask[idx] || dist[idx] < minBorderDist) continue;
+            if (cellMask && !cellMask[idx]) continue;
             const gx = ox + lx;
             if (gx < 0 || gx >= tileW) continue;
-            if (cellPoly && !MangaUtils.pointInPolygonXY(gx + 0.5, gy + 0.5, cellPoly)) continue;
             const off = (tRow + gx) * 4;
             const diff =
               Math.abs(tileRgba[off] - bgR) +
@@ -2805,15 +3543,16 @@ async function buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, full
         }
 
         if (hasInk) {
-          // Dilate inkMask by 2px (radius <= sqrt(5)) strictly inside mask & dist >= minBorderDist & Voronoi territory
+          // Dilate inkMask by 3px (radius <= 3) strictly inside mask & dist >= minBorderDist & Voronoi territory
+          // so tall vertical JP kanji/kana serifs and strokes never poke above/below the erased region.
           for (let ly = 0; ly < h; ly++) {
             const row = ly * w;
             for (let lx = 0; lx < w; lx++) {
               if (!inkMask[row + lx]) continue;
-              const yMin = Math.max(0, ly - 2);
-              const yMax = Math.min(h - 1, ly + 2);
-              const xMin = Math.max(0, lx - 2);
-              const xMax = Math.min(w - 1, lx + 2);
+              const yMin = Math.max(0, ly - 3);
+              const yMax = Math.min(h - 1, ly + 3);
+              const xMin = Math.max(0, lx - 3);
+              const xMax = Math.min(w - 1, lx + 3);
               for (let ny = yMin; ny <= yMax; ny++) {
                 const dy = ny - ly;
                 const nRow = ny * w;
@@ -2822,12 +3561,12 @@ async function buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, full
                 const gRow = gy * tileW;
                 for (let nx = xMin; nx <= xMax; nx++) {
                   const dx = nx - lx;
-                  if (dx * dx + dy * dy > 5) continue;
+                  if (dx * dx + dy * dy > 9) continue;
                   const nIdx = nRow + nx;
                   if (!mask[nIdx] || dist[nIdx] < minBorderDist) continue;
+                  if (cellMask && !cellMask[nIdx]) continue;
                   const gx = ox + nx;
                   if (gx < 0 || gx >= tileW) continue;
-                  if (cellPoly && !MangaUtils.pointInPolygonXY(gx + 0.5, gy + 0.5, cellPoly)) continue;
                   const outOff = (gRow + gx) * 4;
                   if (outData[outOff + 3] === 0) paintedCount++;
                   outData[outOff] = bgR;
@@ -2841,19 +3580,28 @@ async function buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, full
           b.canvasWiped = true;
         }
 
-        // Binarizer sweep on raw OCR line boxes that extend past narrow pinched flood-fill necks
-        if (Array.isArray(ocrLineBoxesFull) && ocrLineBoxesFull.length > 0 && typeof MangaUtils.extractStrokeMaskOtsu === "function") {
-          for (let li = 0; li < ocrLineBoxesFull.length; li++) {
-            const lb = ocrLineBoxesFull[li];
-            const tx1 = Math.max(0, Math.floor((((lb[1] / 1000) * fullWidth) - tile.x) * scale) - 2);
-            const ty1 = Math.max(0, Math.floor((((lb[0] / 1000) * fullHeight) - tile.y) * scale) - 2);
-            const tx2 = Math.min(tileW, Math.ceil((((lb[3] / 1000) * fullWidth) - tile.x) * scale) + 2);
-            const ty2 = Math.min(tileH, Math.ceil((((lb[2] / 1000) * fullHeight) - tile.y) * scale) + 2);
+        // Binarizer sweep on raw OCR line boxes & original text_bbox so tall vertical JP strokes outside pinched necks are fully erased
+        const sweepBoxes = Array.isArray(ocrLineBoxesFull) ? ocrLineBoxesFull.slice() : [];
+        if (Array.isArray(b.text_bbox) && b.text_bbox.length >= 4) {
+          sweepBoxes.push(b.text_bbox);
+        }
+        if (sweepBoxes.length > 0 && typeof MangaUtils.extractStrokeMaskOtsu === "function") {
+          for (let li = 0; li < sweepBoxes.length; li++) {
+            const lb = sweepBoxes[li];
+            const rawBoxW = Math.max(4, (((lb[3] - lb[1]) / 1000) * fullWidth) * scale);
+            const rawBoxH = Math.max(4, (((lb[2] - lb[0]) / 1000) * fullHeight) * scale);
+            const isTallVertBox = rawBoxH >= rawBoxW * 1.2;
+            const padX = isTallVertBox ? Math.max(4, Math.round(rawBoxW * 0.14)) : 4;
+            const padY = isTallVertBox ? Math.max(6, Math.min(20, Math.round(rawBoxW * 0.28))) : 4;
+            const tx1 = Math.max(0, Math.floor((((lb[1] / 1000) * fullWidth) - tile.x) * scale) - padX);
+            const ty1 = Math.max(0, Math.floor((((lb[0] / 1000) * fullHeight) - tile.y) * scale) - padY);
+            const tx2 = Math.min(tileW, Math.ceil((((lb[3] / 1000) * fullWidth) - tile.x) * scale) + padX);
+            const ty2 = Math.min(tileH, Math.ceil((((lb[2] / 1000) * fullHeight) - tile.y) * scale) + padY);
             const pw = tx2 - tx1;
             const ph = ty2 - ty1;
-            if (pw < 4 || ph < 4 || pw * ph > 120000) continue;
+            if (pw < 4 || ph < 4 || pw * ph > 180000) continue;
 
-            // Count how much of this OCR box sits outside snap.mask (skip if already 100% covered)
+            // Always sweep vertical tall boxes generously; skip non-vertical boxes only if 100% covered
             let missedPx = 0;
             for (let py = 0; py < ph; py++) {
               const gy = ty1 + py;
@@ -2865,14 +3613,14 @@ async function buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, full
                 if (!inSnap) missedPx++;
               }
             }
-            if (missedPx < Math.max(8, pw * ph * 0.08)) continue;
+            if (!isTallVertBox && missedPx < Math.max(8, pw * ph * 0.05)) continue;
 
             const patch = new Uint8ClampedArray(pw * ph * 4);
             for (let py = 0; py < ph; py++) {
               const srcRow = ((ty1 + py) * tileW + tx1) * 4;
               patch.set(tileRgba.subarray(srcRow, srcRow + pw * 4), py * pw * 4);
             }
-            const otsu = MangaUtils.extractStrokeMaskOtsu(patch, pw, ph, { dilatePx: 2 });
+            const otsu = MangaUtils.extractStrokeMaskOtsu(patch, pw, ph, { dilatePx: isTallVertBox ? 3 : 2 });
             if (!otsu || otsu.empty) continue;
             for (let py = 0; py < ph; py++) {
               const gy = ty1 + py;
@@ -2880,7 +3628,7 @@ async function buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, full
               for (let px = 0; px < pw; px++) {
                 if (!otsu.mask[py * pw + px]) continue;
                 const gx = tx1 + px;
-                // Do not overwrite already-clean interior borders if dist < minBorderDist
+                // Do not overwrite bubble outlines when inside mask with dist < minBorderDist
                 const lx = gx - ox;
                 const ly = gy - oy;
                 if (lx >= 0 && lx < w && ly >= 0 && ly < h && mask[ly * w + lx] && dist[ly * w + lx] < minBorderDist) {
@@ -2924,17 +3672,33 @@ async function buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, full
           patch.set(tileRgba.subarray(srcRow, srcRow + pw * 4), dstRow);
         }
 
-        const otsu = MangaUtils.extractStrokeMaskOtsu(patch, pw, ph, { dilatePx: 2 });
-        if (!otsu || otsu.empty) continue;
-        const inpainted = MangaUtils.inpaintTeleaFMMPatch(patch, pw, ph, otsu.mask, 3);
-        if (inpainted <= 0) continue;
+        let appliedMask = null;
+        if (InpainterMod && typeof InpainterMod.smartInpaintRegion === "function") {
+          const lineCountEst = Math.max(1, Number(b.lineCount) || 1);
+          const estFontHeight = Math.max(12, Math.min(48, Math.round((ty2 - ty1) / lineCountEst)));
+          const teleaRadius = pw * ph > 90000 ? 2 : 3;
+          const res = InpainterMod.smartInpaintRegion(patch, pw, ph, {
+            fontHeight: estFontHeight,
+            radius: teleaRadius
+          });
+          if (!res || res.method === "none" || res.paintedCount <= 0) continue;
+          appliedMask = res.mask;
+          b.inpaintMethod = res.method;
+        } else {
+          const otsu = MangaUtils.extractStrokeMaskOtsu(patch, pw, ph, { dilatePx: 2 });
+          if (!otsu || otsu.empty) continue;
+          const inpainted = MangaUtils.inpaintTeleaFMMPatch(patch, pw, ph, otsu.mask, 3);
+          if (inpainted <= 0) continue;
+          appliedMask = otsu.mask;
+          b.inpaintMethod = "telea";
+        }
 
         for (let py = 0; py < ph; py++) {
           const pRow = py * pw;
           const gRow = (ty1 + py) * tileW;
           for (let px = 0; px < pw; px++) {
             const pIdx = pRow + px;
-            if (!otsu.mask[pIdx]) continue;
+            if (!appliedMask[pIdx]) continue;
             const pOff = pIdx * 4;
             const gOff = (gRow + tx1 + px) * 4;
             if (outData[gOff + 3] === 0) paintedCount++;
@@ -3032,6 +3796,9 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
   const resolvedReadingMode = normalizeReadingMode(readingMode, settings);
   const resolvedOfflineMtEngine = normalizeOfflineMtEngine(offlineMtEngine, settings);
   const imageSceneMode = MangaUtils.resolveImageSceneMode(imageMode, pageUrl, sourceLang, resolvedReadingMode);
+  const PIPELINE_DEADLINE_MS = 85000;
+  const pipelineStartMs = Date.now();
+  const isPipelineOverBudget = () => Date.now() - pipelineStartMs >= PIPELINE_DEADLINE_MS;
 
   let bitmap = null;
   if (blob && typeof createImageBitmap === "function" && typeof OffscreenCanvas !== "undefined") {
@@ -3071,7 +3838,11 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
   let collectedOcrErrors = [];
   let completedTiles = 0;
 
-  const isComicVisionFirst = imageSceneMode === "comic" && Boolean(useLayer2AI);
+  const isComicVisionFirst =
+    imageSceneMode === "comic" &&
+    Boolean(useLayer2AI) &&
+    sourceLang !== "ja" &&
+    !(opts && opts.preferLayer1Polish);
   const offlineOcrReady = useLayer2AI && !isComicVisionFirst ? await isOfflineOcrLikelyAvailable() : true;
   vlTrace("IMG:PIPELINE:START", {
     imgUrl: imgUrl ? imgUrl.slice(0, 120) : "(base64)",
@@ -3129,6 +3900,7 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
         }
       }
 
+      const remappedTextBbox = MangaUtils.remapTileBboxToFull(b.bbox, tile, fullHeight);
       const remapped = MangaUtils.remapTileBboxToFull(finalTileBbox, tile, fullHeight);
       const remappedBubble = Array.isArray(bubbleBboxTile)
         ? MangaUtils.remapTileBboxToFull(bubbleBboxTile, tile, fullHeight).bbox
@@ -3149,29 +3921,51 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
         isSolidBubble && snapRes && typeof MangaUtils.extractMaskContourPolygon === "function"
           ? MangaUtils.extractMaskContourPolygon(snapRes.mask, snapRes.width, snapRes.height, snapRes.offsetX, snapRes.offsetY)
           : null;
+      const maskContourNorm =
+        Array.isArray(maskContourPx) && maskContourPx.length >= 3 && encInfo.tileW > 0 && encInfo.tileH > 0
+          ? maskContourPx.map((p) => [
+              Math.round((((tile.y + (p.y / encInfo.tileH) * tile.height) / Math.max(1, fullHeight)) * 1000) * 10) / 10,
+              Math.round((((tile.x + (p.x / encInfo.tileW) * tile.width) / Math.max(1, fullWidth)) * 1000) * 10) / 10
+            ])
+          : undefined;
       const remappedOcrBoxes = Array.isArray(b.ocrLineBoxes)
         ? b.ocrLineBoxes.map((lb) => MangaUtils.remapTileBboxToFull(lb, tile, fullHeight).bbox)
-        : [MangaUtils.remapTileBboxToFull(b.bbox, tile, fullHeight).bbox];
+        : [remappedTextBbox.bbox];
       const blockObj = {
-        id: `l1-${Date.now()}-${tIdx}-${i}`,
+        id: typeof b.id === "number" && Number.isInteger(b.id) ? b.id : i,
         order: tIdx * 100 + (b.order || i + 1),
         blockType: b.blockType || "dialogue",
         boxType: b.boxType || "bubble",
         imageSceneMode: b.imageSceneMode || imageSceneMode,
         sourceText: b.sourceText,
         translatedText: b.translatedText,
+        jp_text: b.jp_text != null ? b.jp_text : b.sourceText || "",
+        raw_vi_text: b.raw_vi_text != null ? b.raw_vi_text : b.translatedText || "",
+        final_vi_text: b.final_vi_text != null ? b.final_vi_text : b.translatedText || "",
+        text_bbox: remappedTextBbox.bbox,
+        bubble_bbox: remappedBubble || (isSolidBubble ? remapped.bbox : null),
+        mask: isSolidBubble && snapRes ? {
+          hasMask: true,
+          width: snapRes.width,
+          height: snapRes.height,
+          offsetX: snapRes.offsetX,
+          offsetY: snapRes.offsetY,
+          contour: maskContourNorm
+        } : null,
         detectedLang: b.detectedLang || "AUTO",
+        // Keep `bbox` for backward compat with existing callers/tests; typesetter prefers `bubble_bbox` on comic bubbles
         bbox: remapped.bbox,
         edgeMarginScore: remapped.edgeMarginScore,
         lineCount: b.lineCount || 1,
         lockedRegion: safeAreaLocked,
         inBubble,
         bubbleBbox: remappedBubble,
-        sourceAnchorBbox: remappedAnchor,
-        bubbleContour: remappedContour,
+        sourceAnchorBbox: remappedAnchor || remappedTextBbox.bbox,
+        bubbleContour: remappedContour || maskContourNorm,
         bubbleClusterCount: Number(b.bubbleClusterCount) || 0,
         isSolidBubble,
         isDarkBubble,
+        isFlatPaper: isSolidBubble,
         bgColor,
         _isRepetitiveBg: Boolean(b._isRepetitiveBg),
         _tileIdx: tIdx,
@@ -3350,16 +4144,20 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     if (isComicVisionFirst && enc.tileRgba && enc.tileW > 40 && enc.tileH > 40) {
       const rawHints = MangaUtils.detectSpeechBubblesFromRgba(enc.tileRgba, enc.tileW, enc.tileH);
       let yoloHints = [];
-      try {
-        const yRes = await sendToOffscreen(
-          { type: "vl:offscreen-yolo-bubbles", imageBase64: tileBase64, mimeType: tileMime },
-          8000
-        );
-        if (yRes && yRes.ok && Array.isArray(yRes.bubbles)) {
-          yoloHints = yRes.bubbles;
+      if (!yoloBubblesDisabled) {
+        try {
+          const yRes = await sendToOffscreen(
+            { type: "vl:offscreen-yolo-bubbles", imageBase64: tileBase64, mimeType: tileMime },
+            3000
+          );
+          if (yRes && yRes.ok && Array.isArray(yRes.bubbles)) {
+            yoloHints = yRes.bubbles;
+          } else if (!yRes || yRes.unavailable || !yRes.ok) {
+            yoloBubblesDisabled = true;
+          }
+        } catch {
+          yoloBubblesDisabled = true;
         }
-      } catch {
-        // Offscreen YOLO optional hint
       }
       const combined = yoloHints.length > 0 ? yoloHints.concat(rawHints.filter((h) => h && h.isDark)) : rawHints;
       pixelHintBubbles = combined.filter((hb) => {
@@ -3636,6 +4434,10 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     if (isComicVisionFirst) {
       // Vision-First architecture for comic + Layer 2 AI (1 Vision API call per tile, zero Offline OCR)
       for (let tIdx = 0; tIdx < tiles.length; tIdx++) {
+        if (isPipelineOverBudget()) {
+          vlTrace("IMG:PIPELINE:DEADLINE", { phase: "vision-first", completed: tIdx, total: tiles.length });
+          break;
+        }
         const tile = tiles[tIdx];
         try {
           debugStats.visionTileCalled++;
@@ -3724,6 +4526,10 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     } else {
       // Standard Offline OCR -> Layer 1 (and Layer 2 batch refine for ecommerce / Layer 1 fallback)
       for (let tIdx = 0; tIdx < tiles.length; tIdx++) {
+        if (isPipelineOverBudget()) {
+          vlTrace("IMG:PIPELINE:DEADLINE", { phase: "offline-ocr", completed: tIdx, total: tiles.length });
+          break;
+        }
         const tile = tiles[tIdx];
         const { tileBase64, tileMime, tileRgba, tileW, tileH } = await encodeTileForPipeline(
           bitmap,
@@ -3824,6 +4630,10 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
 
       if (useLayer2AI && imageSceneMode === "comic" && tileFallbackBatches.size > 0 && tilesNeedingFullVision.size === 0) {
         for (const [tIdx, batch] of tileFallbackBatches.entries()) {
+          if (isPipelineOverBudget()) {
+            vlTrace("IMG:PIPELINE:DEADLINE", { phase: "collage", tile: tIdx + 1 });
+            break;
+          }
           try {
             debugStats.visionCollageRegions += batch.regions.length;
             notifyImageProgress(tabId, imgUrl, tIdx, tiles.length, "ai");
@@ -3865,6 +4675,10 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
 
       if (useLayer2AI && tilesNeedingFullVision.size > 0) {
         for (const tIdx of tilesNeedingFullVision) {
+          if (isPipelineOverBudget()) {
+            vlTrace("IMG:PIPELINE:DEADLINE", { phase: "vision-fallback", tile: tIdx + 1 });
+            break;
+          }
           const l1OnTile = rawCollected.filter((b) => b && b._tileIdx === tIdx && b.boxType !== "skip");
           try {
             debugStats.visionTileCalled++;
@@ -3933,6 +4747,14 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
       }
     }
 
+    if (isPipelineOverBudget() && rawCollected.length === 0) {
+      const err = new Error(
+        "Dịch ảnh quá thời gian cho phép (85 giây). Hãy thử lại, cài install-win-ocr.bat để tăng tốc OCR offline, hoặc chuyển bộ dịch offline sang Từ điển thuần (dict)."
+      );
+      err.code = "IMAGE_PIPELINE_TIMEOUT";
+      throw err;
+    }
+
     // Collapse repeated non-bubble background garbage blocks so we never draw multiple white boxes
     const collapsedRaw = [];
     const seenRepetitiveBg = [];
@@ -3977,6 +4799,26 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     // Sort in comic reading order
     blocks = MangaUtils.normalizeReadingOrder(blocks, sourceLang);
 
+    // Assign page-wide unique integer IDs (0..N-1) immediately after merge/sort so Layer 1 & Layer 2 share 1:1 IDs
+    if (imageSceneMode === "comic") {
+      blocks = blocks.map((b, idx) =>
+        Object.assign({}, b, {
+          id: idx,
+          order: idx + 1,
+          jp_text: b.jp_text != null ? b.jp_text : b.sourceText || "",
+          raw_vi_text: b.raw_vi_text != null ? b.raw_vi_text : b.translatedText || "",
+          final_vi_text: b.final_vi_text != null ? b.final_vi_text : b.translatedText || "",
+          text_bbox: Array.isArray(b.text_bbox) ? b.text_bbox.slice() : Array.isArray(b.bbox) ? b.bbox.slice() : [0, 0, 0, 0],
+          bubble_bbox: Array.isArray(b.bubble_bbox)
+            ? b.bubble_bbox.slice()
+            : Array.isArray(b.bubbleBbox)
+            ? b.bubbleBbox.slice()
+            : null,
+          polished_from_api: Boolean(b.polished_from_api)
+        })
+      );
+    }
+
     // Finalize geometry + adaptive colors BEFORE Layer 2 text refinement so Layer 2 boxes align 100% with Layer 1
     let layer1FinalBlocks = [];
     if (blocks.length > 0) {
@@ -3989,9 +4831,10 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
       }
     }
 
-    // Build per-tile Selective Ink Wipe transparent overlays (for solid comic bubbles)
+    // Build per-tile Selective Ink Wipe + Telea FMM overlays for ALL comic pages
+    // (both Layer 1 Offline AND Layer 2 Vision-First — fixes Layer 1 drawing hard white rectangles over panel borders!)
     const cleanOverlays =
-      isComicVisionFirst && blocks.length > 0
+      imageSceneMode === "comic" && blocks.length > 0
         ? await buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, fullHeight)
         : [];
     for (let i = 0; i < blocks.length; i++) {
@@ -4000,7 +4843,8 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
       delete blocks[i]._safeAreaLocked;
     }
 
-    // 3) Layer 2 AI batch refinement on remaining Layer 1 boxes (ecommerce or non-vision-first)
+    // 3) Layer 2 AI batch refinement / polish on remaining Layer 1 boxes
+    let polishDebugRaw = null;
     if (useLayer2AI && !isComicVisionFirst) {
       if (blocks.length > 0) {
         const l1NeedRefine = blocks.filter((b) => b.layer !== 2);
@@ -4020,8 +4864,13 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
               sourceLang,
               glossary,
               chapterContext: runningContext,
+              tabId,
+              pageUrl,
               settings
             });
+            if (refined.polishDebugRaw) {
+              polishDebugRaw = refined.polishDebugRaw;
+            }
             const refinedMap = new Map(refined.blocks.map((rb) => [rb.id, rb]));
             const candidateBlocks = MangaUtils.filterBlocksBySfx(
               blocks.map((b) => refinedMap.get(b.id) || b),
@@ -4039,12 +4888,19 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
               blocks = candidateBlocks;
               if (refined.model) usedModel = refined.model;
               if (refined.sceneSummary) lastSceneSummary = refined.sceneSummary;
-              layerUsed = 2;
+              layerUsed = blocks.some((b) => b.polished_from_api || b.layer === 2) ? 2 : 1;
+              if (refined.fellBack) fallbackFromLayer2 = true;
               vlTrace("IMG:5-LAYER2-BATCH:OK", { model: usedModel, boxes: blocks.length });
             }
           } catch (batchErr) {
             const errMsg = batchErr instanceof Error ? batchErr.message : String(batchErr);
             if (!debugStats.layer2Error) debugStats.layer2Error = errMsg;
+            polishDebugRaw = {
+              sentPayload: "",
+              rawResponse: errMsg,
+              providerUsed: "error",
+              errors: [errMsg]
+            };
             vlTraceError("IMG:5-LAYER2-BATCH:FALLBACK-TO-L1", { error: errMsg });
             blocks = preRefineBlocks;
             fallbackFromLayer2 = true;
@@ -4066,6 +4922,11 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     if (visionFallbackErrors.length > 0 && !debugStats.layer2Error) {
       debugStats.layer2Error = visionFallbackErrors.join(" | ");
     }
+
+    const debugArtifacts =
+      settings && settings.debugMangaPipeline === true && imageSceneMode === "comic"
+        ? await buildMangaDebugArtifacts(bitmap, blocks, fullWidth, fullHeight, polishDebugRaw)
+        : null;
 
     const nextContext = MangaUtils.updateChapterContext(
       chapterContext,
@@ -4093,6 +4954,7 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
       fallbackFromLayer2,
       visionFallbackError: visionFallbackErrors.length > 0 ? visionFallbackErrors.join(" | ") : "",
       debugStats,
+      debugArtifacts,
       missingZhPack: anyMissingZhPack,
       ocrEngine: ocrEngineUsed,
       nextContext,
@@ -4110,7 +4972,8 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
 // ============================================================================
 
 function hasConfiguredAI(settings) {
-  if (settings.aiProvider === "openai-compatible") {
+  const provider = String((settings && settings.aiProvider) || "gemini").toLowerCase();
+  if (provider === "openai-compatible") {
     return Boolean(
       settings.openaiBaseUrl &&
         settings.openaiBaseUrl.trim() &&
@@ -4119,6 +4982,12 @@ function hasConfiguredAI(settings) {
         settings.openaiModel &&
         settings.openaiModel.trim()
     );
+  }
+  if (provider === "claude" || provider === "anthropic") {
+    return Boolean(settings.claudeApiKey && settings.claudeApiKey.trim());
+  }
+  if (provider === "local" || provider === "local-llm") {
+    return Boolean(settings.localLlmBaseUrl && settings.localLlmBaseUrl.trim());
   }
   return Boolean(settings.geminiApiKey && settings.geminiApiKey.trim());
 }
@@ -4240,7 +5109,111 @@ async function getAvailableComicFonts() {
   return cachedAvailableComicFonts;
 }
 
+async function buildMangaDebugArtifacts(bitmap, blocks, fullWidth, fullHeight, polishDebugRaw) {
+  const list = Array.isArray(blocks) ? blocks : [];
+  const debugMap = list.map((b, idx) => ({
+    id: b && b.id != null ? b.id : idx,
+    text_bbox: Array.isArray(b && b.text_bbox) ? b.text_bbox : Array.isArray(b && b.bbox) ? b.bbox : null,
+    bubble_bbox: Array.isArray(b && b.bubble_bbox) ? b.bubble_bbox : Array.isArray(b && b.bubbleBbox) ? b.bubbleBbox : null,
+    jp_text: String((b && (b.jp_text != null ? b.jp_text : b.sourceText)) || ""),
+    raw_vi_text: String((b && (b.raw_vi_text != null ? b.raw_vi_text : b.translatedText)) || ""),
+    final_vi_text: String((b && (b.final_vi_text != null ? b.final_vi_text : b.translatedText)) || ""),
+    font_size: b && b.font_size != null ? Number(b.font_size) : null,
+    render_branch: (b && b.render_branch) || "",
+    polished_from_api: Boolean(b && b.polished_from_api)
+  }));
+
+  const rawLines = [];
+  if (polishDebugRaw) {
+    rawLines.push("=== PROVIDER ===");
+    rawLines.push(String(polishDebugRaw.providerUsed || "none"));
+    if (Array.isArray(polishDebugRaw.errors) && polishDebugRaw.errors.length > 0) {
+      rawLines.push("=== VALIDATION ERRORS ===");
+      rawLines.push(polishDebugRaw.errors.join("\n"));
+    }
+    rawLines.push("=== SENT PAYLOAD ===");
+    rawLines.push(String(polishDebugRaw.sentPayload || ""));
+    rawLines.push("=== RAW RESPONSE ===");
+    rawLines.push(String(polishDebugRaw.rawResponse || ""));
+  } else {
+    rawLines.push("(Layer 2 API polish was disabled for this page.)");
+  }
+
+  let overlayDataUrl = "";
+  try {
+    if (bitmap && typeof OffscreenCanvas !== "undefined" && fullWidth > 0 && fullHeight > 0) {
+      const maxDim = 1400;
+      const scale = Math.max(fullWidth, fullHeight) > maxDim ? maxDim / Math.max(fullWidth, fullHeight) : 1;
+      const cw = Math.max(1, Math.round(fullWidth * scale));
+      const ch = Math.max(1, Math.round(fullHeight * scale));
+      const canvas = new OffscreenCanvas(cw, ch);
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(bitmap, 0, 0, cw, ch);
+        const toPx = (bb) => ({
+          y1: (bb[0] / 1000) * ch,
+          x1: (bb[1] / 1000) * cw,
+          y2: (bb[2] / 1000) * ch,
+          x2: (bb[3] / 1000) * cw
+        });
+        for (let i = 0; i < list.length; i++) {
+          const b = list[i];
+          if (!b) continue;
+          const idLabel = String(b.id != null ? b.id : i);
+          const contour = (b.mask && Array.isArray(b.mask.contour) && b.mask.contour) || (Array.isArray(b.bubbleContour) ? b.bubbleContour : null);
+          if (contour && contour.length >= 3) {
+            ctx.beginPath();
+            ctx.moveTo((contour[0][1] / 1000) * cw, (contour[0][0] / 1000) * ch);
+            for (let p = 1; p < contour.length; p++) {
+              ctx.lineTo((contour[p][1] / 1000) * cw, (contour[p][0] / 1000) * ch);
+            }
+            ctx.closePath();
+            ctx.fillStyle = "rgba(6, 182, 212, 0.16)";
+            ctx.fill();
+            ctx.strokeStyle = "rgba(6, 182, 212, 0.9)";
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+          }
+          const bubbleBb = Array.isArray(b.bubble_bbox) ? b.bubble_bbox : Array.isArray(b.bubbleBbox) ? b.bubbleBbox : null;
+          if (bubbleBb && bubbleBb.length >= 4) {
+            const p = toPx(bubbleBb);
+            ctx.strokeStyle = "rgba(34, 197, 94, 0.95)";
+            ctx.lineWidth = 2;
+            ctx.strokeRect(p.x1, p.y1, p.x2 - p.x1, p.y2 - p.y1);
+          }
+          const textBb = Array.isArray(b.text_bbox) ? b.text_bbox : Array.isArray(b.bbox) ? b.bbox : null;
+          if (textBb && textBb.length >= 4) {
+            const p = toPx(textBb);
+            ctx.strokeStyle = "rgba(59, 130, 246, 0.95)";
+            ctx.lineWidth = 2;
+            ctx.setLineDash([4, 3]);
+            ctx.strokeRect(p.x1, p.y1, p.x2 - p.x1, p.y2 - p.y1);
+            ctx.setLineDash([]);
+            ctx.fillStyle = "rgba(220, 38, 38, 0.92)";
+            ctx.fillRect(p.x1, Math.max(0, p.y1 - 18), Math.max(22, idLabel.length * 10 + 10), 18);
+            ctx.fillStyle = "#ffffff";
+            ctx.font = "bold 12px monospace";
+            ctx.fillText(idLabel, p.x1 + 5, Math.max(13, p.y1 - 4));
+          }
+        }
+        const blob = await canvas.convertToBlob({ type: "image/png" });
+        const b64 = await blobToBase64(blob);
+        overlayDataUrl = `data:image/png;base64,${b64}`;
+      }
+    }
+  } catch {
+    overlayDataUrl = "";
+  }
+
+  return {
+    "01_detect_overlay.png": overlayDataUrl,
+    "02_debug_map.json": JSON.stringify(debugMap, null, 2),
+    "03_polish_raw.txt": rawLines.join("\n")
+  };
+}
+
 async function handleTranslateImage(payload, sender) {
+  await hydrateTranslationStateOnce();
   const settings = await getSettings();
   const isPro = hasValidProLicense(settings);
   const hasAI = hasConfiguredAI(settings);
@@ -4265,26 +5238,116 @@ async function handleTranslateImage(payload, sender) {
   const imageSceneMode = MangaUtils.resolveImageSceneMode(imageMode, pageUrl, sourceLang, readingMode);
   const tabId = sender && sender.tab && sender.tab.id ? sender.tab.id : 0;
   const forceRefresh = Boolean(payload.forceRefresh);
+  const { scopeKey: rcScopeKey, storyKey: rcStoryKey } =
+    TranslationPipeline.deriveStoryScopeKey(tabId, pageUrl);
 
   if (!imgUrl && !payload.imageBase64) {
     return { ok: false, error: "Không tìm thấy đường dẫn ảnh." };
   }
 
-  const glossSig = glossary.map((g) => `${g.source}=${g.target}`).join(";");
+  const glossSig = TranslationPipeline.normalizeGlossaryEntries(glossary)
+    .map((g) => `${g.source}=${g.target}${g.note ? `:${g.note}` : ""}`)
+    .join(";");
   const tierSig = useLayer2AI ? `l2:${settings.aiProvider}:${settings.aiQuality}` : `l1:${offlineMtEngine}`;
-  const cacheKey = `ai:${useLayer2AI ? 1 : 0}|${tierSig}|scene:${imageSceneMode}|mode:${readingMode}|style:${styleProfile}|lang:${sourceLang}|sfx:${includeSfx ? 1 : 0}|${glossSig}|${imgUrl}`;
-  const layer1BaseKey = `l1base|${imageSceneMode}|${sourceLang}|sfx:${includeSfx}|${imgUrl}`;
+  const urlHash = imgUrl
+    ? TranslationPipeline.hashStringFnv1a(imgUrl)
+    : TranslationPipeline.hashStringFnv1a(String(payload.imageBase64 || "").slice(0, 2048));
+  const cacheKey = `ai:${useLayer2AI ? 1 : 0}|${tierSig}|scene:${imageSceneMode}|mode:${readingMode}|style:${styleProfile}|lang:${sourceLang}|sfx:${includeSfx ? 1 : 0}|${TranslationPipeline.hashStringFnv1a(glossSig)}|${urlHash}`;
+  const layer1BaseKey = `l1base|${imageSceneMode}|${sourceLang}|sfx:${includeSfx}|${urlHash}`;
   const reuseLayer1Cache = Boolean(payload.reuseLayer1Cache);
 
-  if (!forceRefresh && imgUrl && IMAGE_CACHE.has(cacheKey)) {
+  const cachedRaw = !forceRefresh && imgUrl ? IMAGE_CACHE.get(cacheKey) : undefined;
+  if (cachedRaw !== undefined) {
     const quota = isPro ? null : await getFreeImageQuotaState();
-    const cachedRaw = IMAGE_CACHE.get(cacheKey);
     const cachedList = Array.isArray(cachedRaw) ? cachedRaw : (cachedRaw && Array.isArray(cachedRaw.blocks) ? cachedRaw.blocks : []);
     const cachedOverlays = cachedRaw && !Array.isArray(cachedRaw) && Array.isArray(cachedRaw.cleanOverlays) ? cachedRaw.cleanOverlays : [];
     const cachedBlocks = enforceBlocksContrastInvariant(cachedList, adaptiveBubbleColors);
     const availableFonts = await getAvailableComicFonts();
     return { ok: true, blocks: cachedBlocks, cleanOverlays: cachedOverlays, availableFonts, fromCache: true, layer: useLayer2AI ? 2 : 1, quota };
   }
+
+  if (!forceRefresh) {
+    return IMAGE_INFLIGHT.run(cacheKey, () =>
+      handleTranslateImageUncached(payload, sender, {
+        settings,
+        isPro,
+        hasAI,
+        styleProfile,
+        readingMode,
+        offlineMtEngine,
+        imageMode,
+        sourceLang,
+        useLayer2AI,
+        glossary,
+        includeSfx,
+        adaptiveBubbleColors,
+        chapterContextEnabled,
+        imgUrl,
+        pageUrl,
+        imageSceneMode,
+        tabId,
+        forceRefresh,
+        cacheKey,
+        layer1BaseKey,
+        reuseLayer1Cache,
+        rcScopeKey,
+        rcStoryKey
+      })
+    );
+  }
+
+  return handleTranslateImageUncached(payload, sender, {
+    settings,
+    isPro,
+    hasAI,
+    styleProfile,
+    readingMode,
+    offlineMtEngine,
+    imageMode,
+    sourceLang,
+    useLayer2AI,
+    glossary,
+    includeSfx,
+    adaptiveBubbleColors,
+    chapterContextEnabled,
+    imgUrl,
+    pageUrl,
+    imageSceneMode,
+    tabId,
+    forceRefresh,
+    cacheKey,
+    layer1BaseKey,
+    reuseLayer1Cache,
+    rcScopeKey,
+    rcStoryKey
+  });
+}
+
+async function handleTranslateImageUncached(payload, sender, ctx) {
+  const {
+    settings,
+    isPro,
+    styleProfile,
+    readingMode,
+    offlineMtEngine,
+    imageMode,
+    sourceLang,
+    useLayer2AI,
+    glossary,
+    includeSfx,
+    adaptiveBubbleColors,
+    chapterContextEnabled,
+    imgUrl,
+    pageUrl,
+    imageSceneMode,
+    tabId,
+    forceRefresh,
+    cacheKey,
+    layer1BaseKey,
+    reuseLayer1Cache,
+    rcScopeKey,
+    rcStoryKey
+  } = ctx;
 
   if (!isPro) {
     const quota = await getFreeImageQuotaState();
@@ -4326,20 +5389,27 @@ async function handleTranslateImage(payload, sender) {
         readingMode,
         offlineMtEngine
       });
-      baseBlocks = baseBlocks.map((b, idx) =>
-        Object.assign({}, b, {
-          translatedText: (l1.translations && l1.translations[idx]) || b.translatedText || b.sourceText,
+      baseBlocks = baseBlocks.map((b, idx) => {
+        const nextVi = (l1.translations && l1.translations[idx]) || b.translatedText || b.sourceText;
+        return Object.assign({}, b, {
+          translatedText: nextVi,
+          jp_text: b.jp_text != null ? b.jp_text : b.sourceText || "",
+          raw_vi_text: nextVi,
+          final_vi_text: nextVi,
           detectedLang: String((l1.langs && l1.langs[idx]) || b.detectedLang || "AUTO").toUpperCase(),
+          polished_from_api: false,
           layer: 1
-        })
-      );
+        });
+      });
 
+      const cachedOverlays = Array.isArray(cachedBase.cleanOverlays) ? cachedBase.cleanOverlays : [];
       if (imgUrl) {
         setLru(
           IMAGE_LAYER1_CACHE,
           layer1BaseKey,
           {
             blocks: cloneBlocksArray(baseBlocks),
+            cleanOverlays: cachedOverlays,
             tileCount: cachedBase.tileCount || 1,
             ocrEngine: cachedBase.ocrEngine || "cached-base",
             missingZhPack: Boolean(cachedBase.missingZhPack)
@@ -4366,6 +5436,8 @@ async function handleTranslateImage(payload, sender) {
             sourceLang,
             glossary,
             chapterContext: existingContext,
+            tabId,
+            pageUrl,
             settings
           });
           const candidateBlocks = MangaUtils.filterBlocksBySfx(refined.blocks, includeSfx);
@@ -4378,7 +5450,8 @@ async function handleTranslateImage(payload, sender) {
             finalBlocks = candidateBlocks;
             if (refined.model) usedModel = refined.model;
             if (refined.sceneSummary) sceneSummary = refined.sceneSummary;
-            layerUsed = 2;
+            layerUsed = finalBlocks.some((b) => b.polished_from_api || b.layer === 2) ? 2 : 1;
+            if (refined.fellBack) fallbackFromLayer2 = true;
           }
         } catch (batchErr) {
           layer2Error = batchErr instanceof Error ? batchErr.message : String(batchErr);
@@ -4398,8 +5471,18 @@ async function handleTranslateImage(payload, sender) {
       if (chapterContextEnabled && tabId && nextContext) {
         TAB_CHAPTER_CONTEXT.set(tabId, nextContext);
       }
+      if (chapterContextEnabled && imageSceneMode === "comic" && finalBlocks.length > 0) {
+        ROLLING_CONTEXT.pushPairs(
+          rcScopeKey,
+          finalBlocks
+            .filter((b) => b && b.boxType !== "skip" && b.boxType !== "sfx" && b.sourceText && b.translatedText)
+            .map((b) => ({ source: b.sourceText, target: b.translatedText })),
+          rcStoryKey
+        );
+      }
       if (imgUrl && !fallbackFromLayer2) {
-        setLru(IMAGE_CACHE, cacheKey, finalBlocks, IMAGE_CACHE_MAX);
+        IMAGE_CACHE.set(cacheKey, { blocks: finalBlocks, cleanOverlays: cachedOverlays });
+        schedulePersistTranslationState();
       }
 
       let quota = null;
@@ -4410,6 +5493,7 @@ async function handleTranslateImage(payload, sender) {
       return {
         ok: true,
         blocks: finalBlocks,
+        cleanOverlays: cachedOverlays,
         tileCount: cachedBase.tileCount || 1,
         model: usedModel,
         layer: layerUsed,
@@ -4528,6 +5612,15 @@ async function handleTranslateImage(payload, sender) {
     if (chapterContextEnabled && tabId && result.nextContext) {
       TAB_CHAPTER_CONTEXT.set(tabId, result.nextContext);
     }
+    if (chapterContextEnabled && imageSceneMode === "comic" && Array.isArray(result.blocks) && result.blocks.length > 0) {
+      ROLLING_CONTEXT.pushPairs(
+        rcScopeKey,
+        result.blocks
+          .filter((b) => b && b.boxType !== "skip" && b.boxType !== "sfx" && b.sourceText && b.translatedText)
+          .map((b) => ({ source: b.sourceText, target: b.translatedText })),
+        rcStoryKey
+      );
+    }
 
     if (imgUrl && Array.isArray(result.layer1Blocks) && result.layer1Blocks.length > 0) {
       setLru(
@@ -4535,6 +5628,7 @@ async function handleTranslateImage(payload, sender) {
         layer1BaseKey,
         {
           blocks: result.layer1Blocks,
+          cleanOverlays: Array.isArray(result.cleanOverlays) ? result.cleanOverlays : [],
           tileCount: result.tileCount,
           ocrEngine: result.ocrEngine,
           missingZhPack: Boolean(result.missingZhPack)
@@ -4544,15 +5638,11 @@ async function handleTranslateImage(payload, sender) {
     }
 
     if (imgUrl && !result.fallbackFromLayer2) {
-      setLru(
-        IMAGE_CACHE,
-        cacheKey,
-        {
-          blocks: result.blocks,
-          cleanOverlays: Array.isArray(result.cleanOverlays) ? result.cleanOverlays : []
-        },
-        IMAGE_CACHE_MAX
-      );
+      IMAGE_CACHE.set(cacheKey, {
+        blocks: result.blocks,
+        cleanOverlays: Array.isArray(result.cleanOverlays) ? result.cleanOverlays : []
+      });
+      schedulePersistTranslationState();
     }
 
     let quota = null;
@@ -4572,6 +5662,7 @@ async function handleTranslateImage(payload, sender) {
       fallbackFromLayer2: Boolean(result.fallbackFromLayer2),
       visionFallbackError: result.visionFallbackError || "",
       debugStats: result.debugStats || null,
+      debugArtifacts: result.debugArtifacts || undefined,
       missingZhPack: Boolean(result.missingZhPack),
       ocrEngine: result.ocrEngine,
       quota,
@@ -4626,6 +5717,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "vl:fetch-image-binary") {
+    (async () => {
+      const targetUrl = String(message.imgUrl || "").trim();
+      const pageUrl = String(message.pageUrl || "").trim();
+      if (!targetUrl || !/^https?:/i.test(targetUrl)) {
+        return { ok: false, error: "URL ảnh không hợp lệ." };
+      }
+      let fetched = await fetchBufferWithTimeout(targetUrl, { credentials: "include" }, 12000);
+      if (!fetched.ok && (fetched.status === 401 || fetched.status === 403)) {
+        const refHeader = /pximg\.net/i.test(targetUrl) ? "https://www.pixiv.net/" : pageUrl || undefined;
+        fetched = await fetchBufferWithTimeout(
+          targetUrl,
+          { credentials: "omit", referrer: refHeader, referrerPolicy: "strict-origin-when-cross-origin" },
+          12000
+        );
+      }
+      if (!fetched.ok) {
+        return { ok: false, error: `HTTP ${fetched.status}` };
+      }
+      if (fetched.buf.byteLength > 15 * 1024 * 1024) {
+        return { ok: false, error: "Ảnh quá lớn (> 15MB)." };
+      }
+      const mimeType =
+        fetched.contentType && fetched.contentType.startsWith("image/")
+          ? fetched.contentType.split(";")[0].trim()
+          : "image/jpeg";
+      const base64 = arrayBufferToBase64(fetched.buf);
+      return { ok: true, mimeType, dataUrl: `data:${mimeType};base64,${base64}` };
+    })()
+      .then(sendResponse)
+      .catch((err) =>
+        sendResponse({ ok: false, error: err instanceof Error ? err.message : "Không tải được dữ liệu ảnh." })
+      );
+    return true;
+  }
+
   if (message.type === "vl:translate-image") {
     handleTranslateImage(message, sender)
       .then(sendResponse)
@@ -4668,9 +5795,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "vl:clear-chapter-context") {
     if (message.tabId) {
       TAB_CHAPTER_CONTEXT.delete(message.tabId);
+      ROLLING_CONTEXT.reset(`tab:${message.tabId}`);
     } else {
       TAB_CHAPTER_CONTEXT.clear();
+      ROLLING_CONTEXT.reset();
     }
+    chrome.storage.local.remove(PERSIST_CONTEXT_STORAGE_KEY).catch(() => {});
     sendResponse({ ok: true });
     return false;
   }
@@ -4698,6 +5828,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     TEXT_CACHE.clear();
     IMAGE_CACHE.clear();
     IMAGE_LAYER1_CACHE.clear();
+    IMAGE_INFLIGHT.clear();
+    chrome.storage.local.remove(PERSIST_CACHE_STORAGE_KEY).catch(() => {});
     sendResponse({ ok: true });
     return false;
   }
