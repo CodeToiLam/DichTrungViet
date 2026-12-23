@@ -111,16 +111,16 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
   }
 
   return (
-    <section id="chong-share" className="py-20 border-t border-slate-200 bg-white">
+    <section id="chong-share" className="py-20 border-t border-slate-800 bg-[#111520]">
       <div className="max-w-6xl mx-auto px-6">
         <div className="max-w-2xl mb-10">
-          <p className="text-xs font-medium text-blue-700 mb-2">
+          <p className="text-xs font-medium text-blue-400 mb-2">
             Quản lý bản quyền · Tối đa 3 thiết bị
           </p>
-          <h2 className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 text-balance">
+          <h2 className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-100 text-balance">
             Kiểm tra License Key &amp; chuyển đổi thiết bị
           </h2>
-          <p className="mt-3 text-slate-600 leading-relaxed">
+          <p className="mt-3 text-slate-400 leading-relaxed">
             Mỗi License Key dùng được trên tối đa 3 trình duyệt/máy tính. Khi đổi máy mới, bạn có thể tự xóa các thiết bị cũ tại đây (tối đa 1 lần mỗi 30 ngày).
           </p>
         </div>
@@ -129,7 +129,7 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
           {/* Left Form */}
           <div className="lg:col-span-6 space-y-5">
             <div>
-              <label htmlFor="verify-key-input" className="block text-xs font-semibold text-slate-700 mb-1.5">
+              <label htmlFor="verify-key-input" className="block text-xs font-semibold text-slate-300 mb-1.5">
                 License Key của bạn
               </label>
               <input
@@ -138,7 +138,7 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
                 value={licenseKey}
                 onChange={(e) => setLicenseKey(e.target.value)}
                 placeholder="VL-XXXX-XXXX-XXXX-XXXX"
-                className="w-full px-3.5 py-2.5 text-sm font-mono bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-700"
+                className="w-full px-3.5 py-2.5 text-sm font-mono bg-slate-900 border border-slate-700 rounded-lg text-slate-100 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
 
@@ -147,7 +147,7 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
                 type="button"
                 disabled={loading}
                 onClick={() => handleVerify()}
-                className="px-4 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg cursor-pointer"
+                className="px-4 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-60 rounded-lg cursor-pointer"
               >
                 {loading ? "Đang kiểm tra..." : "Kiểm tra bản quyền"}
               </button>
@@ -155,7 +155,7 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
                 type="button"
                 disabled={loading}
                 onClick={handleResetDevices}
-                className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 rounded-lg cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-60 rounded-lg cursor-pointer"
               >
                 <RotateCcw className="w-4 h-4" aria-hidden="true" />
                 <span>Reset thiết bị (1 lần/30 ngày)</span>
@@ -163,26 +163,26 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
             </div>
 
             {actionMsg && (
-              <p data-testid="license-action-msg" className="text-xs font-medium text-slate-700">
+              <p data-testid="license-action-msg" className="text-xs font-medium text-slate-300">
                 {actionMsg}
               </p>
             )}
           </div>
 
           {/* Right Response & Bound Devices Table */}
-          <div className="lg:col-span-6 rounded-xl bg-slate-50 border border-slate-200 p-6">
+          <div className="lg:col-span-6 rounded-xl bg-[#141925] border border-slate-800 p-6">
             {!result ? (
-              <div className="text-sm text-slate-600">
-                Nhập License Key và bấm <strong className="text-slate-900">Kiểm tra bản quyền</strong> để xem tình trạng gói và số thiết bị đã kích hoạt.
+              <div className="text-sm text-slate-400">
+                Nhập License Key và bấm <strong className="text-slate-100">Kiểm tra bản quyền</strong> để xem tình trạng gói và số thiết bị đã kích hoạt.
               </div>
             ) : result.ok ? (
               <div data-testid="verify-result-ok" className="space-y-4">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-emerald-700 font-semibold text-sm">
+                  <div className="flex items-center gap-2 text-emerald-400 font-semibold text-sm">
                     <ShieldCheck className="w-5 h-5" aria-hidden="true" />
                     <span>Hợp lệ · {result.plan}</span>
                   </div>
-                  <span className="font-mono text-xs font-semibold text-slate-700 tabular-nums">
+                  <span className="font-mono text-xs font-semibold text-slate-300 tabular-nums">
                     {result.devicesUsed}/{result.maxDevices} thiết bị
                   </span>
                 </div>
@@ -191,16 +191,16 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
                   <div className="overflow-x-auto">
                     <table className="w-full text-left text-xs border-collapse">
                       <thead>
-                        <tr className="border-b border-slate-200 text-slate-500">
+                        <tr className="border-b border-slate-800 text-slate-400">
                           <th className="py-2 pr-3 font-medium">Thiết bị đã gắn</th>
                           <th className="py-2 font-medium">Mã thiết bị</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-200/70">
+                      <tbody className="divide-y divide-slate-800/80">
                         {result.devices.map((dev) => (
                           <tr key={dev.deviceId}>
-                            <td className="py-2 pr-3 font-medium text-slate-800">{dev.deviceLabel}</td>
-                            <td className="py-2 font-mono text-slate-600">{dev.deviceId}</td>
+                            <td className="py-2 pr-3 font-medium text-slate-200">{dev.deviceLabel}</td>
+                            <td className="py-2 font-mono text-slate-400">{dev.deviceId}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -208,19 +208,19 @@ export default function LicenseVerifierSection({ externalLicenseKey }: Props) {
                   </div>
                 )}
 
-                <div className="text-xs text-slate-600 pt-1">
+                <div className="text-xs text-slate-400 pt-1">
                   Gói Pro BYOK Vĩnh viễn: không giới hạn lượt khi dùng API Key riêng (Gemini / OpenRouter / Groq / DeepSeek).
                 </div>
               </div>
             ) : (
               <div data-testid="verify-result-error" className="space-y-3">
-                <div className="flex items-center gap-2 text-rose-700 font-semibold text-sm">
+                <div className="flex items-center gap-2 text-rose-400 font-semibold text-sm">
                   <ShieldAlert className="w-5 h-5 shrink-0" aria-hidden="true" />
                   <span>Không hợp lệ ({result.code || "ERROR"})</span>
                 </div>
-                <p className="text-sm text-slate-700 leading-relaxed">{result.error}</p>
+                <p className="text-sm text-slate-300 leading-relaxed">{result.error}</p>
                 {result.devicesUsed != null && result.maxDevices != null && (
-                  <div className="font-mono text-xs text-slate-500 tabular-nums">
+                  <div className="font-mono text-xs text-slate-400 tabular-nums">
                     Đang sử dụng: {result.devicesUsed}/{result.maxDevices} thiết bị
                   </div>
                 )}

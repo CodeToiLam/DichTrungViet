@@ -173,16 +173,16 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
   }
 
   return (
-    <section id="bang-gia" className="py-20 border-t border-slate-200 bg-slate-50">
+    <section id="bang-gia" className="py-20 border-t border-slate-800 bg-[#0c0e14]">
       <div className="max-w-6xl mx-auto px-6">
         <div className="max-w-2xl mb-12">
-          <p className="text-xs font-medium text-blue-700 mb-2">
+          <p className="text-xs font-medium text-blue-400 mb-2">
             Bảng giá minh bạch · Thanh toán VietQR tự động
           </p>
-          <h2 className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 text-balance">
+          <h2 className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-100 text-balance">
             Chọn gói phù hợp, nhận License Key ngay sau khi quét QR
           </h2>
-          <p className="mt-3 text-slate-600 leading-relaxed">
+          <p className="mt-3 text-slate-400 leading-relaxed">
             Thanh toán 1 lần duy nhất, nhận mã kích hoạt tự động qua VietQR trong vài giây và dùng trên tối đa 3 thiết bị.
           </p>
         </div>
@@ -194,34 +194,34 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
             return (
               <div
                 key={card.code}
-                className={`flex flex-col justify-between rounded-xl p-6 bg-white border transition-colors ${
-                  isSelected ? "border-blue-700 ring-1 ring-blue-700" : "border-slate-200"
+                className={`flex flex-col justify-between rounded-xl p-6 bg-[#141925] border transition-colors ${
+                  isSelected ? "border-blue-500 ring-1 ring-blue-500/70" : "border-slate-800"
                 }`}
               >
                 <div>
-                  <div className="text-sm font-semibold text-slate-900">{card.name}</div>
+                  <div className="text-sm font-semibold text-slate-100">{card.name}</div>
                   <div className="mt-3 flex items-baseline gap-2">
-                    <span className="text-3xl font-bold tracking-tight text-slate-900 tabular-nums">
+                    <span className="text-3xl font-bold tracking-tight text-slate-100 tabular-nums">
                       {card.priceLabel}
                     </span>
-                    <span className="text-xs text-slate-500">{card.cadence}</span>
+                    <span className="text-xs text-slate-400">{card.cadence}</span>
                   </div>
-                  <p className="mt-3 text-sm text-slate-600 leading-relaxed">{card.summary}</p>
-                  <ul className="mt-5 space-y-2.5 text-sm text-slate-700">
+                  <p className="mt-3 text-sm text-slate-400 leading-relaxed">{card.summary}</p>
+                  <ul className="mt-5 space-y-2.5 text-sm text-slate-300">
                     {card.features.map((feat) => (
                       <li key={feat} className="flex items-start gap-2.5">
-                        <Check className="w-4 h-4 text-blue-700 mt-0.5 shrink-0" aria-hidden="true" />
+                        <Check className="w-4 h-4 text-blue-400 mt-0.5 shrink-0" aria-hidden="true" />
                         <span>{feat}</span>
                       </li>
                     ))}
                   </ul>
                 </div>
 
-                <div className="mt-6 pt-5 border-t border-slate-100">
+                <div className="mt-6 pt-5 border-t border-slate-800">
                   {card.code === "free" ? (
                     <a
                       href="#cai-dat"
-                      className="block w-full text-center px-4 py-2.5 text-sm font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
+                      className="block w-full text-center px-4 py-2.5 text-sm font-semibold text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap"
                     >
                       Tải Extension miễn phí
                     </a>
@@ -231,7 +231,7 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
                       onClick={() => {
                         setSelectedPlan(card.code);
                       }}
-                      className="block w-full text-center px-4 py-2.5 text-sm font-semibold rounded-lg transition-colors whitespace-nowrap bg-blue-700 text-white hover:bg-blue-800"
+                      className="block w-full text-center px-4 py-2.5 text-sm font-semibold rounded-lg transition-colors whitespace-nowrap bg-blue-600 text-white hover:bg-blue-500"
                     >
                       Mua {card.name} — {card.priceLabel}
                     </a>
@@ -243,28 +243,28 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
         </div>
 
         {/* Live VietQR Checkout Panel */}
-        <div id="thanh-toan-vietqr" className="rounded-xl bg-white border border-slate-200 p-6 sm:p-8">
+        <div id="thanh-toan-vietqr" className="rounded-xl bg-[#141925] border border-slate-800 p-6 sm:p-8">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
             {/* Left: Order Creation Form */}
             <div className="lg:col-span-5">
-              <h3 className="text-xl font-bold text-slate-900">Tạo mã thanh toán VietQR</h3>
-              <p className="mt-1.5 text-sm text-slate-600">
+              <h3 className="text-xl font-bold text-slate-100">Tạo mã thanh toán VietQR</h3>
+              <p className="mt-1.5 text-sm text-slate-400">
                 Nhập email nhận mã bản quyền, tạo mã QR và quét chuyển khoản — License Key sẽ hiện ngay trên màn hình sau vài giây.
               </p>
 
               <form onSubmit={handleCreateOrder} noValidate className="mt-6 space-y-4">
                 <div>
-                  <div className="text-xs font-semibold text-slate-700 mb-1.5">
+                  <div className="text-xs font-semibold text-slate-300 mb-1.5">
                     Gói License Key
                   </div>
-                  <div className="px-3.5 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 font-medium flex items-center justify-between">
+                  <div className="px-3.5 py-2.5 text-sm bg-slate-900 border border-slate-800 rounded-lg text-slate-100 font-medium flex items-center justify-between">
                     <span>Pro BYOK Vĩnh viễn (3 thiết bị)</span>
-                    <span className="font-bold text-blue-700 tabular-nums">49.000đ</span>
+                    <span className="font-bold text-blue-400 tabular-nums">49.000đ</span>
                   </div>
                 </div>
 
                 <div>
-                  <label htmlFor="checkout-email" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  <label htmlFor="checkout-email" className="block text-xs font-semibold text-slate-300 mb-1.5">
                     Email nhận License Key
                   </label>
                   <input
@@ -276,10 +276,10 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
                       if (emailError) setEmailError("");
                     }}
                     placeholder="vd: docgia@gmail.com"
-                    className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-700"
+                    className="w-full px-3.5 py-2.5 text-sm bg-slate-900 border border-slate-700 rounded-lg text-slate-100 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                   {emailError && (
-                    <p role="alert" className="mt-1.5 text-xs font-medium text-rose-600">
+                    <p role="alert" className="mt-1.5 text-xs font-medium text-rose-400">
                       {emailError}
                     </p>
                   )}
@@ -288,7 +288,7 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="w-full px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
+                  className="w-full px-5 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
                 >
                   {submitting ? "Đang tạo đơn VietQR..." : "Tạo mã VietQR ngay"}
                 </button>
@@ -296,32 +296,32 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
             </div>
 
             {/* Right: Generated VietQR & Live Payment State */}
-            <div className="lg:col-span-7 lg:border-l lg:border-slate-200 lg:pl-8">
+            <div className="lg:col-span-7 lg:border-l lg:border-slate-800 lg:pl-8">
               {!order ? (
                 <div className="py-10 text-center sm:text-left">
-                  <div className="text-sm font-semibold text-slate-900">
+                  <div className="text-sm font-semibold text-slate-100">
                     Nhận mã kích hoạt tự động trong 3 bước
                   </div>
-                  <ol className="mt-4 space-y-2.5 text-sm text-slate-600 list-decimal list-inside">
-                    <li>Nhập email của bạn và bấm <strong>Tạo mã VietQR ngay</strong>.</li>
+                  <ol className="mt-4 space-y-2.5 text-sm text-slate-400 list-decimal list-inside">
+                    <li>Nhập email của bạn và bấm <strong className="text-slate-200">Tạo mã VietQR ngay</strong>.</li>
                     <li>Mở ứng dụng ngân hàng quét mã QR với đúng số tiền &amp; nội dung chuyển khoản.</li>
                     <li>Chờ khoảng 3–5 giây, License Key sẽ tự động hiển thị ngay tại đây để bạn dán vào tiện ích.</li>
                   </ol>
                 </div>
               ) : issuedKey ? (
                 <div data-testid="issued-license-panel" className="space-y-4">
-                  <div className="flex items-center gap-2 text-emerald-700 font-semibold text-sm">
+                  <div className="flex items-center gap-2 text-emerald-400 font-semibold text-sm">
                     <ShieldCheck className="w-5 h-5" aria-hidden="true" />
                     <span>Thanh toán thành công — License Key đã sẵn sàng</span>
                   </div>
-                  <p className="text-sm text-slate-600">{statusMessage}</p>
+                  <p className="text-sm text-slate-400">{statusMessage}</p>
 
-                  <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                  <div className="p-4 rounded-lg bg-slate-900 border border-slate-800 flex flex-wrap items-center justify-between gap-3">
                     <div>
-                      <div className="text-xs text-slate-500">License Key của bạn ({order.planName})</div>
+                      <div className="text-xs text-slate-400">License Key của bạn ({order.planName})</div>
                       <div
                         data-testid="issued-license-key"
-                        className="mt-1 font-mono text-lg font-semibold text-slate-900 tracking-wide"
+                        className="mt-1 font-mono text-lg font-semibold text-slate-100 tracking-wide"
                       >
                         {issuedKey}
                       </div>
@@ -329,7 +329,7 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
                     <button
                       type="button"
                       onClick={() => handleCopy(issuedKey, "key")}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-200 bg-slate-800 border border-slate-700 hover:bg-slate-700 rounded-lg cursor-pointer"
                     >
                       <Copy className="w-3.5 h-3.5" aria-hidden="true" />
                       <span>{copiedField === "key" ? "Đã chép" : "Sao chép Key"}</span>
@@ -340,7 +340,7 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
                     <button
                       type="button"
                       onClick={() => onSelectLicenseForTest(issuedKey)}
-                      className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
+                      className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer"
                     >
                       Kiểm tra trạng thái thiết bị của Key này
                     </button>
@@ -350,7 +350,7 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
                         setOrder(null);
                         setIssuedKey(null);
                       }}
-                      className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                      className="px-4 py-2 text-xs font-semibold text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg cursor-pointer"
                     >
                       Tạo đơn mới
                     </button>
@@ -363,51 +363,51 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
                       <img
                         src={qrDataUrl}
                         alt={`Mã VietQR cho đơn hàng ${order.orderCode}`}
-                        className="w-48 h-48 rounded-lg border border-slate-200 bg-white p-1"
+                        className="w-48 h-48 rounded-lg border border-slate-700 bg-white p-1"
                       />
                     ) : (
-                      <div className="w-48 h-48 rounded-lg border border-slate-200 flex items-center justify-center text-xs text-slate-500">
+                      <div className="w-48 h-48 rounded-lg border border-slate-700 bg-slate-900 flex items-center justify-center text-xs text-slate-400">
                         Đang tạo QR...
                       </div>
                     )}
-                    <span className="mt-2 text-xs text-slate-500">Chuẩn EMVCo / NAPAS VietQR</span>
+                    <span className="mt-2 text-xs text-slate-400">Chuẩn EMVCo / NAPAS VietQR</span>
                   </div>
 
                   <div className="sm:col-span-7 space-y-3 text-sm">
-                    <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-                      <span className="text-slate-500">Ngân hàng</span>
-                      <span className="font-semibold text-slate-900">{order.bankName}</span>
+                    <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                      <span className="text-slate-400">Ngân hàng</span>
+                      <span className="font-semibold text-slate-100">{order.bankName}</span>
                     </div>
-                    <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-                      <span className="text-slate-500">Số tài khoản</span>
+                    <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                      <span className="text-slate-400">Số tài khoản</span>
                       <button
                         type="button"
                         onClick={() => handleCopy(order.accountNo, "acc")}
-                        className="inline-flex items-center gap-1.5 font-mono font-semibold text-slate-900 hover:text-blue-700 cursor-pointer"
+                        className="inline-flex items-center gap-1.5 font-mono font-semibold text-slate-100 hover:text-blue-400 cursor-pointer"
                       >
                         <span>{order.accountNo}</span>
                         <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                        {copiedField === "acc" && <span className="text-[11px] text-emerald-700">Đã chép</span>}
+                        {copiedField === "acc" && <span className="text-[11px] text-emerald-400">Đã chép</span>}
                       </button>
                     </div>
-                    <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-                      <span className="text-slate-500">Số tiền</span>
-                      <span className="font-semibold text-slate-900 tabular-nums">{formatVnd(order.amountVnd)}</span>
+                    <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                      <span className="text-slate-400">Số tiền</span>
+                      <span className="font-semibold text-slate-100 tabular-nums">{formatVnd(order.amountVnd)}</span>
                     </div>
-                    <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-                      <span className="text-slate-500">Nội dung CK</span>
+                    <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                      <span className="text-slate-400">Nội dung CK</span>
                       <button
                         type="button"
                         onClick={() => handleCopy(order.transferMemo, "memo")}
-                        className="inline-flex items-center gap-1.5 font-mono font-semibold text-blue-700 hover:underline cursor-pointer"
+                        className="inline-flex items-center gap-1.5 font-mono font-semibold text-blue-400 hover:underline cursor-pointer"
                       >
                         <span data-testid="order-memo">{order.transferMemo}</span>
                         <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                        {copiedField === "memo" && <span className="text-[11px] text-emerald-700">Đã chép</span>}
+                        {copiedField === "memo" && <span className="text-[11px] text-emerald-400">Đã chép</span>}
                       </button>
                     </div>
 
-                    <p className="text-xs text-slate-500 flex items-center gap-1.5 pt-1">
+                    <p className="text-xs text-slate-400 flex items-center gap-1.5 pt-1">
                       <RefreshCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                       <span>{statusMessage}</span>
                     </p>
@@ -418,7 +418,7 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
                           href={order.checkoutUrl}
                           target="_blank"
                           rel="noreferrer"
-                          className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg"
+                          className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg"
                         >
                           Mở trang thanh toán PayOS
                         </a>
@@ -428,7 +428,7 @@ export default function PricingCheckoutSection({ onSelectLicenseForTest }: Props
                           type="button"
                           onClick={handleSandboxConfirm}
                           disabled={confirming}
-                          className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg cursor-pointer"
+                          className="px-4 py-2 text-xs font-semibold text-slate-100 bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-60 rounded-lg cursor-pointer"
                         >
                           {confirming ? "Đang giả lập..." : "Xác nhận chuyển khoản thử (Sandbox)"}
                         </button>

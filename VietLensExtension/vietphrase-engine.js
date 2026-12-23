@@ -907,14 +907,16 @@
   function postProcessVietnamese(raw, options) {
     let s = String(raw || "").normalize("NFC").trim();
     if (!s) return "";
-    s = s
-      .replace(/，/g, ", ")
-      .replace(/。/g, ". ")
-      .replace(/！/g, "! ")
-      .replace(/？/g, "? ")
-      .replace(/；/g, "; ")
-      .replace(/：/g, ": ")
-      .replace(/、/g, ", ");
+    if (/[，。！？；：、]/.test(s)) {
+      s = s
+        .replace(/，/g, ", ")
+        .replace(/。/g, ". ")
+        .replace(/！/g, "! ")
+        .replace(/？/g, "? ")
+        .replace(/；/g, "; ")
+        .replace(/：/g, ": ")
+        .replace(/、/g, ", ");
+    }
 
     for (let i = 0; i < VN_POST_RULES.length; i++) {
       s = s.replace(VN_POST_RULES[i][0], VN_POST_RULES[i][1]);
@@ -1854,8 +1856,8 @@
       return null;
     }
 
-    _translateTokensOnly(segment, glossTrie, mode) {
-      const normalized = toSimplifiedChinese(segment);
+    _translateTokensOnly(segment, glossTrie, mode, alreadySimplified) {
+      const normalized = alreadySimplified ? segment : toSimplifiedChinese(segment);
       const out = [];
       let i = 0;
 
@@ -1957,7 +1959,7 @@
             thuanVietMode,
             hanVietMode,
             isInsideDictPhrase: (str, pos) => this._isCoveredByDictPhrase(str, pos, mode, glossTrie),
-            translateTokensOnly: (seg) => this._translateTokensOnly(seg, glossTrie, mode),
+            translateTokensOnly: (seg) => this._translateTokensOnly(seg, glossTrie, mode, true),
             translateSmoothChunk: (seg) => this._translateSmoothChunk(seg, glossTrie, mode)
           });
 
@@ -1967,7 +1969,7 @@
         : applyLuatNhan(
             withGrammar,
             this._lnIndex,
-            (arg) => this._translateTokensOnly(arg, glossTrie, mode),
+            (arg) => this._translateTokensOnly(arg, glossTrie, mode, true),
             containsHanzi,
             3
           );

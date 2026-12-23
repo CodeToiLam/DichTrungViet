@@ -674,7 +674,7 @@ async function getPpocrEngine() {
   }
 
   ppocrEnginePromise = (async () => {
-    await withTimeout(v5.ensureCoreSessions({}), 12000, "PP-OCRv5 load");
+    await withTimeout(v5.ensureCoreSessions({}), 30000, "PP-OCRv5 load");
     return {
       ocr: (imgInput, opts) => v5.runPpocrV5OnCanvas(imageDataOrCanvasToCanvas(imgInput), opts),
       det: (imgInput, opts) => v5.runPpocrV5DetOnly(imageDataOrCanvasToCanvas(imgInput), opts),
@@ -1699,7 +1699,10 @@ async function runDarkCardInvertedPass(
           px[k + 3] = 255;
         }
         cctx.putImageData(cardData, 0, 0);
-        const cardOcr = await engine.ocr(cardCanvas).catch(() => null);
+        const cardOcr = await engine.ocr(cardCanvas).catch((err) => {
+          console.warn("[VietLens][OCR] dark-card crop OCR failed:", err && err.message ? err.message : err);
+          return null;
+        });
         const cardSrc = (cardOcr && Array.isArray(cardOcr.src) && cardOcr.src) || [];
         const localDet = extractNormalizedDetBoxes(cardSrc, cw, ch);
         for (let li = 0; li < localDet.length; li++) {
@@ -1818,8 +1821,8 @@ async function runDarkCardInvertedPass(
         );
       }
     }
-  } catch {
-    // Ignore inverted pass error
+  } catch (invErr) {
+    console.error("[VietLens][OCR] runDarkCardInvertedPass failed:", invErr, invErr && invErr.stack);
   }
 }
 
@@ -1841,6 +1844,13 @@ async function detectImageTextWithPpocr(bitmap, w, h, sourceLang, bubbleList, im
 
   const isComicScene = imageSceneMode === "comic";
   let activeBubbles = Array.isArray(bubbleList) ? bubbleList.slice() : [];
+  console.info("[VietLens][OCR] offscreen input:", {
+    orig: `${w}x${h}`,
+    scaled: `${dw}x${dh}`,
+    scene: imageSceneMode,
+    lang: sourceLang,
+    bubbles: activeBubbles.length
+  });
   if (isComicScene && typeof engine.detectYoloBubbles === "function") {
     try {
       const yoloBubbles = await engine.detectYoloBubbles(canvas, dw, dh, { scoreThreshold: 0.30, iouThreshold: 0.45 });
@@ -1992,7 +2002,10 @@ async function detectImageTextWithPpocr(bitmap, w, h, sourceLang, bubbleList, im
       cCanv.width = cw;
       cCanv.height = ch;
       cCanv.getContext("2d", { willReadFrequently: true }).drawImage(bitmap, sx, sy, bw, bh, 0, 0, cw, ch);
-      const localRes = await engine.ocr(cCanv).catch(() => null);
+      const localRes = await engine.ocr(cCanv).catch((err) => {
+        console.warn("[VietLens][OCR] missed-bubble crop OCR failed:", err && err.message ? err.message : err);
+        return null;
+      });
       const localDet = extractNormalizedDetBoxes((localRes && localRes.src) || [], cw, ch);
       for (let li = 0; li < localDet.length; li++) {
         const ld = localDet[li];
@@ -2033,7 +2046,10 @@ async function detectImageTextWithPpocr(bitmap, w, h, sourceLang, bubbleList, im
           dCanv.height = ich;
           const dCtx = dCanv.getContext("2d", { willReadFrequently: true });
           dCtx.drawImage(cCanv, inX, inY, icw, ich, 0, 0, icw, ich);
-          const dRes = await engine.recognizeDirectCrop(dCanv, bh >= bw * 1.15).catch(() => null);
+          const dRes = await engine.recognizeDirectCrop(dCanv, bh >= bw * 1.15).catch((err) => {
+            console.warn("[VietLens][OCR] direct-crop rec failed:", err && err.message ? err.message : err);
+            return null;
+          });
           const dTxt = cleanOcrLineText((dRes && dRes.text) || "");
           const dConf = Math.round(((dRes && dRes.mean) || 0) * 100);
           const dHasKana = KANA_CHAR_RE.test(dTxt);
@@ -2116,13 +2132,25 @@ async function detectImageTextWithWasm(imageBase64, mimeType, sourceLang, bubble
 
   let effectiveLang = sourceLang || "auto";
 
+  let ppocrError = "";
   try {
     // Primary neural detector/OCR (PaddleOCR v4 ONNX det + rec, or det + jpn_vert for Japanese)
     if (hasPpocrRuntime()) {
       try {
-        return await detectImageTextWithPpocr(bitmap, w, h, effectiveLang, bubbleList, imageSceneMode);
+        const ppRes = await detectImageTextWithPpocr(bitmap, w, h, effectiveLang, bubbleList, imageSceneMode);
+        console.info("[VietLens][OCR] offscreen done:", {
+          engine: ppRes && ppRes.engine,
+          lines: ppRes && Array.isArray(ppRes.lines) ? ppRes.lines.length : 0,
+          bubbles: ppRes && Array.isArray(ppRes.bubbles) ? ppRes.bubbles.length : 0
+        });
+        return ppRes;
       } catch (ppErr) {
-        console.warn("[VietLens Offscreen] PP-OCRv5 fallback to Tesseract:", ppErr);
+        ppocrError = ppErr && ppErr.message ? String(ppErr.message) : String(ppErr || "PP-OCRv5 error");
+        console.error(
+          "[VietLens][OCR] PP-OCRv5 failed, falling back to Tesseract:",
+          ppErr,
+          ppErr && ppErr.stack
+        );
       }
     }
 
@@ -2271,124 +2299,199 @@ async function detectImageTextWithWasm(imageBase64, mimeType, sourceLang, bubble
       ).catch(() => {});
     }
 
+    console.info("[VietLens][OCR] offscreen done:", {
+      engine: "browser-wasm-ocr",
+      lines: collectedLines.length,
+      ppocrError: ppocrError || undefined
+    });
     return {
       ok: true,
       engine: "browser-wasm-ocr",
       width: w,
       height: h,
       lines: collectedLines,
-      lowConfRegions
+      lowConfRegions,
+      ppocrError: ppocrError || undefined
     };
   } finally {
     bitmap.close();
   }
 }
 
+function formatShortStack(err) {
+  const raw = err && typeof err.stack === "string" ? err.stack : "";
+  return raw ? raw.split("\n").slice(0, 6).join("\n") : "";
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (!msg || msg.target !== "offscreen") return false;
+  try {
+    if (!msg || msg.target !== "offscreen") return false;
 
-  if (msg.type === "vl:offscreen-capabilities") {
-    detectBrowserCapabilities()
-      .then((caps) => sendResponse({ ok: true, caps }))
-      .catch(() => sendResponse({ ok: false }));
-    return true;
-  }
-
-  if (msg.type === "vl:offscreen-translate") {
-    translateBatchWithBrowser(msg.texts || [], msg.sourceLang)
-      .then(sendResponse)
-      .catch((err) => sendResponse({ ok: false, error: String(err) }));
-    return true;
-  }
-
-  if (msg.type === "vl:offscreen-mt-translate") {
-    ensureMtRunnerLoaded()
-      .then((runner) => runner.translateBatch(msg.modelKey || "moxhimt-30", msg.texts || []))
-      .then(sendResponse)
-      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
-    return true;
-  }
-
-  if (msg.type === "vl:offscreen-mt-dispose") {
-    if (globalThis.VietLensMtRunner && typeof globalThis.VietLensMtRunner.disposeActiveModel === "function") {
-      globalThis.VietLensMtRunner.disposeActiveModel()
-        .then(() => sendResponse({ ok: true }))
-        .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    if (msg.type === "vl:offscreen-capabilities") {
+      detectBrowserCapabilities()
+        .then((caps) => sendResponse({ ok: true, caps }))
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err || "capabilities error"),
+            stack: formatShortStack(err)
+          })
+        );
       return true;
     }
-    sendResponse({ ok: true });
-    return false;
-  }
 
-  if (msg.type === "vl:offscreen-mt-status") {
-    sendResponse({
-      ok: true,
-      status: globalThis.VietLensMtRunner
-        ? globalThis.VietLensMtRunner.getStatus()
-        : { ready: false, activeModelId: null, activeDevice: null, availableModels: ["moxhimt-30", "vp2vi"] }
-    });
-    return false;
-  }
-
-  if (msg.type === "vl:offscreen-detect-lang") {
-    detectWithBrowser(msg.text || "")
-      .then(sendResponse)
-      .catch(() => sendResponse({ ok: false }));
-    return true;
-  }
-
-  if (msg.type === "vl:offscreen-ocr") {
-    if (msg.mode === "wasm") {
-      detectImageTextWithWasm(msg.imageBase64, msg.mimeType, msg.sourceLang, msg.bubbles, msg.imageSceneMode)
+    if (msg.type === "vl:offscreen-translate") {
+      translateBatchWithBrowser(msg.texts || [], msg.sourceLang)
         .then(sendResponse)
-        .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+            stack: formatShortStack(err)
+          })
+        );
       return true;
     }
-    detectImageTextWithBrowser(msg.imageBase64, msg.mimeType)
-      .then(sendResponse)
-      .catch((err) => sendResponse({ ok: false, error: String(err) }));
-    return true;
-  }
 
-  if (msg.type === "vl:offscreen-yolo-bubbles") {
-    if (yoloBubblesUnavailable || ppocrUnavailable) {
-      sendResponse({ ok: false, error: "YOLO bubble model unavailable" });
+    if (msg.type === "vl:offscreen-mt-translate") {
+      ensureMtRunnerLoaded()
+        .then((runner) => runner.translateBatch(msg.modelKey || "moxhimt-30", msg.texts || []))
+        .then(sendResponse)
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+            stack: formatShortStack(err)
+          })
+        );
+      return true;
+    }
+
+    if (msg.type === "vl:offscreen-mt-dispose") {
+      if (globalThis.VietLensMtRunner && typeof globalThis.VietLensMtRunner.disposeActiveModel === "function") {
+        globalThis.VietLensMtRunner.disposeActiveModel()
+          .then(() => sendResponse({ ok: true }))
+          .catch((err) =>
+            sendResponse({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+              stack: formatShortStack(err)
+            })
+          );
+        return true;
+      }
+      sendResponse({ ok: true });
       return false;
     }
-    (async () => {
-      const bitmap = await base64ToBitmap(msg.imageBase64, msg.mimeType);
-      try {
-        const w = Math.max(1, bitmap.width);
-        const h = Math.max(1, bitmap.height);
-        const maxDim = Math.max(w, h);
-        const scale = maxDim > 1600 ? 1600 / maxDim : 1;
-        const dw = Math.max(32, Math.round(w * scale));
-        const dh = Math.max(32, Math.round(h * scale));
-        const canvas = document.createElement("canvas");
-        canvas.width = dw;
-        canvas.height = dh;
-        canvas.getContext("2d", { willReadFrequently: true }).drawImage(bitmap, 0, 0, dw, dh);
-        const engine = await getPpocrEngine();
-        const yoloBubbles = await withTimeout(
-          engine.detectYoloBubbles(canvas, dw, dh, { scoreThreshold: 0.30, iouThreshold: 0.45 }),
-          4000,
-          "YOLO bubble detect"
-        );
-        return { ok: true, bubbles: yoloBubbles };
-      } catch (err) {
-        const m = err && err.message ? err.message : String(err || "");
-        if (/HTTP 404|Failed to fetch|ERR_FILE_NOT_FOUND|unavailable|not found/i.test(m)) {
-          yoloBubblesUnavailable = true;
-        }
-        throw err;
-      } finally {
-        bitmap.close();
-      }
-    })()
-      .then(sendResponse)
-      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
-    return true;
-  }
 
-  return false;
+    if (msg.type === "vl:offscreen-mt-status") {
+      sendResponse({
+        ok: true,
+        status: globalThis.VietLensMtRunner
+          ? globalThis.VietLensMtRunner.getStatus()
+          : { ready: false, activeModelId: null, activeDevice: null, availableModels: ["moxhimt-30", "vp2vi"] }
+      });
+      return false;
+    }
+
+    if (msg.type === "vl:offscreen-detect-lang") {
+      detectWithBrowser(msg.text || "")
+        .then(sendResponse)
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err || "detect-lang error"),
+            stack: formatShortStack(err)
+          })
+        );
+      return true;
+    }
+
+    if (msg.type === "vl:offscreen-ocr") {
+      if (msg.mode === "wasm") {
+        detectImageTextWithWasm(msg.imageBase64, msg.mimeType, msg.sourceLang, msg.bubbles, msg.imageSceneMode)
+          .then(sendResponse)
+          .catch((err) => {
+            console.error("[VietLens][OCR] vl:offscreen-ocr (wasm) failed:", err, err && err.stack);
+            sendResponse({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+              stack: formatShortStack(err)
+            });
+          });
+        return true;
+      }
+      detectImageTextWithBrowser(msg.imageBase64, msg.mimeType)
+        .then(sendResponse)
+        .catch((err) => {
+          console.error("[VietLens][OCR] vl:offscreen-ocr (browser) failed:", err, err && err.stack);
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+            stack: formatShortStack(err)
+          });
+        });
+      return true;
+    }
+
+    if (msg.type === "vl:offscreen-yolo-bubbles") {
+      if (yoloBubblesUnavailable || ppocrUnavailable) {
+        sendResponse({ ok: false, error: "YOLO bubble model unavailable" });
+        return false;
+      }
+      (async () => {
+        const bitmap = await base64ToBitmap(msg.imageBase64, msg.mimeType);
+        try {
+          const w = Math.max(1, bitmap.width);
+          const h = Math.max(1, bitmap.height);
+          const maxDim = Math.max(w, h);
+          const scale = maxDim > 1600 ? 1600 / maxDim : 1;
+          const dw = Math.max(32, Math.round(w * scale));
+          const dh = Math.max(32, Math.round(h * scale));
+          const canvas = document.createElement("canvas");
+          canvas.width = dw;
+          canvas.height = dh;
+          canvas.getContext("2d", { willReadFrequently: true }).drawImage(bitmap, 0, 0, dw, dh);
+          const engine = await getPpocrEngine();
+          const yoloBubbles = await withTimeout(
+            engine.detectYoloBubbles(canvas, dw, dh, { scoreThreshold: 0.30, iouThreshold: 0.45 }),
+            15000,
+            "YOLO bubble detect"
+          );
+          return { ok: true, bubbles: yoloBubbles };
+        } catch (err) {
+          const m = err && err.message ? err.message : String(err || "");
+          console.error("[VietLens][OCR] vl:offscreen-yolo-bubbles failed:", err, err && err.stack);
+          if (/HTTP 404|Failed to fetch|ERR_FILE_NOT_FOUND|unavailable|not found/i.test(m)) {
+            yoloBubblesUnavailable = true;
+          }
+          throw err;
+        } finally {
+          bitmap.close();
+        }
+      })()
+        .then(sendResponse)
+        .catch((err) => {
+          console.error("[VietLens][OCR] vl:offscreen-yolo-bubbles response error:", err, err && err.stack);
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+            stack: formatShortStack(err)
+          });
+        });
+      return true;
+    }
+
+    return false;
+  } catch (syncErr) {
+    const msgErr = syncErr instanceof Error ? syncErr.message : String(syncErr || "offscreen onMessage error");
+    const stack = formatShortStack(syncErr);
+    console.error("[VietLens][OCR] offscreen onMessage sync error:", msgErr, stack);
+    try {
+      sendResponse({ ok: false, error: msgErr, stack });
+    } catch (_respErr) {
+      // ignore closed message port
+    }
+    return false;
+  }
 });

@@ -73,7 +73,7 @@
 
   function defaultScheduleIdle(cb) {
     if (typeof requestIdleCallback === "function") {
-      return requestIdleCallback(cb, { timeout: 60 });
+      return requestIdleCallback(cb, { timeout: 30 });
     }
     return setTimeout(() => {
       const start = Date.now();
@@ -178,8 +178,8 @@
     }
 
     const opts = options || {};
-    const budgetMs = opts.budgetMs || 8;
-    const maxPerSlice = opts.maxPerSlice || 220;
+    const budgetMs = opts.budgetMs || 12;
+    const maxPerSlice = opts.maxPerSlice || 400;
     const isSkipped = callbacks && typeof callbacks.isSkippedElement === "function" ? callbacks.isSkippedElement : () => false;
     const onElement = callbacks && typeof callbacks.onElement === "function" ? callbacks.onElement : null;
     const onTextNode = callbacks && typeof callbacks.onTextNode === "function" ? callbacks.onTextNode : null;

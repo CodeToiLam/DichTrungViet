@@ -350,7 +350,7 @@
         if (it.bbox[3] > x2) x2 = it.bbox[3];
       }
       const orientation = vertVotes * 2 > group.length ? "vertical" : "horizontal";
-      const sortedLines = sortLinesInRegion(group, orientation);
+      const sortedLines = dedupeSortedLines(sortLinesInRegion(group, orientation));
       const joiner = orientation === "vertical" ? "" : " ";
       const text = sortedLines.map((l) => l.text).join(joiner).replace(/\s{2,}/g, " ").trim();
 
@@ -385,10 +385,62 @@
     }));
   }
 
+  function computeNormBoxOverlap(a, b) {
+    const ix1 = Math.max(a[1], b[1]);
+    const iy1 = Math.max(a[0], b[0]);
+    const ix2 = Math.min(a[3], b[3]);
+    const iy2 = Math.min(a[2], b[2]);
+    if (ix2 <= ix1 || iy2 <= iy1) return { iou: 0, containment: 0 };
+    const inter = (ix2 - ix1) * (iy2 - iy1);
+    const areaA = Math.max(1, (a[2] - a[0]) * (a[3] - a[1]));
+    const areaB = Math.max(1, (b[2] - b[0]) * (b[3] - b[1]));
+    return {
+      iou: inter / Math.max(1, areaA + areaB - inter),
+      containment: inter / Math.min(areaA, areaB)
+    };
+  }
+
+  /**
+   * Remove duplicate/overlapping OCR lines inside the same merged region
+   * (e.g., when tile-overlap or duplicate detector passes emit the same line twice).
+   */
+  function dedupeSortedLines(lines) {
+    if (!Array.isArray(lines) || lines.length <= 1) return Array.isArray(lines) ? lines.slice() : [];
+    const kept = [];
+    for (let i = 0; i < lines.length; i++) {
+      const cur = lines[i];
+      if (!cur) continue;
+      const curTxt = String(cur.text || "").replace(/\s+/g, " ").trim().toLowerCase();
+      const curBox = Array.isArray(cur.bbox) && cur.bbox.length >= 4 ? cur.bbox : null;
+      let isDup = false;
+      for (let j = 0; j < kept.length; j++) {
+        const prev = kept[j];
+        const prevTxt = String(prev.text || "").replace(/\s+/g, " ").trim().toLowerCase();
+        if (!curTxt || curTxt !== prevTxt) continue;
+        const prevBox = Array.isArray(prev.bbox) && prev.bbox.length >= 4 ? prev.bbox : null;
+        if (!curBox || !prevBox) continue;
+        const ov = computeNormBoxOverlap(curBox, prevBox);
+        const adjacentSameText =
+          j === kept.length - 1 &&
+          Math.abs((curBox[0] + curBox[2]) * 0.5 - (prevBox[0] + prevBox[2]) * 0.5) <
+            Math.max(18, (prevBox[2] - prevBox[0]) * 1.4) &&
+          Math.abs((curBox[1] + curBox[3]) * 0.5 - (prevBox[1] + prevBox[3]) * 0.5) <
+            Math.max(18, (prevBox[3] - prevBox[1]) * 1.4);
+        if (ov.iou >= 0.35 || ov.containment >= 0.65 || adjacentSameText) {
+          isDup = true;
+          break;
+        }
+      }
+      if (!isDup) kept.push(cur);
+    }
+    return kept;
+  }
+
   return {
     detectBoxOrientation,
     hasDarkDividerWall,
     sortLinesInRegion,
+    dedupeSortedLines,
     mergeOcrBoxesToRegions
   };
 });

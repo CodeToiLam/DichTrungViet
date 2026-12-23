@@ -174,31 +174,31 @@ export default function MangaDemoLab() {
   });
 
   return (
-    <section id="demo-4-loi" className="py-20 border-t border-slate-200 bg-white">
+    <section id="demo-4-loi" className="py-20 border-t border-slate-800 bg-[#111520]">
       <div className="max-w-6xl mx-auto px-6">
         <div className="max-w-2xl mb-10">
-          <p className="text-xs font-medium text-blue-700 mb-2">
+          <p className="text-xs font-medium text-blue-400 mb-2">
             So sánh trực quan · 4 nâng cấp cốt lõi trong VietLens 2.0
           </p>
-          <h2 className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 text-balance">
+          <h2 className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-100 text-balance">
             Thấy ngay khác biệt giữa bản cũ và VietLens 2.0
           </h2>
-          <p className="mt-3 text-slate-600 leading-relaxed">
+          <p className="mt-3 text-slate-400 leading-relaxed">
             Chuyển qua lại giữa bản cũ và VietLens 2.0, bật/tắt lọc SFX hoặc sang Trang 2 để xem bộ nhớ ngữ cảnh chap giữ đúng xưng hô nhân vật như thế nào.
           </p>
         </div>
 
         {/* Lab Controls Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-4 pb-5 mb-8 border-b border-slate-200">
+        <div className="flex flex-wrap items-center justify-between gap-4 pb-5 mb-8 border-b border-slate-800">
           <div className="flex flex-wrap items-center gap-3">
-            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg" role="group" aria-label="Chọn phiên bản dịch ảnh">
+            <div className="inline-flex items-center gap-1 p-1 bg-slate-900 border border-slate-800 rounded-lg" role="group" aria-label="Chọn phiên bản dịch ảnh">
               <button
                 type="button"
                 onClick={() => setEngineMode("legacy")}
                 className={`px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   engineMode === "legacy"
-                    ? "bg-white text-slate-900 shadow-sm"
-                    : "text-slate-600 hover:text-slate-900"
+                    ? "bg-slate-700 text-white shadow-sm"
+                    : "text-slate-400 hover:text-slate-100"
                 }`}
               >
                 Bản cũ (4 lỗi)
@@ -208,20 +208,20 @@ export default function MangaDemoLab() {
                 onClick={() => setEngineMode("v2")}
                 className={`px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   engineMode === "v2"
-                    ? "bg-blue-700 text-white shadow-sm"
-                    : "text-slate-600 hover:text-slate-900"
+                    ? "bg-blue-600 text-white shadow-sm"
+                    : "text-slate-400 hover:text-slate-100"
                 }`}
               >
                 VietLens 2.0 (Đã sửa)
               </button>
             </div>
 
-            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg" role="group" aria-label="Chọn trang truyện">
+            <div className="inline-flex items-center gap-1 p-1 bg-slate-900 border border-slate-800 rounded-lg" role="group" aria-label="Chọn trang truyện">
               <button
                 type="button"
                 onClick={() => setPageNum(1)}
                 className={`px-3 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  pageNum === 1 ? "bg-white text-slate-900 shadow-sm" : "text-slate-600 hover:text-slate-900"
+                  pageNum === 1 ? "bg-slate-700 text-white shadow-sm" : "text-slate-400 hover:text-slate-100"
                 }`}
               >
                 Trang 1
@@ -230,7 +230,7 @@ export default function MangaDemoLab() {
                 type="button"
                 onClick={() => setPageNum(2)}
                 className={`px-3 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  pageNum === 2 ? "bg-white text-slate-900 shadow-sm" : "text-slate-600 hover:text-slate-900"
+                  pageNum === 2 ? "bg-slate-700 text-white shadow-sm" : "text-slate-400 hover:text-slate-100"
                 }`}
               >
                 Trang 2 (Liên chap)
@@ -238,13 +238,13 @@ export default function MangaDemoLab() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-5 text-xs font-medium text-slate-700">
+          <div className="flex flex-wrap items-center gap-5 text-xs font-medium text-slate-300">
             <label className="inline-flex items-center gap-2 cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={showTileSeams}
                 onChange={(e) => setShowTileSeams(e.target.checked)}
-                className="rounded border-slate-300 text-blue-700 focus:ring-blue-700"
+                className="rounded border-slate-600 bg-slate-900 text-blue-500 focus:ring-blue-500"
               />
               <span>Hiện lát cắt 1320px + chồng lấn 140px</span>
             </label>
@@ -254,7 +254,7 @@ export default function MangaDemoLab() {
                 checked={engineMode === "legacy" ? true : includeSfx}
                 disabled={engineMode === "legacy"}
                 onChange={(e) => setIncludeSfx(e.target.checked)}
-                className="rounded border-slate-300 text-blue-700 focus:ring-blue-700 disabled:opacity-50"
+                className="rounded border-slate-600 bg-slate-900 text-blue-500 focus:ring-blue-500 disabled:opacity-50"
               />
               <span>Hiện tiếng động (SFX)</span>
             </label>
@@ -269,13 +269,13 @@ export default function MangaDemoLab() {
               data-testid="manga-demo-stage"
               data-mode={engineMode}
               data-page={pageNum}
-              className="relative w-full aspect-[3/4] rounded-xl overflow-hidden border border-slate-200 bg-slate-900"
+              className="relative w-full aspect-[3/4] rounded-xl overflow-hidden border border-slate-700 bg-slate-950"
             >
               <img
                 src={manhuaPanelImg}
                 alt="Khung truyện Manhua minh họa cơ chế dịch bóng thoại VietLens 2.0"
                 referrerPolicy="no-referrer"
-                className="w-full h-full object-cover select-none"
+                className="w-full h-full object-cover select-none brightness-95"
               />
 
               {/* Tile Slicing visualization (140px overlap band) */}
@@ -359,22 +359,22 @@ export default function MangaDemoLab() {
             </div>
 
             {/* Context Memory Note under the canvas */}
-            <div className="mt-4 pt-3 border-t border-slate-200 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2">
+            <div className="mt-4 pt-3 border-t border-slate-800 text-xs text-slate-400 flex flex-wrap items-center justify-between gap-2">
               {engineMode === "v2" ? (
                 <>
                   <span>
-                    <strong className="text-slate-900">Ngữ cảnh chap đang lưu:</strong> Lâm Phong (Sư huynh) · Tô Thanh (Sư muội) · Thanh Vân Tông
+                    <strong className="text-slate-100">Ngữ cảnh chap đang lưu:</strong> Lâm Phong (Sư huynh) · Tô Thanh (Sư muội) · Thanh Vân Tông
                   </span>
-                  <span className="font-mono text-slate-500 tabular-nums">
+                  <span className="font-mono text-slate-400 tabular-nums">
                     {visibleBubbles.length} bóng thoại hiển thị
                   </span>
                 </>
               ) : (
                 <>
-                  <span className="text-rose-700">
+                  <span className="text-rose-400">
                     <strong>Bản cũ:</strong> Lệch hộp chữ dọc, lẫn SFX, hộp nền trắng cứng cắt cụt dòng, Trang 2 đổi xưng hô sang &ldquo;Anh / Cô ta&rdquo;.
                   </span>
-                  <span className="font-mono text-slate-500 tabular-nums">
+                  <span className="font-mono text-slate-400 tabular-nums">
                     {visibleBubbles.length} khối (lẫn SFX)
                   </span>
                 </>
@@ -387,16 +387,16 @@ export default function MangaDemoLab() {
             {FOUR_FIXES.map((fix) => {
               const Icon = fix.icon;
               return (
-                <div key={fix.num} className="pb-6 border-b border-slate-200 last:border-b-0 last:pb-0">
+                <div key={fix.num} className="pb-6 border-b border-slate-800 last:border-b-0 last:pb-0">
                   <div className="flex items-start gap-4">
                     <div className="mt-0.5 text-slate-400 shrink-0">
-                      <Icon className="w-5 h-5 text-blue-700" aria-hidden="true" />
+                      <Icon className="w-5 h-5 text-blue-400" aria-hidden="true" />
                     </div>
                     <div>
-                      <h3 className="text-base font-semibold text-slate-900">
+                      <h3 className="text-base font-semibold text-slate-100">
                         {fix.num}. {fix.title}
                       </h3>
-                      <p className="mt-1.5 text-sm text-slate-600 leading-relaxed">{fix.detail}</p>
+                      <p className="mt-1.5 text-sm text-slate-400 leading-relaxed">{fix.detail}</p>
                     </div>
                   </div>
                 </div>

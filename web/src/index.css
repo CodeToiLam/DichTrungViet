@@ -9,6 +9,8 @@
 html {
   scroll-behavior: smooth;
   font-family: var(--font-sans);
+  color-scheme: dark;
+  background-color: #0c0e14;
 }
 
 h1, h2, h3, .font-display {

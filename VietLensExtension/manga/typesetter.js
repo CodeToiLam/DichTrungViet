@@ -285,9 +285,14 @@
     }
 
     // Binary search for largest fitting fontSize
-    const areaEstimate = Math.min(maxFont, Math.max(minFont + 2, Math.sqrt((frameW * frameH) / Math.max(6, clean.length)) * 1.65));
+    const isShortPhrase = words.length <= 3 || clean.length <= 16;
+    const areaFactor = isShortPhrase ? 1.95 : 1.65;
+    const areaEstimate = Math.min(
+      maxFont,
+      Math.max(minFont + 2, Math.sqrt((frameW * frameH) / Math.max(isShortPhrase ? 4 : 6, clean.length)) * areaFactor)
+    );
     let lo = minFont;
-    let hi = Math.max(minFont, areaEstimate);
+    let hi = Math.max(minFont, isShortPhrase ? maxFont : areaEstimate);
     let best = tryAtFontSize(hi);
 
     if (!best) {
@@ -301,6 +306,21 @@
           hi = mid;
         }
         if (hi - lo < 0.35) break;
+      }
+    } else if (hi < maxFont) {
+      // If areaEstimate already fits, check whether a larger readable size still fits cleanly
+      let upLo = hi;
+      let upHi = maxFont;
+      for (let iter = 0; iter < 8; iter++) {
+        const mid = (upLo + upHi) * 0.5;
+        const candidate = tryAtFontSize(mid);
+        if (candidate) {
+          best = candidate;
+          upLo = mid;
+        } else {
+          upHi = mid;
+        }
+        if (upHi - upLo < 0.4) break;
       }
     }
 
@@ -455,6 +475,146 @@
     return { rolledBack: false, poly: clippedPoly, layout: cellLayout, ratio, reason: "ok" };
   }
 
+  /**
+   * Clamp a normalized `[y1, x1, y2, x2]` render bbox (0..1000) strictly inside
+   * `[padNorm, 1000 - padNorm]`. Shifts the box inward when hitting the bottom/right
+   * edge instead of slicing text height/width off.
+   */
+  function clampRenderBboxToImage(bbox, padNorm) {
+    if (!Array.isArray(bbox) || bbox.length < 4) return bbox;
+    const pad = Math.max(0, Math.min(40, padNorm != null ? Number(padNorm) : 8));
+    const minCoord = pad;
+    const maxCoord = 1000 - pad;
+    const maxSpan = Math.max(10, maxCoord - minCoord);
+
+    let y1 = Number(bbox[0]) || 0;
+    let x1 = Number(bbox[1]) || 0;
+    let y2 = Number(bbox[2]) || 0;
+    let x2 = Number(bbox[3]) || 0;
+    if (y2 < y1) { const t = y1; y1 = y2; y2 = t; }
+    if (x2 < x1) { const t = x1; x1 = x2; x2 = t; }
+
+    let h = Math.min(maxSpan, Math.max(14, y2 - y1));
+    let w = Math.min(maxSpan, Math.max(14, x2 - x1));
+
+    if (y1 < minCoord) {
+      y1 = minCoord;
+      y2 = y1 + h;
+    }
+    if (y2 > maxCoord) {
+      y2 = maxCoord;
+      y1 = Math.max(minCoord, y2 - h);
+    }
+    if (x1 < minCoord) {
+      x1 = minCoord;
+      x2 = x1 + w;
+    }
+    if (x2 > maxCoord) {
+      x2 = maxCoord;
+      x1 = Math.max(minCoord, x2 - w);
+    }
+    return [y1, x1, y2, x2];
+  }
+
+  /**
+   * Resolve overlapping dialogue/narration render bboxes (normalized 0..1000) so text
+   * inside double or adjacent speech bubbles never renders directly on top of a neighbor.
+   * Mutates nothing; returns a new array of `[y1, x1, y2, x2]` boxes + `collidedFlags`.
+   */
+  function resolveBubbleBoxCollisions(entries, options) {
+    const opts = options || {};
+    const gap = Math.max(2, opts.gapNorm != null ? Number(opts.gapNorm) : 6);
+    const pad = opts.padNorm != null ? Number(opts.padNorm) : 8;
+    const minW = Math.max(20, opts.minW != null ? Number(opts.minW) : 34);
+    const minH = Math.max(18, opts.minH != null ? Number(opts.minH) : 24);
+    const maxPasses = Math.max(1, Math.min(6, opts.maxPasses != null ? Number(opts.maxPasses) : 4));
+
+    const boxes = (Array.isArray(entries) ? entries : []).map((e) =>
+      e && Array.isArray(e.bbox) && e.bbox.length >= 4
+        ? clampRenderBboxToImage(e.bbox, pad)
+        : null
+    );
+    const collided = new Array(boxes.length).fill(false);
+
+    for (let pass = 0; pass < maxPasses; pass++) {
+      let movedAny = false;
+      for (let i = 0; i < boxes.length; i++) {
+        const ei = entries[i];
+        const a = boxes[i];
+        if (!a || !ei || ei.isSfx) continue;
+
+        for (let j = i + 1; j < boxes.length; j++) {
+          const ej = entries[j];
+          const b = boxes[j];
+          if (!b || !ej || ej.isSfx) continue;
+
+          const ovW = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+          const ovH = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
+          if (ovW <= 2 || ovH <= 2) continue;
+
+          const aArea = Math.max(1, (a[2] - a[0]) * (a[3] - a[1]));
+          const bArea = Math.max(1, (b[2] - b[0]) * (b[3] - b[1]));
+          const interRatio = (ovW * ovH) / Math.min(aArea, bArea);
+          if (interRatio < 0.04 && ovW < 8 && ovH < 8) continue;
+
+          collided[i] = true;
+          collided[j] = true;
+          movedAny = true;
+
+          const acx = Array.isArray(ei.anchorCenter) ? ei.anchorCenter[0] : (a[1] + a[3]) * 0.5;
+          const acy = Array.isArray(ei.anchorCenter) ? ei.anchorCenter[1] : (a[0] + a[2]) * 0.5;
+          const bcx = Array.isArray(ej.anchorCenter) ? ej.anchorCenter[0] : (b[1] + b[3]) * 0.5;
+          const bcy = Array.isArray(ej.anchorCenter) ? ej.anchorCenter[1] : (b[0] + b[2]) * 0.5;
+
+          const dx = Math.abs(acx - bcx);
+          const dy = Math.abs(acy - bcy);
+          const splitVertical = dy >= dx || (dx < 8 && dy < 8);
+
+          if (splitVertical) {
+            const topIsA = acy < bcy || (acy === bcy && i < j);
+            const top = topIsA ? a : b;
+            const bot = topIsA ? b : a;
+            const unionTop = Math.min(top[0], bot[0]);
+            const unionBot = Math.max(top[2], bot[2]);
+            let mid = (acy + bcy) * 0.5;
+            if (Math.abs(acy - bcy) < 4) {
+              mid = (unionTop + unionBot) * 0.5;
+            }
+            const safeTopLimit = Math.max(unionTop + minH, Math.min(unionBot - minH - gap, mid - gap * 0.5));
+            const safeBotStart = Math.min(unionBot - minH, Math.max(unionTop + minH + gap, mid + gap * 0.5));
+            if (safeBotStart > safeTopLimit) {
+              top[2] = Math.min(top[2], safeTopLimit);
+              bot[0] = Math.max(bot[0], safeBotStart);
+              if (top[2] - top[0] < minH) top[0] = Math.max(pad, top[2] - minH);
+              if (bot[2] - bot[0] < minH) bot[2] = Math.min(1000 - pad, bot[0] + minH);
+            }
+          } else {
+            const leftIsA = acx < bcx || (acx === bcx && i < j);
+            const left = leftIsA ? a : b;
+            const right = leftIsA ? b : a;
+            const unionL = Math.min(left[1], right[1]);
+            const unionR = Math.max(left[3], right[3]);
+            const mid = (acx + bcx) * 0.5;
+            const safeLeftLimit = Math.max(unionL + minW, Math.min(unionR - minW - gap, mid - gap * 0.5));
+            const safeRightStart = Math.min(unionR - minW, Math.max(unionL + minW + gap, mid + gap * 0.5));
+            if (safeRightStart > safeLeftLimit) {
+              left[3] = Math.min(left[3], safeLeftLimit);
+              right[1] = Math.max(right[1], safeRightStart);
+              if (left[3] - left[1] < minW) left[1] = Math.max(pad, left[3] - minW);
+              if (right[3] - right[1] < minW) right[3] = Math.min(1000 - pad, right[1] + minW);
+            }
+          }
+        }
+      }
+      if (!movedAny) break;
+    }
+
+    for (let i = 0; i < boxes.length; i++) {
+      if (boxes[i]) boxes[i] = clampRenderBboxToImage(boxes[i], pad);
+    }
+    return { boxes, collided };
+  }
+
   return {
     VIETNAMESE_COMIC_FONT_STACK,
     generateShapeContour,
@@ -463,6 +623,8 @@
     layoutContourAwareVietnamese,
     evaluateSharedBubbleRollback,
     computeContrastRescueStroke,
-    renderTypesetOnCanvas
+    renderTypesetOnCanvas,
+    clampRenderBboxToImage,
+    resolveBubbleBoxCollisions
   };
 });

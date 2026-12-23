@@ -63,8 +63,16 @@ function pruneEncoderOutputsFromMergedDecoder(translatorPipeline) {
     }
     const origRun = merged.run.bind(merged);
     merged.run = (feeds, ...rest) => {
-      const flag = feeds && feeds.use_cache_branch && feeds.use_cache_branch.data && feeds.use_cache_branch.data[0];
-      if (flag === true || flag === 1 || flag === 1n) {
+      let flag = false;
+      const ucb = feeds && feeds.use_cache_branch;
+      if (ucb && ucb.location !== "gpu-buffer") {
+        try {
+          flag = Boolean(ucb.data && (ucb.data[0] === true || ucb.data[0] === 1 || ucb.data[0] === 1n));
+        } catch {
+          flag = false;
+        }
+      }
+      if (flag) {
         return origRun(feeds, nonEncoderOutputs);
       }
       return origRun(feeds, ...rest);
@@ -75,16 +83,40 @@ function pruneEncoderOutputsFromMergedDecoder(translatorPipeline) {
   }
 }
 
-async function detectPreferredDevice() {
-  if (typeof navigator !== "undefined" && navigator.gpu && typeof navigator.gpu.requestAdapter === "function") {
-    try {
-      const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
-      if (adapter) return "webgpu";
-    } catch {
-      // Fallback to WASM
-    }
+let preferredDevicePromise = null;
+
+function runWithOrtInitLock(fn) {
+  const scope = typeof globalThis !== "undefined" ? globalThis : {};
+  const prev = scope.__vietlensOrtInitLock || Promise.resolve();
+  const next = prev.then(
+    () => fn(),
+    () => fn()
+  );
+  scope.__vietlensOrtInitLock = next.then(
+    () => {},
+    () => {}
+  );
+  return next;
+}
+
+function detectPreferredDevice() {
+  if (!preferredDevicePromise) {
+    preferredDevicePromise = (async () => {
+      if (typeof navigator === "undefined" || !navigator.gpu || typeof navigator.gpu.requestAdapter !== "function") {
+        console.info("[VietLens][MT] Fallback sang WASM: trình duyệt/GPU thiếu navigator.gpu.");
+        return "wasm";
+      }
+      try {
+        const adapter = await navigator.gpu.requestAdapter();
+        if (adapter) return "webgpu";
+        console.info("[VietLens][MT] Fallback sang WASM: navigator.gpu.requestAdapter() trả về null.");
+      } catch (err) {
+        console.warn("[VietLens][MT] Fallback sang WASM: requestAdapter() lỗi:", err && err.message ? err.message : err);
+      }
+      return "wasm";
+    })();
   }
-  return "wasm";
+  return preferredDevicePromise;
 }
 
 async function disposeActiveModel() {
@@ -118,28 +150,61 @@ async function ensurePipeline(modelKey) {
   loadPromise = (async () => {
     await disposeActiveModel();
 
-    const preferredDevice = await detectPreferredDevice();
+    const forceWasmFromOcr = Boolean(
+      typeof globalThis !== "undefined" &&
+      globalThis.VietLensPpocrV5 &&
+      typeof globalThis.VietLensPpocrV5.getBackendInfo === "function" &&
+      globalThis.VietLensPpocrV5.getBackendInfo().forceWasmFallback
+    );
+    const preferredDevice = forceWasmFromOcr ? "wasm" : await detectPreferredDevice();
     const candidates = preferredDevice === "webgpu" ? ["webgpu", "wasm"] : ["wasm"];
     let lastError = null;
+
+    if (typeof globalThis !== "undefined" && !globalThis.crossOriginIsolated) {
+      console.info("[VietLens][MT] crossOriginIsolated = false -> ép numThreads = 1 khi chạy WASM.");
+    }
+
+    const wasmCfg = env.backends && env.backends.onnx && env.backends.onnx.wasm ? env.backends.onnx.wasm : null;
+    const sharesGlobalOrtSingleton = Boolean(
+      wasmCfg && typeof globalThis !== "undefined" && globalThis.ort && globalThis.ort.env && globalThis.ort.env.wasm === wasmCfg
+    );
+    if (sharesGlobalOrtSingleton) {
+      console.info("[VietLens][MT] Phát hiện chia sẻ singleton globalThis.ort.env.wasm với PP-OCRv5 -> sẽ save/restore wasmPaths quanh khi nạp model.");
+    }
 
     for (let i = 0; i < candidates.length; i++) {
       const dev = candidates[i];
       try {
-        if (env.backends && env.backends.onnx && env.backends.onnx.wasm) {
-          const paths = getLocalWasmPaths(dev === "webgpu");
-          if (paths) env.backends.onnx.wasm.wasmPaths = paths;
-        }
-        const pipe = await pipeline("translation", repoId, {
-          device: dev,
-          dtype: "q8"
+        const pipe = await runWithOrtInitLock(async () => {
+          const prevWasmPaths = wasmCfg ? wasmCfg.wasmPaths : undefined;
+          try {
+            if (wasmCfg) {
+              const paths = getLocalWasmPaths(dev === "webgpu");
+              if (paths) wasmCfg.wasmPaths = paths;
+            }
+            return await pipeline("translation", repoId, {
+              device: dev,
+              dtype: "q8"
+            });
+          } finally {
+            if (wasmCfg && prevWasmPaths !== undefined) {
+              wasmCfg.wasmPaths = prevWasmPaths;
+            } else if (wasmCfg) {
+              delete wasmCfg.wasmPaths;
+            }
+          }
         });
         pruneEncoderOutputsFromMergedDecoder(pipe);
         activePipeline = pipe;
         activeModelId = repoId;
         activeDevice = dev;
+        console.info(`[VietLens][MT] Loaded ${repoId} on device=${dev}`);
         return pipe;
       } catch (err) {
         lastError = err;
+        if (dev === "webgpu") {
+          console.warn("[VietLens][MT] WebGPU khởi tạo thất bại, fallback sang WASM:", err && err.message ? err.message : err);
+        }
       }
     }
 
@@ -169,6 +234,7 @@ async function translateBatch(modelKey, texts) {
       }
     }
 
+    const mtStart = Date.now();
     if (nonEmptyTexts.length > 0) {
       const genOpts = {
         num_beams: 1,
@@ -183,6 +249,11 @@ async function translateBatch(modelKey, texts) {
         const translated = item && typeof item.translation_text === "string" ? item.translation_text.trim() : "";
         out[nonEmptyIndices[i]] = translated || nonEmptyTexts[i];
       }
+    }
+    if (typeof console !== "undefined" && console.info) {
+      console.info(
+        `[VietLens][PERF] mt_total: ${Date.now() - mtStart}ms, count=${nonEmptyTexts.length}, device=${activeDevice}, model=${modelKey}`
+      );
     }
 
     return {

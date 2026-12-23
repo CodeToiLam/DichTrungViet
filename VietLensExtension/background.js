@@ -788,10 +788,13 @@ async function applyLocalNeuralMtIfEnabled(texts, langs, fallbackOut, glossary, 
       for (let c = 0; c < chunks.length; c++) {
         const chunkText = chunks[c].text;
         const { maskedText, placeholders } = MtUtils.protectTermsForNeuralMt(chunkText, vpEngine, glossary);
-        const chunkFallback = vpEngine.translate(chunkText, glossary, {
-          readingMode: isThuanViet ? "thuanviet" : "novel",
-          isOcr: Boolean(opts.isOcr)
-        });
+        const chunkFallback =
+          chunks.length === 1 && chunkText === rawSrc && fallbackOut && fallbackOut[i]
+            ? fallbackOut[i]
+            : vpEngine.translate(chunkText, glossary, {
+                readingMode: isThuanViet ? "thuanviet" : "novel",
+                isOcr: Boolean(opts.isOcr)
+              });
         jobChunks.push({
           flatIdx: flatChunks.length,
           lineIndex: chunks[c].lineIndex,
@@ -1936,7 +1939,16 @@ async function refineImageBoxesWithLayer2AI(blocks, options) {
 
   const hasJapaneseKana =
     sourceLang === "ja" ||
-    blocks.some((b) => b && /[\u3040-\u30FF]/.test(String(b.jp_text || b.sourceText || "")));
+    blocks.some((b) => {
+      if (!b) return false;
+      const srcTxt = String(b.jp_text || b.sourceText || "");
+      const draftTxt = String(b.raw_vi_text || b.translatedText || "");
+      if (/[\u3040-\u30FF]/.test(srcTxt) || /[\u3040-\u30FF]/.test(draftTxt)) return true;
+      if (typeof TranslationPipeline.detectDirtyOfflineTranslation === "function") {
+        return TranslationPipeline.detectDirtyOfflineTranslation(draftTxt, srcTxt);
+      }
+      return false;
+    });
   const useStrictJpViPolish =
     isComicScene &&
     hasJapaneseKana &&
@@ -2794,7 +2806,7 @@ async function runOfflineOcrOnTile(
         bubbles: detectedBubbles,
         imageSceneMode
       },
-      30000
+      60000
     );
     if (wasmRes && wasmRes.ok) {
       if (!forceWasmVerticalRetry || (Array.isArray(wasmRes.lines) && wasmRes.lines.length > 0)) {
@@ -2809,15 +2821,22 @@ async function runOfflineOcrOnTile(
           detectedBubbles = wasmRes.bubbles;
         }
       }
+      if (wasmRes.ppocrError) {
+        const ppMsg = `PP-OCRv5: ${wasmRes.ppocrError}`;
+        ocrErrors.push(ppMsg);
+        console.error("[VietLens][OCR]", ppMsg);
+      }
       vlTrace("IMG:2-OCR:WASM", {
         lines: ocrLines.length,
         bubbles: detectedBubbles.length,
         forcedVertical: forceWasmVerticalRetry,
+        ppocrError: wasmRes.ppocrError || undefined,
         sample: ocrLines.slice(0, 3).map((l) => l.text)
       });
     } else if (!forceWasmVerticalRetry) {
       const wasmErr = (wasmRes && wasmRes.error) || "không khởi tạo được WASM OCR";
       ocrErrors.push(`WasmOCR: ${wasmErr}`);
+      console.error("[VietLens][OCR] WasmOCR failed:", wasmErr);
       vlTraceError("IMG:2-OCR:WASM-FAIL", { error: wasmErr });
     }
   }
@@ -2840,6 +2859,15 @@ async function runOfflineOcrOnTile(
               : null
         })
       : [];
+
+  console.info("[VietLens][OCR] tile counts:", {
+    engine: ocrEngine,
+    rawLines: rawOcrLines.length,
+    filteredLines: ocrLines.length,
+    bubbles: detectedBubbles.length,
+    clustered: clustered.length,
+    ocrErrors: ocrErrors.length > 0 ? ocrErrors : undefined
+  });
 
   // Constraint #1: Only in `comic` mode with Layer 2 AI, collect missed/low-conf bubbles
   // AND verify interior ink/edge density so blank white areas NEVER trigger Vision API.
@@ -3458,8 +3486,16 @@ async function buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, full
               null,
               { minSharedFontRatio: 0.85, minReadableFont: 10.5 }
             );
-            snapI.voronoiPolyPx = check.poly;
-            bi._sharedCellRolledBack = Boolean(check.rolledBack);
+            // NEVER roll back onto the full shared chamber when another peer block sits inside it —
+            // otherwise both sub-blocks claim the same bubble and render directly on top of each other.
+            if (check.rolledBack && peers.length >= 2) {
+              snapI.voronoiPolyPx = candidateCell;
+              bi._sharedCellRolledBack = false;
+              bi._sharedCellRollbackBlocked = true;
+            } else {
+              snapI.voronoiPolyPx = check.poly;
+              bi._sharedCellRolledBack = Boolean(check.rolledBack);
+            }
           } else if (candidateCell) {
             snapI.voronoiPolyPx = candidateCell;
           } else {
@@ -3622,16 +3658,86 @@ async function buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, full
             }
             const otsu = MangaUtils.extractStrokeMaskOtsu(patch, pw, ph, { dilatePx: isTallVertBox ? 3 : 2 });
             if (!otsu || otsu.empty) continue;
+            // Pre-identify dark border strokes connected to the outer rim of the patch (bubble/panel borders)
+            // so pixels outside `snap.mask` never paint white over black outlines or panel gutters.
+            const borderGuard = new Uint8Array(pw * ph);
+            const rimLumThresh = 85;
+            const queue = [];
+            for (let py = 0; py < ph; py++) {
+              const gy = ty1 + py;
+              const isYEdge = py <= 1 || py >= ph - 2;
+              for (let px = 0; px < pw; px++) {
+                if (!isYEdge && px > 1 && px < pw - 2) continue;
+                const gx = tx1 + px;
+                const off = (gy * tileW + gx) * 4;
+                const lum = 0.299 * tileRgba[off] + 0.587 * tileRgba[off + 1] + 0.114 * tileRgba[off + 2];
+                if (lum <= rimLumThresh) {
+                  const idxP = py * pw + px;
+                  if (!borderGuard[idxP]) {
+                    borderGuard[idxP] = 1;
+                    queue.push(idxP);
+                  }
+                }
+              }
+            }
+            for (let qHead = 0; qHead < queue.length; qHead++) {
+              const cur = queue[qHead];
+              const cy = Math.floor(cur / pw);
+              const cx = cur - cy * pw;
+              for (let dy = -1; dy <= 1; dy++) {
+                const ny = cy + dy;
+                if (ny < 0 || ny >= ph) continue;
+                for (let dx = -1; dx <= 1; dx++) {
+                  if (dx === 0 && dy === 0) continue;
+                  const nx = cx + dx;
+                  if (nx < 0 || nx >= pw) continue;
+                  const nIdx = ny * pw + nx;
+                  if (borderGuard[nIdx]) continue;
+                  const nOff = ((ty1 + ny) * tileW + (tx1 + nx)) * 4;
+                  const nLum = 0.299 * tileRgba[nOff] + 0.587 * tileRgba[nOff + 1] + 0.114 * tileRgba[nOff + 2];
+                  if (nLum <= rimLumThresh) {
+                    borderGuard[nIdx] = 1;
+                    queue.push(nIdx);
+                  }
+                }
+              }
+            }
+            // Dilate borderGuard by 2px so Otsu dilation never eats adjacent anti-aliased border edges
+            const borderSafe = new Uint8Array(pw * ph);
+            for (let py = 0; py < ph; py++) {
+              for (let px = 0; px < pw; px++) {
+                if (!borderGuard[py * pw + px]) continue;
+                const yMin = Math.max(0, py - 2);
+                const yMax = Math.min(ph - 1, py + 2);
+                const xMin = Math.max(0, px - 2);
+                const xMax = Math.min(pw - 1, px + 2);
+                for (let ny = yMin; ny <= yMax; ny++) {
+                  for (let nx = xMin; nx <= xMax; nx++) {
+                    borderSafe[ny * pw + nx] = 1;
+                  }
+                }
+              }
+            }
+
+            let sweptAny = false;
             for (let py = 0; py < ph; py++) {
               const gy = ty1 + py;
               const gRow = gy * tileW;
               for (let px = 0; px < pw; px++) {
-                if (!otsu.mask[py * pw + px]) continue;
+                const pIdx = py * pw + px;
+                if (!otsu.mask[pIdx]) continue;
                 const gx = tx1 + px;
-                // Do not overwrite bubble outlines when inside mask with dist < minBorderDist
                 const lx = gx - ox;
                 const ly = gy - oy;
-                if (lx >= 0 && lx < w && ly >= 0 && ly < h && mask[ly * w + lx] && dist[ly * w + lx] < minBorderDist) {
+                const inSnapMask = lx >= 0 && lx < w && ly >= 0 && ly < h && mask[ly * w + lx];
+                if (inSnapMask && dist[ly * w + lx] < minBorderDist) {
+                  continue;
+                }
+                // Outside `snap.mask` (or near outline): strictly protect connected dark bubble/panel borders
+                if (!inSnapMask && borderSafe[pIdx]) {
+                  continue;
+                }
+                if (inSnapMask && cellMask && !cellMask[ly * w + lx]) {
                   continue;
                 }
                 const outOff = (gRow + gx) * 4;
@@ -3640,9 +3746,10 @@ async function buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, full
                 outData[outOff + 1] = bgG;
                 outData[outOff + 2] = bgB;
                 outData[outOff + 3] = 255;
+                sweptAny = true;
               }
             }
-            b.canvasWiped = true;
+            if (sweptAny) b.canvasWiped = true;
           }
         }
       } else if (
@@ -3842,7 +3949,7 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
     imageSceneMode === "comic" &&
     Boolean(useLayer2AI) &&
     sourceLang !== "ja" &&
-    !(opts && opts.preferLayer1Polish);
+    !(options && options.preferLayer1Polish);
   const offlineOcrReady = useLayer2AI && !isComicVisionFirst ? await isOfflineOcrLikelyAvailable() : true;
   vlTrace("IMG:PIPELINE:START", {
     imgUrl: imgUrl ? imgUrl.slice(0, 120) : "(base64)",
@@ -4148,14 +4255,16 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
         try {
           const yRes = await sendToOffscreen(
             { type: "vl:offscreen-yolo-bubbles", imageBase64: tileBase64, mimeType: tileMime },
-            3000
+            16000
           );
           if (yRes && yRes.ok && Array.isArray(yRes.bubbles)) {
             yoloHints = yRes.bubbles;
           } else if (!yRes || yRes.unavailable || !yRes.ok) {
+            console.warn("[VietLens][OCR] YOLO bubbles disabled:", (yRes && yRes.error) || "unavailable");
             yoloBubblesDisabled = true;
           }
-        } catch {
+        } catch (yErr) {
+          console.warn("[VietLens][OCR] YOLO bubbles failed:", yErr && yErr.message ? yErr.message : yErr);
           yoloBubblesDisabled = true;
         }
       }
@@ -4833,10 +4942,16 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
 
     // Build per-tile Selective Ink Wipe + Telea FMM overlays for ALL comic pages
     // (both Layer 1 Offline AND Layer 2 Vision-First — fixes Layer 1 drawing hard white rectangles over panel borders!)
+    const inpaintStart = Date.now();
     const cleanOverlays =
       imageSceneMode === "comic" && blocks.length > 0
         ? await buildCleanOverlaysForTiles(bitmap, tiles, blocks, fullWidth, fullHeight)
         : [];
+    if (imageSceneMode === "comic" && blocks.length > 0) {
+      console.info(
+        `[VietLens][PERF] inpaint/mask: ${Date.now() - inpaintStart}ms, tiles=${tiles.length}, blocks=${blocks.length}, overlays=${cleanOverlays.length}`
+      );
+    }
     for (let i = 0; i < blocks.length; i++) {
       delete blocks[i]._snap;
       delete blocks[i]._tileIdx;
@@ -4936,12 +5051,22 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
       allGlossaryHints
     );
 
+    const ocrWarning = collectedOcrErrors.length > 0 ? collectedOcrErrors.join(" | ") : "";
+    console.info("[VietLens][OCR] final blocks:", {
+      finalBlocks: blocks.length,
+      cleanOverlays: cleanOverlays.length,
+      ocrEngine: ocrEngineUsed,
+      layer: layerUsed,
+      ocrWarning: ocrWarning || undefined
+    });
+
     vlTrace("IMG:PIPELINE:DONE", Object.assign({
       layer: layerUsed,
       fallbackFromLayer2,
       cleanOverlays: cleanOverlays.length,
       ocrEngine: ocrEngineUsed,
-      model: usedModel || ocrEngineUsed
+      model: usedModel || ocrEngineUsed,
+      ocrWarning: ocrWarning || undefined
     }, debugStats));
 
     return {
@@ -4953,6 +5078,7 @@ async function translateMangaImagePipeline(blob, fallbackBase64, mimeType, optio
       layer: layerUsed,
       fallbackFromLayer2,
       visionFallbackError: visionFallbackErrors.length > 0 ? visionFallbackErrors.join(" | ") : "",
+      ocrWarning,
       debugStats,
       debugArtifacts,
       missingZhPack: anyMissingZhPack,
@@ -5021,7 +5147,7 @@ async function handleTranslateTexts(payload) {
     return { ok: true, translations: [], cacheHits: 0, engine: engineTag, layer: useLayer2AI ? 2 : 1 };
   }
 
-  const glossSig = glossary.map((g) => `${g.source}=${g.target}`).join(";");
+  const glossSig = glossary.length > 0 ? glossary.map((g) => `${g.source}=${g.target}`).join(";") : "";
   const results = new Array(texts.length).fill("");
   const uncachedTexts = [];
   const uncachedIdx = [];
@@ -5705,134 +5831,193 @@ async function getOfflineCapabilities() {
   };
 }
 
+function formatShortStack(err) {
+  const raw = err && typeof err.stack === "string" ? err.stack : "";
+  return raw ? raw.split("\n").slice(0, 6).join("\n") : "";
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!message || typeof message !== "object") return false;
+  try {
+    if (!message || typeof message !== "object") return false;
 
-  if (message.type === "vl:translate-texts") {
-    handleTranslateTexts(message)
-      .then(sendResponse)
-      .catch((err) =>
-        sendResponse({ ok: false, error: err instanceof Error ? err.message : "Lỗi dịch văn bản." })
-      );
-    return true;
-  }
-
-  if (message.type === "vl:fetch-image-binary") {
-    (async () => {
-      const targetUrl = String(message.imgUrl || "").trim();
-      const pageUrl = String(message.pageUrl || "").trim();
-      if (!targetUrl || !/^https?:/i.test(targetUrl)) {
-        return { ok: false, error: "URL ảnh không hợp lệ." };
-      }
-      let fetched = await fetchBufferWithTimeout(targetUrl, { credentials: "include" }, 12000);
-      if (!fetched.ok && (fetched.status === 401 || fetched.status === 403)) {
-        const refHeader = /pximg\.net/i.test(targetUrl) ? "https://www.pixiv.net/" : pageUrl || undefined;
-        fetched = await fetchBufferWithTimeout(
-          targetUrl,
-          { credentials: "omit", referrer: refHeader, referrerPolicy: "strict-origin-when-cross-origin" },
-          12000
+    if (message.type === "vl:translate-texts") {
+      handleTranslateTexts(message)
+        .then(sendResponse)
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : "Lỗi dịch văn bản.",
+            stack: formatShortStack(err)
+          })
         );
-      }
-      if (!fetched.ok) {
-        return { ok: false, error: `HTTP ${fetched.status}` };
-      }
-      if (fetched.buf.byteLength > 15 * 1024 * 1024) {
-        return { ok: false, error: "Ảnh quá lớn (> 15MB)." };
-      }
-      const mimeType =
-        fetched.contentType && fetched.contentType.startsWith("image/")
-          ? fetched.contentType.split(";")[0].trim()
-          : "image/jpeg";
-      const base64 = arrayBufferToBase64(fetched.buf);
-      return { ok: true, mimeType, dataUrl: `data:${mimeType};base64,${base64}` };
-    })()
-      .then(sendResponse)
-      .catch((err) =>
-        sendResponse({ ok: false, error: err instanceof Error ? err.message : "Không tải được dữ liệu ảnh." })
-      );
-    return true;
-  }
-
-  if (message.type === "vl:translate-image") {
-    handleTranslateImage(message, sender)
-      .then(sendResponse)
-      .catch((err) =>
-        sendResponse({ ok: false, error: err instanceof Error ? err.message : "Lỗi dịch ảnh." })
-      );
-    return true;
-  }
-
-  if (message.type === "vl:verify-license") {
-    verifyLicenseWithWorker(message.workerBaseUrl, message.licenseKey)
-      .then(sendResponse)
-      .catch((err) =>
-        sendResponse({ ok: false, error: err instanceof Error ? err.message : "Lỗi xác thực License." })
-      );
-    return true;
-  }
-
-  if (message.type === "vl:reset-devices") {
-    resetDevicesWithWorker(message.workerBaseUrl, message.licenseKey)
-      .then(sendResponse)
-      .catch((err) =>
-        sendResponse({ ok: false, error: err instanceof Error ? err.message : "Không thể reset thiết bị." })
-      );
-    return true;
-  }
-
-  if (message.type === "vl:get-device-id") {
-    getOrCreateDeviceId().then((deviceId) => sendResponse({ ok: true, deviceId }));
-    return true;
-  }
-
-  if (message.type === "vl:get-capabilities") {
-    getOfflineCapabilities()
-      .then(sendResponse)
-      .catch(() => sendResponse({ ok: false }));
-    return true;
-  }
-
-  if (message.type === "vl:clear-chapter-context") {
-    if (message.tabId) {
-      TAB_CHAPTER_CONTEXT.delete(message.tabId);
-      ROLLING_CONTEXT.reset(`tab:${message.tabId}`);
-    } else {
-      TAB_CHAPTER_CONTEXT.clear();
-      ROLLING_CONTEXT.reset();
+      return true;
     }
-    chrome.storage.local.remove(PERSIST_CONTEXT_STORAGE_KEY).catch(() => {});
-    sendResponse({ ok: true });
+
+    if (message.type === "vl:fetch-image-binary") {
+      (async () => {
+        const targetUrl = String(message.imgUrl || "").trim();
+        const pageUrl = String(message.pageUrl || "").trim();
+        if (!targetUrl || !/^https?:/i.test(targetUrl)) {
+          return { ok: false, error: "URL ảnh không hợp lệ." };
+        }
+        let fetched = await fetchBufferWithTimeout(targetUrl, { credentials: "include" }, 12000);
+        if (!fetched.ok && (fetched.status === 401 || fetched.status === 403)) {
+          const refHeader = /pximg\.net/i.test(targetUrl) ? "https://www.pixiv.net/" : pageUrl || undefined;
+          fetched = await fetchBufferWithTimeout(
+            targetUrl,
+            { credentials: "omit", referrer: refHeader, referrerPolicy: "strict-origin-when-cross-origin" },
+            12000
+          );
+        }
+        if (!fetched.ok) {
+          return { ok: false, error: `HTTP ${fetched.status}` };
+        }
+        if (fetched.buf.byteLength > 15 * 1024 * 1024) {
+          return { ok: false, error: "Ảnh quá lớn (> 15MB)." };
+        }
+        const mimeType =
+          fetched.contentType && fetched.contentType.startsWith("image/")
+            ? fetched.contentType.split(";")[0].trim()
+            : "image/jpeg";
+        const base64 = arrayBufferToBase64(fetched.buf);
+        return { ok: true, mimeType, dataUrl: `data:${mimeType};base64,${base64}` };
+      })()
+        .then(sendResponse)
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : "Không tải được dữ liệu ảnh.",
+            stack: formatShortStack(err)
+          })
+        );
+      return true;
+    }
+
+    if (message.type === "vl:translate-image") {
+      handleTranslateImage(message, sender)
+        .then(sendResponse)
+        .catch((err) => {
+          console.error("[VietLens][OCR] vl:translate-image failed:", err, err && err.stack);
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : "Lỗi dịch ảnh.",
+            stack: formatShortStack(err)
+          });
+        });
+      return true;
+    }
+
+    if (message.type === "vl:verify-license") {
+      verifyLicenseWithWorker(message.workerBaseUrl, message.licenseKey)
+        .then(sendResponse)
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : "Lỗi xác thực License.",
+            stack: formatShortStack(err)
+          })
+        );
+      return true;
+    }
+
+    if (message.type === "vl:reset-devices") {
+      resetDevicesWithWorker(message.workerBaseUrl, message.licenseKey)
+        .then(sendResponse)
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : "Không thể reset thiết bị.",
+            stack: formatShortStack(err)
+          })
+        );
+      return true;
+    }
+
+    if (message.type === "vl:get-device-id") {
+      getOrCreateDeviceId()
+        .then((deviceId) => sendResponse({ ok: true, deviceId }))
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : "Không lấy được mã thiết bị.",
+            stack: formatShortStack(err)
+          })
+        );
+      return true;
+    }
+
+    if (message.type === "vl:get-capabilities") {
+      getOfflineCapabilities()
+        .then(sendResponse)
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err || "Capabilities error"),
+            stack: formatShortStack(err)
+          })
+        );
+      return true;
+    }
+
+    if (message.type === "vl:clear-chapter-context") {
+      if (message.tabId) {
+        TAB_CHAPTER_CONTEXT.delete(message.tabId);
+        ROLLING_CONTEXT.reset(`tab:${message.tabId}`);
+      } else {
+        TAB_CHAPTER_CONTEXT.clear();
+        ROLLING_CONTEXT.reset();
+      }
+      chrome.storage.local.remove(PERSIST_CONTEXT_STORAGE_KEY).catch(() => {});
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.type === "vl:send-to-tab" && message.tabId && message.payload) {
+      ensureTabAndSend(message.tabId, message.payload)
+        .then((resp) => sendResponse({ ok: true, resp }))
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : "Không thể thao tác trên trang này.",
+            stack: formatShortStack(err)
+          })
+        );
+      return true;
+    }
+
+    if (message.type === "vl:dispose-mt") {
+      sendToOffscreen({ type: "vl:offscreen-mt-dispose" }, 5000)
+        .then(sendResponse)
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err || "MT dispose error"),
+            stack: formatShortStack(err)
+          })
+        );
+      return true;
+    }
+
+    if (message.type === "vl:clear-cache") {
+      TEXT_CACHE.clear();
+      IMAGE_CACHE.clear();
+      IMAGE_LAYER1_CACHE.clear();
+      IMAGE_INFLIGHT.clear();
+      chrome.storage.local.remove(PERSIST_CACHE_STORAGE_KEY).catch(() => {});
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    return false;
+  } catch (syncErr) {
+    const msg = syncErr instanceof Error ? syncErr.message : String(syncErr || "background onMessage error");
+    const stack = formatShortStack(syncErr);
+    console.error("[VietLens][OCR] background onMessage sync error:", msg, stack);
+    try {
+      sendResponse({ ok: false, error: msg, stack });
+    } catch (_respErr) {
+      // ignore closed message port
+    }
     return false;
   }
-
-  if (message.type === "vl:send-to-tab" && message.tabId && message.payload) {
-    ensureTabAndSend(message.tabId, message.payload)
-      .then((resp) => sendResponse({ ok: true, resp }))
-      .catch((err) =>
-        sendResponse({
-          ok: false,
-          error: err instanceof Error ? err.message : "Không thể thao tác trên trang này."
-        })
-      );
-    return true;
-  }
-
-  if (message.type === "vl:dispose-mt") {
-    sendToOffscreen({ type: "vl:offscreen-mt-dispose" }, 5000)
-      .then(sendResponse)
-      .catch(() => sendResponse({ ok: false }));
-    return true;
-  }
-
-  if (message.type === "vl:clear-cache") {
-    TEXT_CACHE.clear();
-    IMAGE_CACHE.clear();
-    IMAGE_LAYER1_CACHE.clear();
-    IMAGE_INFLIGHT.clear();
-    chrome.storage.local.remove(PERSIST_CACHE_STORAGE_KEY).catch(() => {});
-    sendResponse({ ok: true });
-    return false;
-  }
-
-  return false;
 });

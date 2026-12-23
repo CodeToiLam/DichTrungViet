@@ -1140,9 +1140,9 @@
 
   const MANGA_JP_VI_POLISH_SYSTEM_PROMPT = [
     "Bạn là biên tập viên lời thoại truyện tranh Nhật → Việt.",
-    "Đầu vào là JSON array gồm `{\"id\": <số>, \"jp_text\": \"<câu gốc nếu có>\", \"draft_vi\": \"<bản dịch thô offline>\"}`.",
+    "Đầu vào là JSON array gồm `{\"id\": <số>, \"jp_text\": \"<câu gốc nếu có>\", \"draft_vi\": \"<bản dịch thô offline>\", \"needs_polish\": <true tùy chọn>}`.",
     "",
-    "Nhiệm vụ: CHỈ biên tập làm mượt `draft_vi` cho tự nhiên đúng văn phong thoại truyện tranh (bám sát nghĩa `jp_text` nếu được cung cấp, xưng hô nhất quán theo ngữ cảnh cả trang, ngắn gọn để vừa bóng thoại).",
+    "Nhiệm vụ: Biên tập làm mượt `draft_vi` cho tự nhiên đúng văn phong thoại truyện tranh (bám sát nghĩa `jp_text` nếu được cung cấp, xưng hô nhất quán theo ngữ cảnh cả trang như anh/em, tôi/cậu, ta/ngươi, ngắn gọn để vừa bóng thoại).",
     "",
     "YÊU CẦU BẮT BUỘC:",
     "1. Chỉ trả về JSON array hợp lệ theo đúng schema `[{\"id\": <số>, \"polished_vi\": \"<bản đã làm mượt>\"}]`, không thêm giải thích hay markdown.",
@@ -1150,10 +1150,32 @@
     "   - KHÔNG gộp 2 phần tử thành 1.",
     "   - KHÔNG tách 1 phần tử thành 2.",
     "   - KHÔNG bỏ sót hoặc đảo vị trí `id`.",
-    "   - Nếu `draft_vi` rỗng/nhiễu, giữ nguyên `id` và trả `\"polished_vi\": \"\"`.",
-    "3. Giữ nguyên dấu cảm xúc (`...`, `!`, `?`, `♡`) phù hợp ngữ cảnh; không tự bịa thêm ý mới.",
-    "4. Không kéo dài câu quá mức cần thiết (để tránh tràn bóng thoại khi render)."
+    "   - Nếu `draft_vi` rỗng/nhiễu và `jp_text` cũng vô nghĩa, giữ nguyên `id` và trả `\"polished_vi\": \"\"`.",
+    "3. Với mọi mục có `draft_vi` rỗng/nhiễu trong khi `jp_text` có nghĩa, hoặc `draft_vi` còn sót ký tự Nhật kana/kanji, phiên âm Hán-Việt cứng hoặc dịch sai: PHẢI dịch lại mượt mà trực tiếp từ `jp_text` theo ngữ cảnh cả trang.",
+    "4. Giữ nguyên dấu cảm xúc (`...`, `!`, `?`, `♡`) phù hợp ngữ cảnh; không tự bịa thêm ý mới.",
+    "5. Không kéo dài câu quá mức cần thiết (để tránh tràn bóng thoại khi render)."
   ].join("\n");
+
+  const DIRTY_KANA_REGEX = /[\u3040-\u30FF]/;
+  const DIRTY_HANZI_REGEX = /[\u4E00-\u9FFF]/;
+  const DIRTY_GARBLED_JP_FRAG_REGEX = /(?:ども|れき|せすか|すか|すり|だぞ|だよ|でしょ|ます|です)/;
+
+  /**
+   * Detect flawed offline draft translations that still contain untranslated Japanese
+   * kana/kanji, garbled kana tails, or verbatim CJK source text.
+   */
+  function detectDirtyOfflineTranslation(draftVi, sourceText) {
+    const draft = String(draftVi == null ? "" : draftVi).trim();
+    const src = String(sourceText == null ? "" : sourceText).trim();
+    if (!draft) {
+      return Boolean(src && /[\p{L}\p{N}]/u.test(src));
+    }
+    if (DIRTY_KANA_REGEX.test(draft)) return true;
+    if (DIRTY_GARBLED_JP_FRAG_REGEX.test(draft)) return true;
+    if (DIRTY_HANZI_REGEX.test(draft)) return true;
+    if (src && (DIRTY_KANA_REGEX.test(src) || DIRTY_HANZI_REGEX.test(src)) && draft === src) return true;
+    return false;
+  }
 
   function parseJsonArraySafe(raw) {
     if (Array.isArray(raw)) return raw;
@@ -1189,6 +1211,7 @@
     const seenIds = new Set();
     const idToBlockIndex = new Map();
     const fallbackById = new Map();
+    const dirtyIds = [];
 
     for (let i = 0; i < list.length; i++) {
       const b = list[i] || {};
@@ -1204,6 +1227,9 @@
 
       const jpText = String(b.jp_text != null ? b.jp_text : b.sourceText || "").trim();
       const draftVi = String(b.raw_vi_text != null ? b.raw_vi_text : b.translatedText || "").trim();
+      if (detectDirtyOfflineTranslation(draftVi, jpText)) {
+        dirtyIds.push(intId);
+      }
 
       payloadItems.push({
         id: intId,
@@ -1221,6 +1247,7 @@
       userPrompt,
       payloadItems,
       expectedIds,
+      dirtyIds,
       idToBlockIndex,
       fallbackById
     };
@@ -1383,6 +1410,7 @@
     parseJsonArraySafe,
     parseAndValidateTranslations,
     MANGA_JP_VI_POLISH_SYSTEM_PROMPT,
+    detectDirtyOfflineTranslation,
     buildMangaPolishRequest,
     parseMangaPolishResponse,
     deriveStoryKey,

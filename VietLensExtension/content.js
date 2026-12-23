@@ -101,16 +101,35 @@
     localCache.set(key, val);
   }
 
-  function cachePersistIdb(key, val) {
+  var idbWriteQueue = new Map();
+  var idbFlushTimer = null;
+
+  function flushIdbWriteQueue() {
+    idbFlushTimer = null;
+    if (idbWriteQueue.size === 0) return;
+    var batch = Array.from(idbWriteQueue.entries());
+    idbWriteQueue.clear();
     openCacheDb().then(function (db) {
       if (!db) return;
       try {
         var tx = db.transaction(IDB_STORE, "readwrite");
-        tx.objectStore(IDB_STORE).put({ k: key, v: val, ts: Date.now() });
+        var store = tx.objectStore(IDB_STORE);
+        var now = Date.now();
+        for (var i = 0; i < batch.length; i++) {
+          store.put({ k: batch[i][0], v: batch[i][1], ts: now });
+        }
       } catch {
         // Ignore quota / incognito errors
       }
     });
+  }
+
+  function cachePersistIdb(key, val) {
+    if (idbUnavailable || typeof indexedDB === "undefined") return;
+    idbWriteQueue.set(key, val);
+    if (!idbFlushTimer) {
+      idbFlushTimer = setTimeout(flushIdbWriteQueue, 120);
+    }
   }
 
   function hydrateMemoryCacheFromIdb() {
@@ -142,6 +161,11 @@
 
   function clearAllCaches() {
     localCache.clear();
+    idbWriteQueue.clear();
+    if (idbFlushTimer) {
+      clearTimeout(idbFlushTimer);
+      idbFlushTimer = null;
+    }
     openCacheDb().then(function (db) {
       if (!db) return;
       try {
@@ -163,10 +187,30 @@
   var pendingBySource = new Map();
   var inFlightSources = new Set();
   var activeRequests = 0;
-  var MAX_CONCURRENCY = 2;
+  var MAX_CONCURRENCY = 4;
+  var MAX_CONCURRENCY_AI = 2;
+  var pendingNarrowFixes = [];
+  var narrowFixRafId = null;
   var flushTimer = null;
   var currentEpoch = 1;
   var mutationObserver = null;
+
+  function scheduleNarrowInlineFix(el, text, origCore) {
+    // Fast skip before queueing: matches applyNarrowInlineFix early-return guards (skips novel paragraphs completely)
+    if (!el || !el.classList || !text || text.length > 28 || /\n/.test(text)) return;
+    if (origCore && origCore.length > 12) return;
+    pendingNarrowFixes.push([el, text, origCore]);
+    if (narrowFixRafId !== null) return;
+    var raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame : function (cb) { return setTimeout(cb, 16); };
+    narrowFixRafId = raf(function () {
+      narrowFixRafId = null;
+      var items = pendingNarrowFixes;
+      pendingNarrowFixes = [];
+      for (var i = 0; i < items.length; i++) {
+        applyNarrowInlineFix(items[i][0], items[i][1], items[i][2]);
+      }
+    });
+  }
 
   // Manga Image Overlay & Sequential Context Queue state
   var overlayPortal = null;
@@ -468,7 +512,7 @@
               trailNode.node.nodeValue = "";
             }
           }
-          applyNarrowInlineFix(entry.parentEl, entry.translated, entry.core);
+          scheduleNarrowInlineFix(entry.parentEl, entry.translated, entry.core);
           return;
         }
 
@@ -521,7 +565,7 @@
         if (entry.node.nodeValue !== replaced) {
           entry.node.nodeValue = replaced;
         }
-        applyNarrowInlineFix(entry.parentEl, entry.translated, entry.core);
+        scheduleNarrowInlineFix(entry.parentEl, entry.translated, entry.core);
         return;
       }
 
@@ -590,11 +634,12 @@
     if (entry.parentEl && entry.kind !== "attr") {
       entry.parentEl.classList.add("vl-ext-translating");
     }
-    scheduleFlush(urgent ? 10 : 65);
+    var isOfflineOnly = settings.styleProfile === "vietphrase";
+    scheduleFlush(urgent ? 8 : (isOfflineOnly ? 20 : 50));
   }
 
   function scheduleFlush(delayMs) {
-    var wait = typeof delayMs === "number" ? delayMs : 65;
+    var wait = typeof delayMs === "number" ? delayMs : 25;
     if (flushTimer) {
       if (wait <= 15) {
         clearTimeout(flushTimer);
@@ -615,7 +660,11 @@
       return;
     }
     if (!pageActive) return;
-    while (activeRequests < MAX_CONCURRENCY && pendingBySource.size > 0) {
+    var isOfflineOnly = settings.styleProfile === "vietphrase";
+    var maxConc = isOfflineOnly ? MAX_CONCURRENCY : MAX_CONCURRENCY_AI;
+    var maxItems = isOfflineOnly ? 48 : 22;
+    var maxChars = isOfflineOnly ? 6000 : 2800;
+    while (activeRequests < maxConc && pendingBySource.size > 0) {
       var batchTexts = [];
       var batchMap = new Map();
       var totalChars = 0;
@@ -624,7 +673,7 @@
         var src = item[0];
         var set = item[1];
         if (inFlightSources.has(src)) continue;
-        if (batchTexts.length >= 22 || (batchTexts.length > 0 && totalChars + src.length > 2800)) {
+        if (batchTexts.length >= maxItems || (batchTexts.length > 0 && totalChars + src.length > maxChars)) {
           break;
         }
         batchTexts.push(src);
@@ -767,7 +816,7 @@
         textObserver.unobserve(el);
       }
     },
-    { rootMargin: "320px 0px 420px 0px", threshold: 0.01 }
+    { rootMargin: "600px 0px 900px 0px", threshold: 0.01 }
   );
 
   function registerTooltipAttributes(el, urgent) {
@@ -1156,8 +1205,8 @@
           }
         },
         {
-          budgetMs: 8,
-          maxPerSlice: 220,
+          budgetMs: 12,
+          maxPerSlice: 400,
           onComplete: function () {
             activeDomScanTask = null;
             if (!pageActive) return;
@@ -1433,8 +1482,13 @@
     // Keep normal speech bubbles readable instead of collapsing to 4.5-5.5px tiny lettering
     var hardMinFont = isTinyBox ? 5.5 : 7.0;
     var minFont = isTinyBox ? 6.0 : isSmallBox ? 8.0 : 9.5;
+    var wordCount = text.split(/\s+/).filter(Boolean).length;
+    var isShortBubble = wordCount <= 3 || text.length <= 16;
     var maxCapScale = Number(opts.maxCapScale) > 0 ? Number(opts.maxCapScale) : 1;
-    var maxCap = Math.max(18, Math.min(30, boxH * 0.34 * maxCapScale));
+    var maxCap = Math.max(
+      isShortBubble ? 24 : 18,
+      Math.min(isShortBubble ? 40 : 32, boxH * (isShortBubble ? 0.44 : 0.36) * maxCapScale)
+    );
     var maxFont = Math.max(minFont, Math.min(maxCap, initialFontPx));
     var paddingRatio = opts.paddingRatio != null ? Number(opts.paddingRatio) : isSmallBox ? 0.07 : 0.055;
     var minPadPx = isTinyBox ? 1 : 2;
@@ -1513,6 +1567,7 @@
           var cWrapped = cRes.lines.map(function (ln) { return ln.text; }).join("\n");
           innerSpan.textContent = cWrapped;
           if (innerSpan.scrollHeight <= boxH - 2 && innerSpan.scrollWidth <= boxW - 2) {
+            div.setAttribute("data-font-size", chosenFs.toFixed(1));
             return cWrapped;
           }
         }
@@ -1756,7 +1811,9 @@
     var imgH = rect.height || 800;
     var utils = globalThis.VietLensMangaUtils;
     var drawnBubbleMasks = new Map();
-    var targetComicFontPx = Math.max(14.5, Math.min(24, Math.round(imgW * 0.0185 * 10) / 10));
+    var targetComicFontPx = Math.max(15.5, Math.min(30, Math.round(imgW * 0.0235 * 10) / 10));
+    var typesetterMod = globalThis.VietLensTypesetter;
+    var renderPlans = [];
 
     // Track occupied bubble boxes so SFX callout labels never overlap speech bubbles
     var occupiedBboxes = [];
@@ -1821,15 +1878,24 @@
       );
       var isCompactEnclosedBubble =
         hasBubbleBounds &&
-        bubbleAreaPct <= (b.isDarkBubble ? 14 : 32) &&
-        bubbleAreaPct <= textAreaPct * (b.isDarkBubble ? 3.6 : 7.5);
+        bubbleAreaPct <= (b.isDarkBubble ? 14 : 26) &&
+        bubbleAreaPct <= textAreaPct * (b.isDarkBubble ? 3.2 : 6.0);
       var isFlatPaperBubble = b.isSolidBubble === true || b.isFlatPaper === true || (!b.isDarkBubble && isCompactEnclosedBubble);
+      var hasContourPoly = Array.isArray(b.bubbleContour) && b.bubbleContour.length >= 6;
+      var bubbleTouchesEdge = Boolean(
+        effectiveBubbleBbox &&
+        (effectiveBubbleBbox[0] <= 12 ||
+          effectiveBubbleBbox[1] <= 12 ||
+          effectiveBubbleBbox[2] >= 988 ||
+          effectiveBubbleBbox[3] >= 988)
+      );
+      // Never draw a blind CSS white rectangle/oval when no contour exists and bubble touches image/panel edge
       var hasFullBubbleMask =
         !hasCanvasWipe &&
         !isUnboxedArtworkText &&
         isDialogueShape &&
         isCompactEnclosedBubble &&
-        (!b.isDarkBubble || Array.isArray(b.bubbleContour));
+        (hasContourPoly || (!b.isDarkBubble && b.inBubble === true && !bubbleTouchesEdge));
 
       // Separate erase region (`text_bbox`) from layout/centering region (`bubble_bbox`):
       // for comic bubbles, always typeset inside the roomy bubble interior rather than a skinny vertical column!
@@ -1837,10 +1903,10 @@
       var renderBbox =
         !isSfx && !isEcommerceBlock && isDialogueShape && effectiveBubbleBbox && isCompactEnclosedBubble && isSingleUtteranceBubble
           ? [
-              effectiveBubbleBbox[0] + Math.max(2, (effectiveBubbleBbox[2] - effectiveBubbleBbox[0]) * 0.08),
-              effectiveBubbleBbox[1] + Math.max(2, (effectiveBubbleBbox[3] - effectiveBubbleBbox[1]) * 0.1),
-              effectiveBubbleBbox[2] - Math.max(2, (effectiveBubbleBbox[2] - effectiveBubbleBbox[0]) * 0.08),
-              effectiveBubbleBbox[3] - Math.max(2, (effectiveBubbleBbox[3] - effectiveBubbleBbox[1]) * 0.1)
+              effectiveBubbleBbox[0] + Math.max(2, (effectiveBubbleBbox[2] - effectiveBubbleBbox[0]) * 0.085),
+              effectiveBubbleBbox[1] + Math.max(2, (effectiveBubbleBbox[3] - effectiveBubbleBbox[1]) * 0.11),
+              effectiveBubbleBbox[2] - Math.max(2, (effectiveBubbleBbox[2] - effectiveBubbleBbox[0]) * 0.085),
+              effectiveBubbleBbox[3] - Math.max(2, (effectiveBubbleBbox[3] - effectiveBubbleBbox[1]) * 0.11)
             ]
           : b.bbox;
       var sharedMaskEntry = null;
@@ -1901,9 +1967,11 @@
         var bw = Math.max(10, bb[3] - bb[1]);
         var bh = Math.max(10, bb[2] - bb[0]);
         if ((Number(b.bubbleClusterCount) || 1) <= 1) {
-          var safeL = bb[1] + bw * 0.13;
-          var safeR = bb[3] - bw * 0.13;
-          var targetW = Math.max(b.bbox[3] - b.bbox[1], bw * 0.68);
+          var safeL = bb[1] + bw * 0.11;
+          var safeR = bb[3] - bw * 0.11;
+          var safeT = bb[0] + bh * 0.09;
+          var safeB = bb[2] - bh * 0.09;
+          var targetW = Math.max(b.bbox[3] - b.bbox[1], bw * 0.72);
           var tx1 = aCx - targetW / 2;
           var tx2 = aCx + targetW / 2;
           if (tx1 < safeL) {
@@ -1915,9 +1983,9 @@
             tx2 = safeR;
           }
           renderBbox = [
-            Math.max(bb[0] + bh * 0.06, Math.min(b.bbox[0], anchor[0])),
+            safeT < safeB - 12 ? safeT : Math.max(bb[0] + bh * 0.06, Math.min(b.bbox[0], anchor[0])),
             Math.min(b.bbox[1], tx1),
-            Math.min(bb[2] - bh * 0.06, Math.max(b.bbox[2], anchor[2])),
+            safeB > safeT + 12 ? safeB : Math.min(bb[2] - bh * 0.06, Math.max(b.bbox[2], anchor[2])),
             Math.max(b.bbox[3], tx2)
           ];
         }
@@ -1959,14 +2027,106 @@
         }
       }
 
+      // Clamp strictly inside [pad, 1000 - pad] so bottom/side edge boxes shift inward instead of clipping
+      var edgePadNorm = 8;
+      if (typesetterMod && typeof typesetterMod.clampRenderBboxToImage === "function") {
+        renderBbox = typesetterMod.clampRenderBboxToImage(renderBbox, edgePadNorm);
+      } else {
+        var rH = Math.max(14, renderBbox[2] - renderBbox[0]);
+        var rW = Math.max(14, renderBbox[3] - renderBbox[1]);
+        var ry1 = Math.max(edgePadNorm, renderBbox[0]);
+        var ry2 = Math.min(1000 - edgePadNorm, Math.max(ry1 + rH, renderBbox[2]));
+        if (ry2 >= 1000 - edgePadNorm) ry1 = Math.max(edgePadNorm, ry2 - rH);
+        var rx1 = Math.max(edgePadNorm, renderBbox[1]);
+        var rx2 = Math.min(1000 - edgePadNorm, Math.max(rx1 + rW, renderBbox[3]));
+        if (rx2 >= 1000 - edgePadNorm) rx1 = Math.max(edgePadNorm, rx2 - rW);
+        renderBbox = [ry1, rx1, ry2, rx2];
+      }
+
+      var anchorSrc = Array.isArray(b.sourceAnchorBbox) && b.sourceAnchorBbox.length >= 4 ? b.sourceAnchorBbox : (Array.isArray(b.text_bbox) && b.text_bbox.length >= 4 ? b.text_bbox : b.bbox);
+      renderPlans.push({
+        b: b,
+        text: text,
+        blockType: blockType,
+        boxType: boxType,
+        isSfx: isSfx,
+        isEcommerceBlock: isEcommerceBlock,
+        isScream: isScream,
+        isWhisper: isWhisper,
+        isDialogueShape: isDialogueShape,
+        hasCanvasWipe: hasCanvasWipe,
+        hasTeleaWipe: hasTeleaWipe,
+        isUnboxedArtworkText: isUnboxedArtworkText,
+        isFlatPaperBubble: isFlatPaperBubble,
+        hasFullBubbleMask: hasFullBubbleMask,
+        sharedMaskEntry: sharedMaskEntry,
+        activeVoronoi: activeVoronoi,
+        renderBbox: renderBbox,
+        anchorCenter: [(anchorSrc[1] + anchorSrc[3]) * 0.5, (anchorSrc[0] + anchorSrc[2]) * 0.5]
+      });
+    }
+
+    // Post-layout collision resolution across ALL non-SFX dialogue/narration boxes
+    // so double/shared speech bubbles never render Vietnamese text on top of each other.
+    var collidedFlags = new Array(renderPlans.length).fill(false);
+    if (renderPlans.length >= 2 && typesetterMod && typeof typesetterMod.resolveBubbleBoxCollisions === "function") {
+      var colRes = typesetterMod.resolveBubbleBoxCollisions(
+        renderPlans.map(function (rp) {
+          return {
+            bbox: rp.renderBbox,
+            isSfx: rp.isSfx,
+            anchorCenter: rp.anchorCenter
+          };
+        }),
+        { gapNorm: 6, padNorm: 8, minW: 34, minH: 24 }
+      );
+      for (var cIdx = 0; cIdx < renderPlans.length; cIdx++) {
+        if (colRes.boxes[cIdx]) {
+          renderPlans[cIdx].renderBbox = colRes.boxes[cIdx];
+          collidedFlags[cIdx] = Boolean(colRes.collided[cIdx]);
+        }
+      }
+    }
+
+    var collidedCount = 0;
+    for (var cc = 0; cc < collidedFlags.length; cc++) {
+      if (collidedFlags[cc]) collidedCount++;
+    }
+    console.info("[VietLens][OCR] render:", {
+      inputBlocks: Array.isArray(state.blocks) ? state.blocks.length : 0,
+      planned: renderPlans.length,
+      collided: collidedCount
+    });
+
+    for (var pLoop = 0; pLoop < renderPlans.length; pLoop++) {
+      var plan = renderPlans[pLoop];
+      var b = plan.b;
+      var text = plan.text;
+      var blockType = plan.blockType;
+      var boxType = plan.boxType;
+      var isSfx = plan.isSfx;
+      var isEcommerceBlock = plan.isEcommerceBlock;
+      var isScream = plan.isScream;
+      var isWhisper = plan.isWhisper;
+      var isDialogueShape = plan.isDialogueShape;
+      var hasCanvasWipe = plan.hasCanvasWipe;
+      var hasTeleaWipe = plan.hasTeleaWipe;
+      var isUnboxedArtworkText = plan.isUnboxedArtworkText;
+      var isFlatPaperBubble = plan.isFlatPaperBubble;
+      var hasFullBubbleMask = plan.hasFullBubbleMask;
+      var sharedMaskEntry = plan.sharedMaskEntry;
+      var activeVoronoi = plan.activeVoronoi;
+      var renderBbox = plan.renderBbox;
+      var wasCollided = collidedFlags[pLoop];
+
       var y1 = renderBbox[0],
         x1 = renderBbox[1],
         y2 = renderBbox[2],
         x2 = renderBbox[3];
-      var leftPct = Math.max(0, x1 / 10);
-      var topPct = Math.max(0, y1 / 10);
-      var widthPct = Math.max(1.4, (x2 - x1) / 10);
-      var heightPct = Math.max(1.4, (y2 - y1) / 10);
+      var leftPct = Math.max(0, Math.min(98.6, x1 / 10));
+      var topPct = Math.max(0, Math.min(98.6, y1 / 10));
+      var widthPct = Math.max(1.4, Math.min(100 - leftPct, (x2 - x1) / 10));
+      var heightPct = Math.max(1.4, Math.min(100 - topPct, (y2 - y1) / 10));
 
       var boxW = (widthPct / 100) * imgW;
       var boxH = (heightPct / 100) * imgH;
@@ -2095,14 +2255,21 @@
       div.appendChild(inner);
       state.layer.appendChild(div);
 
+      if (wasCollided || topPct + heightPct >= 99.0) {
+        div.style.overflow = "hidden";
+      }
+
       var lineCount = Math.max(1, Number(b.lineCount) || 1);
       var sourceLineH = boxH / lineCount;
-      var areaEst = Math.sqrt((boxW * boxH) / Math.max(8, text.length * 0.85));
+      var wordsLen = text.split(/\s+/).filter(Boolean).length;
+      var isShortBubbleBox = wordsLen <= 3 || text.length <= 16;
+      var areaEst = Math.sqrt((boxW * boxH) / Math.max(isShortBubbleBox ? 4.5 : 8, text.length * 0.85));
+      var shortBubbleCap = isShortBubbleBox && isDialogueShape ? Math.min(38, Math.max(targetComicFontPx, boxH * 0.44)) : targetComicFontPx;
       var baseInitial = isDialogueShape
-        ? Math.max(12.5, Math.min(targetComicFontPx, Math.max(areaEst, Math.min(sourceLineH * 0.8, targetComicFontPx))))
-        : Math.max(10.5, Math.min(26, Math.max(sourceLineH * 0.72, areaEst)));
+        ? Math.max(13, Math.min(shortBubbleCap, Math.max(areaEst, Math.min(sourceLineH * 0.85, shortBubbleCap))))
+        : Math.max(10.5, Math.min(28, Math.max(sourceLineH * 0.72, areaEst)));
       var initialFont = isScream
-        ? Math.min(isDialogueShape ? 24 : 30, baseInitial * 1.1)
+        ? Math.min(isDialogueShape ? (isShortBubbleBox ? 38 : 28) : 32, baseInitial * 1.12)
         : isWhisper
         ? Math.max(9.5, baseInitial * 0.92)
         : isSfx
@@ -2111,8 +2278,8 @@
       var wrappedText = fitBubbleTypography(div, inner, boxW, boxH, initialFont, text, {
         uppercase: isScream,
         maxCapScale: isScream ? 1.15 : 1,
-        contourLocalPx: contourLocalPx,
-        useOvalProfile: !isSfx && !isEcommerceBlock && isDialogueShape && (hasCanvasWipe || hasFullBubbleMask),
+        contourLocalPx: wasCollided ? null : contourLocalPx,
+        useOvalProfile: !isSfx && !isEcommerceBlock && isDialogueShape && !wasCollided && (hasCanvasWipe || hasFullBubbleMask),
         paddingRatio: isSfx || isUnboxedArtworkText ? 0.04 : hasCanvasWipe ? 0.03 : hasFullBubbleMask ? 0.04 : shapeClass.indexOf("vl-bubble-dialogue") !== -1 ? 0.08 : undefined
       });
       b.font_size = Number(div.getAttribute("data-font-size")) || Math.round(initialFont * 10) / 10;
@@ -2170,7 +2337,7 @@
       mainBtn.disabled = true;
       state.toolbar.classList.add("vl-visible");
     } else if (state.translated) {
-      if (!state.hovering) {
+      if (!state.hovering && !(state.ocrWarning && (!state.blocks || state.blocks.length === 0))) {
         state.toolbar.classList.remove("vl-visible");
       }
       mainBtn.textContent = state.showOverlay ? "Ẩn dịch" : "Hiện dịch";
@@ -2575,6 +2742,21 @@
               if (onDone) onDone();
               return;
             }
+            console.error(
+              "[VietLens][OCR][ResponseError]",
+              JSON.stringify({
+                runtimeErr: rtMsg || null,
+                resp: resp
+                  ? {
+                      ok: resp.ok,
+                      error: resp.error || null,
+                      ocrWarning: resp.ocrWarning || null,
+                      timeout: resp.timeout || false,
+                      stack: resp.stack || null
+                    }
+                  : null
+              })
+            );
             var errMsg =
               (resp && resp.error) ||
               (runtimeErr
@@ -2620,6 +2802,7 @@
             if (resp.visionFallbackError) {
               console.warn("[VietLens][VisionFallback]", resp.visionFallbackError);
             }
+            state.ocrWarning = resp.ocrWarning || "";
             if (resp.fallbackFromLayer2) {
               showToast("AI Lớp 2 tạm lỗi/mất mạng — đã giữ bản dịch Lớp 1 Offline.", 3200);
             } else if (resp.missingZhPack && state.blocks.length === 0) {
@@ -2627,6 +2810,10 @@
                 "Windows chưa cài gói OCR tiếng Trung (zh-CN). Hãy chạy Add-WindowsCapability Language.OCR~~~zh-CN~0.0.1.0.",
                 4500
               );
+            } else if (state.blocks.length === 0 && resp.ocrWarning) {
+              console.error("[VietLens][OCR] 0 blocks with warning:", resp.ocrWarning);
+              showToast("OCR gặp lỗi: " + resp.ocrWarning, 5000);
+              updateImageToolbar(state);
             } else if (state.blocks.length === 0) {
               showToast("Không phát hiện thoại ngoại ngữ trong ảnh này.", 2500);
             } else if (resp.quota && typeof resp.quota.remaining === "number") {
@@ -2648,7 +2835,7 @@
               }
             }
           } catch (renderErr) {
-            console.warn("[VietLens][RenderImageError]", renderErr);
+            console.error("[VietLens][OCR][RenderImageError]", renderErr, renderErr && renderErr.stack);
             showToast("Không thể hiển thị lớp dịch lên ảnh này.", 3200);
             try {
               updateImageToolbar(state);
